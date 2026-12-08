@@ -1,0 +1,58 @@
+# SFT — Muse Glimmer 30B LoRA Effort-Calibrated Multi-Domain RFT (Stage 1 of v4.0) on one GPU.
+# Supervises native to=self (reasoning_content) and to=user (content) channels conditioned on per-row
+# reasoning_effort_field ("low" or "medium") across 4-layer zero-contamination STEM, math, code, and IF traces.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+
+# --- Dataset ---
+dataset:
+- path/to/v4_effort_rft_clean.jsonl
+conversation_field: messages
+reasoning_effort_field: reasoning_effort
+test_size: 0.02
+
+# --- LoRA ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 1.0
+gradient_accumulation_steps: 16
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 6.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 15
+weight_decay: 0.01
+
+# --- Sequence Length & Packing ---
+max_length: 2560
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-muse-glimmer-30b-v4-effort-rft-lora
+eval_strategy: steps
+eval_steps: 35
+save_steps: 50
+save_total_limit: 4
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- Tokens & chat template ---
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+assistant_message_template: "<|start|>assistant"

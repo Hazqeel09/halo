@@ -18,6 +18,7 @@ from halo.trainers.grpo.objective.confounder_advantages import (
 )
 from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights
 from scripts.ft_meta.audit_contamination import ContaminationAuditor
+from scripts.ft_meta.build_v4_effort_rft_dataset import make_glimmer_row, split_think_trace, strip_markdown_noise
 from scripts.ft_meta.crawl_frontier_science import (
     extract_fykos_problems,
     extract_verifiable_items,
@@ -425,6 +426,26 @@ def test_math_equal_physics_and_neginf_entropy_regressions() -> None:
     p0 = math.exp(2.0) / (math.exp(2.0) + math.exp(1.0))
     p1 = 1.0 - p0
     assert float(ent[0]) == pytest.approx(-(p0 * math.log(p0) + p1 * math.log(p1)), abs=1e-5)
+
+    # Effort-Calibrated RFT trace splitting and markdown sanitization invariants
+    assert split_think_trace("<think>\nStep 1: x=2.\n</think>\nFinal: \\boxed{2}") == (
+        "Step 1: x=2.",
+        "Final: \\boxed{2}",
+    )
+    assert split_think_trace("no think tags at all") is None
+    assert split_think_trace("<think>a</think>nested </think> leak") is None
+    assert strip_markdown_noise("![](https://x/a.png) A [string](https://rosalind.info/g) is ok.") == "A string is ok."
+    row = make_glimmer_row(
+        user_prompt="Solve 2+2",
+        content="\\boxed{4}",
+        reasoning_content="2+2=4",
+        reasoning_effort="low",
+        domain="math",
+        source="unit",
+    )
+    assert row["reasoning_effort"] == "low"
+    assert row["messages"][1]["reasoning_content"] == "2+2=4"
+    assert row["messages"][1]["content"] == "\\boxed{4}"
 
 
 if __name__ == "__main__":
