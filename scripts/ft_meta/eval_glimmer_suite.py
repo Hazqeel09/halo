@@ -191,6 +191,139 @@ def select_mmlu_nonstem(rows: list[dict[str, Any]], limit: int = 128) -> list[di
     return selected
 
 
+SUPPORTED_IFEVAL_IDS = frozenset(
+    {
+        "punctuation:no_comma",
+        "length_constraints:number_words",
+        "length_constraints:number_sentences",
+        "length_constraints:number_paragraphs",
+        "keywords:existence",
+        "keywords:forbidden_words",
+        "keywords:frequency",
+        "keywords:letter_frequency",
+        "detectable_format:json_format",
+        "detectable_format:number_bullet_lists",
+        "detectable_format:number_highlighted_sections",
+        "detectable_format:title",
+        "detectable_format:multiple_sections",
+        "detectable_content:number_placeholders",
+        "detectable_content:postscript",
+        "change_case:english_uppercase",
+        "change_case:english_lowercase",
+        "change_case:capital_word_frequency",
+        "startend:end_checker",
+        "startend:quotation",
+        "combination:repeat_prompt",
+    }
+)
+
+
+def _check_relation(count: int, target: int, relation: str | None) -> bool:
+    rel = (relation or "at least").strip().lower()
+    if rel == "less than":
+        return count < target
+    if rel in ("at most", "less than or equal to"):
+        return count <= target
+    if rel in ("exact", "equal to"):
+        return count == target
+    return count >= target
+
+
+def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, Any]) -> bool:
+    """Exact pure-Python verifier for official Google IFEval programmatic constraints."""
+    text = response.strip()
+    if instruction_id == "punctuation:no_comma":
+        return "," not in text
+    if instruction_id == "length_constraints:number_words":
+        words = re.findall(r"\b\w+\b", text)
+        return _check_relation(len(words), int(kw.get("num_words") or 0), kw.get("relation"))
+    if instruction_id == "length_constraints:number_sentences":
+        sents = [s for s in re.split(r"[.!?]+(?:\s+|$)", text) if s.strip()]
+        return _check_relation(len(sents), int(kw.get("num_sentences") or 0), kw.get("relation"))
+    if instruction_id == "length_constraints:number_paragraphs":
+        paras = [p for p in re.split(r"\s*\*\*\*\s*", text) if p.strip()]
+        return len(paras) == int(kw.get("num_paragraphs") or 1)
+    if instruction_id == "keywords:existence":
+        low = text.lower()
+        return all(str(w).lower() in low for w in (kw.get("keywords") or []))
+    if instruction_id == "keywords:forbidden_words":
+        low = text.lower()
+        return all(not re.search(rf"\b{re.escape(str(w).lower())}\b", low) for w in (kw.get("forbidden_words") or []))
+    if instruction_id == "keywords:frequency":
+        word = str(kw.get("keyword") or "").lower()
+        cnt = len(re.findall(rf"\b{re.escape(word)}\b", text.lower())) if word else 0
+        return _check_relation(cnt, int(kw.get("frequency") or 0), kw.get("relation"))
+    if instruction_id == "keywords:letter_frequency":
+        ch = str(kw.get("letter") or "").lower()
+        cnt = text.lower().count(ch) if ch else 0
+        return _check_relation(cnt, int(kw.get("let_frequency") or 0), kw.get("let_relation"))
+    if instruction_id == "detectable_format:json_format":
+        cand = text
+        m = re.match(r"^```(?:json)?\s*\n(.*?)\n```$", cand, flags=re.DOTALL | re.IGNORECASE)
+        if m:
+            cand = m.group(1).strip()
+        try:
+            json.loads(cand)
+            return True
+        except Exception:
+            return False
+    if instruction_id == "detectable_format:number_bullet_lists":
+        bullets = re.findall(r"(?m)^\s*(?:\*|-)\s+\S+", text)
+        return len(bullets) == int(kw.get("num_bullets") or 0)
+    if instruction_id == "detectable_format:number_highlighted_sections":
+        hits = re.findall(r"\*[^*\n]+\*", text)
+        return len(hits) >= int(kw.get("num_highlights") or 1)
+    if instruction_id == "detectable_format:title":
+        return bool(re.search(r"<<[^<>\n]+>>", text))
+    if instruction_id == "detectable_format:multiple_sections":
+        splitter = str(kw.get("section_spliter") or "SECTION").strip()
+        hits = re.findall(rf"(?i)\b{re.escape(splitter)}\s+\d+", text)
+        return len(hits) >= int(kw.get("num_sections") or 1)
+    if instruction_id == "detectable_content:number_placeholders":
+        return len(re.findall(r"\[[^\[\]\n]+\]", text)) >= int(kw.get("num_placeholders") or 1)
+    if instruction_id == "detectable_content:postscript":
+        marker = str(kw.get("postscript_marker") or "P.S.").strip()
+        pat = re.escape(marker).replace(r"\.", r"\.?\s*")
+        return bool(re.search(pat, text, flags=re.IGNORECASE))
+    if instruction_id == "change_case:english_uppercase":
+        return text == text.upper() and any(c.isalpha() for c in text)
+    if instruction_id == "change_case:english_lowercase":
+        return text == text.lower() and any(c.isalpha() for c in text)
+    if instruction_id == "change_case:capital_word_frequency":
+        caps = [w for w in re.findall(r"\b[A-Za-z]+\b", text) if w.isupper()]
+        return _check_relation(len(caps), int(kw.get("capital_frequency") or 0), kw.get("capital_relation"))
+    if instruction_id == "startend:end_checker":
+        ep = str(kw.get("end_phrase") or "").strip().lower()
+        return text.lower().rstrip("\"' ").endswith(ep.rstrip("\"' "))
+    if instruction_id == "startend:quotation":
+        return len(text) >= 2 and text[0] == '"' and text[-1] == '"'
+    if instruction_id == "combination:repeat_prompt":
+        pr = str(kw.get("prompt_to_repeat") or "").strip().lower()
+        return text.lower().startswith(pr)
+    return False
+
+
+def verify_ifeval_row(response: str, row: dict[str, Any]) -> bool:
+    """Return True iff every programmatic instruction in an IFEval row is strictly satisfied."""
+    ids = list(row.get("instruction_id_list") or [])
+    kws = list(row.get("kwargs") or [])
+    if not ids or len(ids) != len(kws):
+        return False
+    return all(verify_ifeval_instruction(response, iid, kw or {}) for iid, kw in zip(ids, kws, strict=True))
+
+
+def select_ifeval_items(rows: list[dict[str, Any]], limit: int = 128) -> list[dict[str, Any]]:
+    """Select deterministic IFEval rows whose constraints are 100% covered by SUPPORTED_IFEVAL_IDS."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        ids = row.get("instruction_id_list") or []
+        if ids and all(iid in SUPPORTED_IFEVAL_IDS for iid in ids):
+            out.append(row)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def _vllm_complete_batch(
     vllm_url: str,
     model_name: str,
@@ -291,12 +424,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--adapter_path", default=None, help="Optional stock PEFT LoRA adapter directory or HF repo.")
     p.add_argument("--chat_template", default=DEFAULT_TEMPLATE)
     p.add_argument("--attn_implementation", default="sdpa")
-    p.add_argument("--benchmarks", default="math500,aime24,aime25,humaneval,gpqa_diamond,mmlu_pro")
+    p.add_argument("--benchmarks", default="math500,aime24,aime25,humaneval,gpqa_diamond,mmlu_pro,ifeval")
     p.add_argument("--math_offset", type=int, default=0)
     p.add_argument("--math_limit", type=int, default=500)
     p.add_argument("--humaneval_limit", type=int, default=164)
     p.add_argument("--gpqa_limit", type=int, default=198)
     p.add_argument("--mmlu_limit", type=int, default=128)
+    p.add_argument("--ifeval_limit", type=int, default=128)
     p.add_argument("--pass_k", type=int, default=4)
     p.add_argument("--multi_math_limit", type=int, default=100)
     p.add_argument("--seed", type=int, default=None, help="Optional single seed (overrides --seeds).")
@@ -323,6 +457,7 @@ def _compare_reports(baseline_path: str, candidate_path: str) -> dict[str, Any]:
         "humaneval_greedy",
         "gpqa_diamond_greedy",
         "mmlu_pro_greedy",
+        "ifeval_greedy",
     ):
         if key in base and key in cand and "outcomes" in base[key] and "outcomes" in cand[key]:
             out[key] = certify_paired(cand[key]["outcomes"], base[key]["outcomes"])
@@ -625,6 +760,28 @@ def main(argv: list[str] | None = None) -> int:
             "n": len(items),
             "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
             "correct": int(sum(outcomes)),
+            "outcomes": outcomes,
+        }
+
+    if "ifeval" in benchmarks:
+        ds = load_dataset("google/IFEval", split="train")
+        items = select_ifeval_items(list(ds), limit=args.ifeval_limit)
+        prompts = [_render(str(row["prompt"]), effort="low") for row in items]
+        outcomes = []
+        boxed_leak = 0
+        for start in range(0, len(prompts), args.batch_size):
+            batch_txt = prompts[start : start + args.batch_size]
+            raws, _tids = _generate_batch(batch_txt, max_length=1024, max_new=768, do_sample=False)
+            for j, raw_sp in enumerate(raws):
+                _r, content = parse_muse_generation(raw_sp)
+                if "\\boxed{" in content:
+                    boxed_leak += 1
+                outcomes.append(1 if verify_ifeval_row(content, items[start + j]) else 0)
+        report["ifeval_greedy"] = {
+            "n": len(items),
+            "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
+            "correct": int(sum(outcomes)),
+            "spurious_boxed_rate": round(boxed_leak / max(1, len(items)), 4),
             "outcomes": outcomes,
         }
 
