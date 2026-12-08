@@ -31,10 +31,10 @@ track: "ft-meta"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "EB-CGRPO and Fork-SDPG for Muse-Glimmer-30B (v1 Proof-of-Entry)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Implements Empirical-Bayes Confounder-Null Offline GRPO (EB-CGRPO: pooled within-prompt Chamberlain ridge debiasing with strict outcome dominance + positive-part James-Stein baselines) and outcome-gated Fork-Shielded SDPG (Fork-SDPG) inside Halo for meta-models/Muse-Glimmer-30B. On 48 on-policy Glimmer math prompts (91.7% degenerate under stock GRPO), 16 steps of EB-CGRPO on 1x RTX PRO 6000 lift held-out MATH-500 Pass@1 from 71.88% to 79.69% (+7.81% vs base, +10.94% vs stock GRPO) and Pass@4 from 65.62% to 81.25% (+15.63%) while shortening responses and preserving fork entropy."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-eb-cgrpo-lora.yaml --attn_implementation=sdpa --report_to=none"
+  config: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-eb-cgrpo-lora.yaml"
+  gpus: 1
+  hardware: "RTX 6000 PRO"
+  minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,26 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "MATH-500 held-out greedy Pass@1"
+  unit: "percent"
+  baseline: 71.88
+  value: 79.69
+  repeats: 1
+  seed: 42
+  conditions: "meta-models/Muse-Glimmer-30B (rev 1297fd7d), 1x RTX PRO 6000 (95 GiB), attn=sdpa, LoRA r=16/alpha=32 (728 tensors), 16 steps (grad_accum=8), max_new_tokens=768, reasoning_effort=low, n=64 greedy / n=32 Pass@4 (T=0.7) on strictly held-out HuggingFaceH4/MATH-500 test split (v1 proof-of-entry; v2 will scale to full 500 problems x 3 seeds)."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "MATH-500 greedy Pass@1 (64) vs base", baseline: 71.88, value: 79.69}
+    - {label: "MATH-500 greedy Pass@1 (64) vs stock Offline GRPO", baseline: 68.75, value: 79.69}
+    - {label: "MATH-500 sampled Pass@4 (32) vs base", baseline: 65.62, value: 81.25}
+    - {label: "MATH-500 sampled Pass@4 (32) vs stock Offline GRPO", baseline: 71.88, value: 81.25}
+    - {label: "MATH-500 sampled avg@4 (32) vs base", baseline: 54.69, value: 68.75}
+    - {label: "MATH-500 greedy mean tokens (lower is more concise)", baseline: 410.1, value: 379.5}
+    - {label: "MATH-500 top-20% fork entropy nats (vs stock Offline GRPO 0.6004)", baseline: 0.7210, value: 0.7789}
+    - {label: "Off-policy OpenR1-Math SDPG Fork-SDPG vs stock SDPG (both truncated at 768)", baseline: 17.19, value: 21.88}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -104,13 +112,13 @@ optimization:
 finetune:
   checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
+  recipe: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-eb-cgrpo-lora.yaml"
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-eb-cgrpo-lora.yaml --attn_implementation=sdpa --report_to=none"
   dataset: ""           # where your FULL training dataset is, on HuggingFace
   dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
+  generated_with: ["modal: meta-models/Muse-Glimmer-30B"]
   eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  eval_data: "HuggingFaceH4/MATH-500"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,8 +128,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal RTX PRO 6000 Blackwell (95 GiB) with Halo 1.3.0 container and Modal Volume v2 caching for Phase-0 30B diagnostics, CPU convention/unit suite, on-policy rollout collection, and matched A/B training + MATH-500 evaluation."
+  url: ""
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -158,7 +166,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "v1 proof-of-entry is single-seed (seed=42) on 64 greedy / 32 Pass@4 MATH-500 items; off-policy OpenR1-Math DeepSeek-R1 self-distillation caused length overrun at a 768-token eval cap (17.19% stock vs 21.88% Fork-SDPG), showing self-distillation on Glimmer must use on-policy rollouts; plug-in normal James-Stein under-shrunk binary zero-variance groups (js_shrinkage=0.975), motivating Beta-Binomial EB + on-policy Fork-SDPG + full 3-seed 500-problem eval in v2."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
