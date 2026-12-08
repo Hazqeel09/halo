@@ -89,17 +89,22 @@ class HoldoutGuard:
         e_vals: dict[str, float] = {}
         pooled_a: list[int] = []
         pooled_b: list[int] = []
+        pooled_ids: list[str] = []
         for bench, (out_a, out_b) in sorted(benchmark_outcomes.items()):
-            cert = certify_paired(list(out_a), list(out_b), seed=seed)
+            a_list = [int(x) for x in out_a]
+            b_list = [int(x) for x in out_b]
+            bench_ids = [f"{bench}:{i}" for i in range(len(a_list))]
+            cert = certify_paired(a_list, b_list, seed=seed, item_ids=bench_ids)
             per_bench[bench] = cert
             e_vals[bench] = float(cert["grapa_e_value"])
-            pooled_a.extend(int(x) for x in out_a)
-            pooled_b.extend(int(x) for x in out_b)
+            pooled_a.extend(a_list)
+            pooled_b.extend(b_list)
+            pooled_ids.extend(bench_ids)
 
         # Spend Bonferroni share alpha / max_sealed_queries so family-wise/FDR control holds across all sealed queries.
         query_alpha = self.alpha / float(self.max_sealed_queries)
         ebh = e_bh_discoveries(e_vals, alpha=query_alpha)
-        pooled = certify_paired(pooled_a, pooled_b, seed=seed) if pooled_a else None
+        pooled = certify_paired(pooled_a, pooled_b, seed=seed, item_ids=pooled_ids) if pooled_a else None
 
         entry = {
             "query_index": len(prior) + 1,

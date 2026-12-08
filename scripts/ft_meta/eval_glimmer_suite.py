@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -13,14 +14,32 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-from datasets import load_dataset
-from peft import PeftModel
-from transformers import AutoModelForImageTextToText, AutoTokenizer
+
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
+
+try:
+    from datasets import load_dataset
+except ImportError:
+    load_dataset = None  # type: ignore[assignment]
+
+try:
+    from peft import PeftModel
+except ImportError:
+    PeftModel = None  # type: ignore[assignment]
+
+try:
+    from transformers import AutoModelForImageTextToText, AutoTokenizer
+except ImportError:
+    AutoModelForImageTextToText = None  # type: ignore[assignment]
+    AutoTokenizer = None  # type: ignore[assignment]
 
 try:
     import sympy as sp
@@ -79,26 +98,58 @@ def _clean_math(text: str | None) -> str:
     return s.replace(" ", "").rstrip(".")
 
 
-def math_equal(pred: str | None, gold: str | None) -> bool:
-    """Deterministic exact, numeric, and symbolic (SymPy) equivalence check for math answers."""
+def _parse_numeric_value(s: str, *, allow_trailing_units: bool = False) -> float | None:
+    """Parse a clean numeric or LaTeX scientific-notation string (e.g. ``4.86\\cdot10^{4}``) into float64."""
+    t = s.replace("\\%", "").rstrip("%").replace(",", "").strip()
+    if not t:
+        return None
+    # Normalize LaTeX scientific notation: 4.86\cdot10^{4} or 4.86\times10^{-3} -> 4.86e4 / 4.86e-3
+    t = re.sub(
+        r"([+-]?\d+(?:\.\d+)?)\s*(?:\\cdot|\\times|\*)\s*10\^\{?([+-]?\d+)\}?",
+        r"\1e\2",
+        t,
+    )
+    t = re.sub(r"^10\^\{?([+-]?\d+)\}?$", r"1e\1", t)
+    try:
+        val = float(t)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        pass
+    if allow_trailing_units:
+        # Match a pure number followed ONLY by a physical unit suffix (e.g. "m/s", "kg", "s", "cm^2", "^\circ"),
+        # rejecting algebraic expressions with "+", "-", "*", "=" or extra terms like "4.5x+1".
+        m = re.fullmatch(
+            r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\^?\\circ|°|%|[a-zA-Z]{1,6}(?:/[a-zA-Z]{1,6})?(?:\^\{?[+-]?\d\}?)?)",
+            t,
+        )
+        if m:
+            try:
+                val = float(m.group(1))
+                return val if math.isfinite(val) else None
+            except ValueError:
+                return None
+    return None
+
+
+def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> bool:
+    """Deterministic exact, numeric, and symbolic (SymPy) equivalence check for math and physics answers."""
     cp, cg = _clean_math(pred), _clean_math(gold)
     if not cp or not cg:
         return False
-    # Handle valid model responses like "\boxed{x = 42}" when the ground-truth answer is "42".
-    if "=" not in cg and "=" in cp:
-        m_var = re.fullmatch(r"[a-zA-Z]\\?[_a-zA-Z0-9]*=(.+)", cp)
-        if m_var:
-            cp = m_var.group(1)
+    # Handle valid model responses like "\boxed{x = 42}", "\boxed{V_2/V_1 = 4.5}", "\boxed{\approx 7.5}", or
+    # "\boxed{T \approx 4.86 \cdot 10^4}" when the ground-truth answer contains no relation symbol.
+    rel_pat = r"(?:\\approx|\\simeq|\\sim|=)"
+    if not re.search(rel_pat, cg) and re.search(rel_pat, cp):
+        parts = re.split(rel_pat, cp)
+        if len(parts) >= 2 and all("," not in p and ";" not in p for p in parts[:-1]) and parts[-1]:
+            cp = parts[-1]
     if cp == cg:
         return True
-    cp_num = cp.replace("\\%", "").rstrip("%").replace(",", "")
-    cg_num = cg.replace("\\%", "").rstrip("%").replace(",", "")
-    try:
-        fp, fg = float(cp_num), float(cg_num)
-        if math.isfinite(fp) and math.isfinite(fg) and abs(fp - fg) <= 1e-6 * max(1.0, abs(fg)):
+    fg = _parse_numeric_value(cg, allow_trailing_units=False)
+    if fg is not None:
+        fp = _parse_numeric_value(cp, allow_trailing_units=True)
+        if fp is not None and abs(fp - fg) <= rel_tol * max(1.0, abs(fg)):
             return True
-    except ValueError:
-        pass
     if sp is not None:
         try:
 
@@ -106,14 +157,21 @@ def math_equal(pred: str | None, gold: str | None) -> bool:
                 e2 = expr.replace(",", "")
                 e2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", e2)
                 e2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", e2)
-                e2 = e2.replace("\\pi", "pi").replace("^", "**")
+                e2 = e2.replace("\\cdot", "*").replace("\\times", "*").replace("\\pi", "pi").replace("^", "**")
                 # Insert implicit multiplication (e.g. 2pi -> 2*pi, 3sqrt(2) -> 3*sqrt(2), 2(x+1) -> 2*(x+1))
                 e2 = re.sub(r"(\d)([a-zA-Z(])", r"\1*\2", e2)
                 e2 = re.sub(r"(\))(\d|[a-zA-Z(])", r"\1*\2", e2)
                 return sp.sympify(e2)
 
-            if sp.simplify(_to_expr(cp) - _to_expr(cg)) == 0:
+            diff_expr = sp.simplify(_to_expr(cp) - _to_expr(cg))
+            if diff_expr == 0:
                 return True
+            if rel_tol > 1e-6:
+                val_p = complex(sp.N(_to_expr(cp)))
+                val_g = complex(sp.N(_to_expr(cg)))
+                if abs(val_p.imag) < 1e-9 and abs(val_g.imag) < 1e-9:
+                    if abs(val_p.real - val_g.real) <= rel_tol * max(1.0, abs(val_g.real)):
+                        return True
         except Exception:
             pass
     return False
@@ -386,9 +444,16 @@ def _vllm_complete_batch(
     return [str(c.get("text", "")) for c in choices]
 
 
-def certify_paired(outcomes_a: list[int], outcomes_b: list[int], *, seed: int = 42) -> dict[str, Any]:
+def certify_paired(
+    outcomes_a: Sequence[int],
+    outcomes_b: Sequence[int],
+    *,
+    seed: int = 42,
+    item_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Exact paired certification of candidate A vs baseline B: exact two-sided McNemar p-value,
-    10,000-resample paired bootstrap 95% CI, and anytime-valid predictable GRAPA e-value."""
+    10,000-resample paired bootstrap 95% CI, and order-invariant predictable GRAPA e-value
+    (Waudby-Smith & Ramdas, 2024; baseline-conditioned variance shrinkage matching arah.eval.sequential)."""
     a = np.asarray(outcomes_a, dtype=np.int64)
     b = np.asarray(outcomes_b, dtype=np.int64)
     if a.shape != b.shape or a.ndim != 1 or a.size == 0:
@@ -396,6 +461,16 @@ def certify_paired(outcomes_a: list[int], outcomes_b: list[int], *, seed: int = 
             f"outcomes_a {a.shape} and outcomes_b {b.shape} must be non-empty 1-D arrays of equal length."
         )
     n = int(a.size)
+    if item_ids is not None:
+        if len(item_ids) != n or len(set(item_ids)) != n:
+            raise ValueError(f"item_ids must contain {n} unique identifiers, got {len(item_ids)}.")
+        order = sorted(
+            range(n),
+            key=lambda i: hashlib.sha256(f"{seed}:{item_ids[i]}".encode()).digest(),
+        )
+    else:
+        order = np.random.default_rng(seed).permutation(n).tolist()
+
     diff = (a - b).astype(np.float64)
     wins = int(np.sum((a == 1) & (b == 0)))
     losses = int(np.sum((a == 0) & (b == 1)))
@@ -413,20 +488,49 @@ def certify_paired(outcomes_a: list[int], outcomes_b: list[int], *, seed: int = 
     boot_means = diff[idx].mean(axis=1)
     ci_low, ci_high = float(np.quantile(boot_means, 0.025)), float(np.quantile(boot_means, 0.975))
 
+    # Order-invariant baseline-conditioned predictable GRAPA e-process on x = (d + 1) / 2 in [0, 1],
+    # m0 = 0.5, prior_var = 0.0625, c = 0.75 (exact match to arah.eval.sequential.grapa_eprocess).
+    m0 = 0.5
+    prior_var = 0.0625
+    lam_cap = 0.75 / m0
+    while lam_cap * m0 >= 1.0:
+        lam_cap = math.nextafter(lam_cap, 0.0)
+    mean_x = 0.0
+    m2_x = 0.0
     log_e = 0.0
-    sum_d = 0.0
-    sum_d2 = 0.0
-    for i in range(n):
-        if i >= 1:
-            mean_prev = sum_d / float(i)
-            var_prev = max(sum_d2 / float(i), 0.25)
-            lam = max(0.0, min(0.5, mean_prev / var_prev))
+    log_e_comp = 0.0
+    for t, pos in enumerate(order):
+        x = min(1.0, max(0.0, 0.5 * (float(diff[pos]) + 1.0)))
+        if t == 0:
+            mu_hat = m0
+            v_hat = prior_var
         else:
+            n1 = float(t + 1)
+            mu_hat = (m0 + float(t) * mean_x) / n1
+            delta_m = mean_x - mu_hat
+            ss = m2_x + float(t) * delta_m * delta_m
+            v_hat = (prior_var / (n1 * n1) + ss) / n1
+        gap = mu_hat - m0
+        if gap <= 0.0:
             lam = 0.0
-        log_e += math.log(max(1e-12, 1.0 + lam * float(diff[i])))
-        sum_d += float(diff[i])
-        sum_d2 += float(diff[i] * diff[i])
-    e_value = math.exp(min(log_e, 50.0))
+        else:
+            denom = v_hat + gap * gap
+            lam = min(lam_cap, gap / denom) if denom > 0.0 else lam_cap
+        inc = math.log1p(lam * (x - m0))
+        # Neumaier compensated summation for log-wealth.
+        s = log_e + inc
+        if abs(log_e) >= abs(inc):
+            log_e_comp += (log_e - s) + inc
+        else:
+            log_e_comp += (inc - s) + log_e
+        log_e = s
+        # Welford online mean/M2 update after observing x.
+        dx = x - mean_x
+        mean_x += dx / float(t + 1)
+        m2_x += dx * (x - mean_x)
+
+    total_log_e = log_e + log_e_comp
+    e_value = math.exp(min(total_log_e, 50.0))
 
     return {
         "n": n,
@@ -438,7 +542,7 @@ def certify_paired(outcomes_a: list[int], outcomes_b: list[int], *, seed: int = 
         "mcnemar_p_two_sided": round(mcnemar_p, 6),
         "bootstrap_95ci": [round(ci_low, 4), round(ci_high, 4)],
         "grapa_e_value": round(e_value, 4),
-        "log_grapa_e": round(log_e, 4),
+        "log_grapa_e": round(total_log_e, 4),
     }
 
 

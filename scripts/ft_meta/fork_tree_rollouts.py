@@ -362,8 +362,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1.0 if run_python_script(script, timeout_sec=3.0) else 0.0
         pred = extract_boxed(content) or extract_boxed(reasoning)
         if item["verifier"] == "exact_output":
-            return 1.0 if _norm_text(pred or "") == _norm_text(item["answer"]) else 0.0
-        return 1.0 if math_equal(pred, item["answer"]) else 0.0
+            cleaned = re.sub(r"\\(?:text|mathrm|mathbf|textbf)\{([^}]*)\}", r"\1", pred or "").strip().strip("$")
+            if _norm_text(cleaned) == _norm_text(item["answer"]):
+                return 1.0
+            if "," not in item["answer"] and _norm_text(cleaned.replace(",", " ")) == _norm_text(item["answer"]):
+                return 1.0
+            return 1.0 if math_equal(cleaned, item["answer"], rel_tol=1e-3) else 0.0
+        rel_tol = 0.02 if "physics_brawl" in str(item.get("domain", "")) else 1e-6
+        return 1.0 if math_equal(pred, item["answer"], rel_tol=rel_tol) else 0.0
 
     model = AutoModelForImageTextToText.from_pretrained(
         args.model_name_or_path,
@@ -447,7 +453,8 @@ def main(argv: list[str] | None = None) -> int:
             out = model(input_ids=ids_t, use_cache=False, logits_to_keep=keep).logits
             logits = (out[0, len(prompt_ids) - 1 : -1] if out.shape[1] == len(full) else out[0, :-1]).float()
             lp = torch.log_softmax(logits, dim=-1)
-            ent = -(lp.exp() * lp).sum(dim=-1)
+            p = lp.exp()
+            ent = -torch.where(p > 0, p * lp, torch.zeros_like(lp)).sum(dim=-1)
             return ent.cpu().tolist()
 
     fork_jobs: list[dict[str, Any]] = []

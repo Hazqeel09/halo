@@ -510,7 +510,8 @@ class OfflineGRPOTrainer(
             selected_logps = selective_log_softmax(logits, target_ids)
             with torch.no_grad():
                 lp_full = F.log_softmax(logits.detach().float(), dim=-1)
-                entropies = -(lp_full.exp() * lp_full).sum(dim=-1)
+                p_full = lp_full.exp()
+                entropies = -torch.where(p_full > 0, p_full * lp_full, torch.zeros_like(lp_full)).sum(dim=-1)
             return selected_logps, entropies
         return self._chunked_completion_logps(
             model, input_ids, attention_mask, logits_to_keep, compute_entropy=True, vision_inputs=vision_inputs

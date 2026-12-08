@@ -361,5 +361,69 @@ def test_invariant_7_and_8_math_equal_contamination_idempotence_and_holdout_budg
     assert strip_project_euler_html("<p>In the diagram shown below, <img src='x.png'/> find the area.</p>") is None
 
 
+def test_grapa_order_invariance_and_ville_null_calibration(tmp_path) -> None:
+    """Formal Invariant I9: order-invariant baseline-conditioned GRAPA e-values satisfy Ville's inequality
+    under H0 and are strictly invariant to adversarial item/benchmark reordering."""
+    rng = np.random.default_rng(2026)
+    n = 160
+    a = [1] * 25 + [0] * 10 + [1] * 60 + [0] * 65
+    b = [0] * 25 + [1] * 10 + [1] * 60 + [0] * 65
+    ids = [f"q_{i}" for i in range(n)]
+    ref = certify_paired(a, b, seed=42, item_ids=ids)
+    # Adversarially reorder (losses first, then ties, then wins; plus 10 random permutations)
+    for perm in [list(reversed(range(n)))] + [rng.permutation(n).tolist() for _ in range(10)]:
+        got = certify_paired([a[i] for i in perm], [b[i] for i in perm], seed=42, item_ids=[ids[i] for i in perm])
+        assert got["grapa_e_value"] == ref["grapa_e_value"]
+        assert got["log_grapa_e"] == ref["log_grapa_e"]
+        assert got["mcnemar_p_two_sided"] == ref["mcnemar_p_two_sided"]
+
+    # HoldoutGuard pooled certification is invariant to benchmark dictionary insertion order
+    g1 = HoldoutGuard(tmp_path / "l1.jsonl", max_sealed_queries=1, alpha=0.05)
+    g2 = HoldoutGuard(tmp_path / "l2.jsonl", max_sealed_queries=1, alpha=0.05)
+    e1 = g1.record_sealed_comparison(
+        candidate_name="c", baseline_name="b", benchmark_outcomes={"math": (a[:80], b[:80]), "code": (a[80:], b[80:])}
+    )
+    e2 = g2.record_sealed_comparison(
+        candidate_name="c", baseline_name="b", benchmark_outcomes={"code": (a[80:], b[80:]), "math": (a[:80], b[:80])}
+    )
+    assert e1["pooled_all"]["grapa_e_value"] == e2["pooled_all"]["grapa_e_value"]
+
+    # Ville's inequality null calibration: E[E_n] <= 1 and P(E_n >= 20) <= 0.05 across 400 null paths
+    null_e = []
+    for s in range(400):
+        p = float(rng.uniform(0.15, 0.85))
+        aa = (rng.random(100) < p).astype(int).tolist()
+        bb = (rng.random(100) < p).astype(int).tolist()
+        null_e.append(certify_paired(aa, bb, seed=s)["grapa_e_value"])
+    assert float(np.mean(null_e)) < 1.15
+    assert float(np.mean(np.asarray(null_e) >= 20.0)) <= 0.05
+
+
+def test_math_equal_physics_and_neginf_entropy_regressions() -> None:
+    """Turn discovered false-negative physics verifier bugs and top_p -inf entropy NaN into permanent regression tests."""
+    # Complex LHS equations, \approx prefixes, LaTeX scientific notation, and trailing physical units
+    assert math_equal(r"V_{2}/V_{1} = 4.5", "4.5")
+    assert math_equal(r"\approx 7.5", "7.5")
+    assert math_equal(r"T \approx 4.86 \cdot 10^4\,\text{s}", "4.86e4")
+    assert math_equal(r"7.5\,\text{m/s}", "7.5")
+    assert math_equal("1.46", "1.47", rel_tol=0.02)
+    assert not math_equal("1.46", "1.47")  # Strict default 1e-6 for MATH-500 / AIME!
+    # Anti-false-positive guards: algebraic expressions with extra terms MUST NOT match numeric gold
+    assert not math_equal("4.5x + 1", "4.5")
+    assert not math_equal("4.5 + 2", "4.5")
+    assert not math_equal("x = 2, y = 3", "3")
+
+    # Safe Shannon entropy on -inf-masked logits (e.g. top_p=0.95) never produces NaN
+    logits = torch.tensor([[2.0, 1.0, float("-inf"), float("-inf")], [0.0, float("-inf"), float("-inf"), float("-inf")]])
+    lp = torch.log_softmax(logits, dim=-1)
+    p = lp.exp()
+    ent = -torch.where(p > 0, p * lp, torch.zeros_like(lp)).sum(dim=-1)
+    assert torch.isfinite(ent).all()
+    assert float(ent[1]) == pytest.approx(0.0, abs=1e-6)
+    p0 = math.exp(2.0) / (math.exp(2.0) + math.exp(1.0))
+    p1 = 1.0 - p0
+    assert float(ent[0]) == pytest.approx(-(p0 * math.log(p0) + p1 * math.log(p1)), abs=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
