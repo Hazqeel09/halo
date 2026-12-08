@@ -30,7 +30,7 @@ class ProjectedTarget:
     """A no-grad target of :func:`projected_distillation_terms`: ``project`` maps its ``rows``, aligned with the
     student's, to ``[rows, vocab]`` logits, compared by ``loss_fn``. ``width`` cuts the student's logits to the compared
     vocabulary, ``None`` keeps them whole; ``gates`` adds the detached gold-token gate against this target;
-    ``track_entropies`` adds detached student and target token entropies inside the same chunk."""
+    ``track_entropies`` adds detached student and target token entropies; ``alt_loss_fn`` adds a second divergence."""
 
     loss_fn: Callable[..., torch.Tensor]
     project: Callable[..., torch.Tensor]
@@ -38,6 +38,7 @@ class ProjectedTarget:
     width: int | None = None
     gates: bool = False
     track_entropies: bool = False
+    alt_loss_fn: Callable[..., torch.Tensor] | None = None
 
 
 def logits_forward_inputs(inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -341,17 +342,24 @@ def token_divergence_and_entropies(
     teacher_logits: torch.Tensor,
     temperature: float,
     hard_labels: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(divergence, student_entropy, teacher_entropy)`` per token from one chunked pass."""
+    *,
+    alt_loss_fn: Callable | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(divergence, [alt_divergence,] student_entropy, teacher_entropy)`` per token from one chunked pass."""
 
     def per_token(student: torch.Tensor, teacher: torch.Tensor, *labels: torch.Tensor) -> torch.Tensor:
         divergence = _vocab_summed_divergence(loss_fn, student, teacher, temperature, *labels)
-        h_stu = token_entropy(student, temperature).to(divergence.dtype)
-        h_tea = token_entropy(teacher, temperature).to(divergence.dtype)
-        return torch.stack([divergence, h_stu, h_tea], dim=-1)
+        cols = [divergence]
+        if alt_loss_fn is not None:
+            cols.append(_vocab_summed_divergence(alt_loss_fn, student, teacher, temperature, *labels))
+        cols.append(token_entropy(student, temperature).to(divergence.dtype))
+        cols.append(token_entropy(teacher, temperature).to(divergence.dtype))
+        return torch.stack(cols, dim=-1)
 
     labels = (hard_labels,) if hard_labels is not None and uses_hard_labels(loss_fn) else ()
     packed = map_token_chunks(per_token, student_logits, teacher_logits, *labels)
+    if alt_loss_fn is not None:
+        return packed[..., 0], packed[..., 1], packed[..., 2].detach(), packed[..., 3].detach()
     return packed[..., 0], packed[..., 1].detach(), packed[..., 2].detach()
 
 
@@ -364,8 +372,9 @@ def projected_divergence_and_entropies(
     temperature: float,
     *,
     vocab: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Chunked ``(divergence, student_entropy, teacher_entropy)`` ``[N]`` without materializing ``[N, vocab]``."""
+    alt_loss_fn: Callable | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunked ``(divergence, [alt_divergence,] student_entropy, teacher_entropy)`` without ``[N, vocab]``."""
     student_inputs = len(student_rows)
 
     def per_token(*rows: torch.Tensor) -> torch.Tensor:
@@ -373,12 +382,17 @@ def projected_divergence_and_entropies(
             target = teacher_logits(*rows[student_inputs:])
         student = student_logits(*rows[:student_inputs])
         divergence = _vocab_summed_divergence(loss_fn, student, target, temperature)
-        h_stu = token_entropy(student, temperature).to(divergence.dtype)
-        h_tea = token_entropy(target, temperature).to(divergence.dtype)
-        return torch.stack([divergence, h_stu, h_tea], dim=-1)
+        cols = [divergence]
+        if alt_loss_fn is not None:
+            cols.append(_vocab_summed_divergence(alt_loss_fn, student, target, temperature))
+        cols.append(token_entropy(student, temperature).to(divergence.dtype))
+        cols.append(token_entropy(target, temperature).to(divergence.dtype))
+        return torch.stack(cols, dim=-1)
 
     chunks = checkpointed_chunks(per_token, *student_rows, *teacher_rows, chunk_rows=logit_chunk_rows(vocab))
     packed = torch.cat(list(chunks))
+    if alt_loss_fn is not None:
+        return packed[:, 0], packed[:, 1], packed[:, 2].detach(), packed[:, 3].detach()
     return packed[:, 0], packed[:, 1].detach(), packed[:, 2].detach()
 
 
@@ -480,6 +494,10 @@ def projected_distillation_terms(
             start += len(target.rows)
             compared = student if target.width is None else student[..., : target.width]
             terms.append(_vocab_summed_divergence(target.loss_fn, compared, target_logits, temperature, labels))
+            if target.alt_loss_fn is not None:
+                terms.append(
+                    _vocab_summed_divergence(target.alt_loss_fn, compared, target_logits, temperature, labels)
+                )
             if target.gates:
                 terms.append(_hard_labels_gate(compared, target_logits, labels))
             if target.track_entropies:

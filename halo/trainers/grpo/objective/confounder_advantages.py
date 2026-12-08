@@ -35,6 +35,8 @@ class DebiasDiagnostics:
     variance_removed_fraction: float
     outcome_tier_gap: float | None
     james_stein_shrinkage: float | None
+    empirical_bayes_mode: str | None = None
+    teacher_tiebreak_applied: bool = False
 
 
 def _completion_to_text_and_think(completion: Any) -> tuple[str, int]:
@@ -181,16 +183,68 @@ def debias_group_rewards(
     return cleaned, beta, within_dof, var_removed, tier_gap
 
 
-def compute_james_stein_group_advantages(
+def apply_teacher_tiebreak(
+    rewards_by_group: Sequence[Sequence[float]],
+    teacher_scores_by_group: Sequence[Sequence[float]],
+    *,
+    weight: float,
+    outcome_dominant: bool = True,
+    tier_gap: float | None = None,
+) -> list[list[float]]:
+    """Add strictly outcome-dominant privileged-teacher process credit to break all-pass and all-fail ties."""
+    if weight <= 0.0:
+        return [list(map(float, g)) for g in rewards_by_group]
+    if len(teacher_scores_by_group) != len(rewards_by_group):
+        raise ValueError(
+            f"teacher_scores has {len(teacher_scores_by_group)} groups but rewards has {len(rewards_by_group)}."
+        )
+    effective_gap = (
+        tier_gap
+        if tier_gap is not None
+        else (_detect_outcome_tier_gap(rewards_by_group) if outcome_dominant else None)
+    )
+    if effective_gap is not None:
+        scale = float(weight) * effective_gap
+    else:
+        variances = [float(np.var(g, ddof=1)) for g in rewards_by_group if len(g) >= 2]
+        pooled_std = math.sqrt(max(float(np.mean(variances)), 0.0)) if variances else 1.0
+        scale = float(weight) * max(pooled_std, 1e-3)
+
+    out: list[list[float]] = []
+    for idx, (rewards, t_scores) in enumerate(zip(rewards_by_group, teacher_scores_by_group, strict=True)):
+        if len(rewards) != len(t_scores):
+            raise ValueError(f"Offline GRPO row {idx}: {len(rewards)} rewards but {len(t_scores)} teacher_scores.")
+        r_arr = np.asarray(rewards, dtype=np.float64)
+        t_arr = np.asarray(t_scores, dtype=np.float64)
+        if not np.all(np.isfinite(t_arr)):
+            raise ValueError(f"Non-finite teacher_score in completion group {idx}: {t_scores}")
+        if r_arr.size < 2:
+            out.append(r_arr.tolist())
+            continue
+        t_std = float(np.std(t_arr))
+        if t_std <= 1e-12:
+            out.append(r_arr.tolist())
+            continue
+        z_tea = (t_arr - float(np.mean(t_arr))) / t_std
+        # Smoothly bounded strictly inside (-scale, +scale) so combined with Chamberlain's 0.25*gap bound
+        # (and weight <= 0.20), total non-outcome adjustment stays strictly inside (-0.45*gap, +0.45*gap).
+        delta = scale * np.tanh(z_tea)
+        out.append((r_arr + delta).tolist())
+    return out
+
+
+def compute_empirical_bayes_group_advantages(
     rewards_by_group: Sequence[Sequence[float]],
     *,
     best_completion_emphasis: float | str = 0.0,
-) -> tuple[list[list[float]], float]:
-    """Positive-part James-Stein empirical-Bayes shrinkage of group baselines across a split."""
+    prior_strength: float = 0.0,
+    raw_rewards_by_group: Sequence[Sequence[float]] | None = None,
+) -> tuple[list[list[float]], float, str]:
+    """Positive-part James-Stein or Beta-Binomial empirical-Bayes shrinkage of group baselines across a split."""
     group_arrays = [np.asarray(g, dtype=np.float64) for g in rewards_by_group]
     multi_idx = [i for i, arr in enumerate(group_arrays) if arr.size >= 2]
     if not multi_idx:
-        return [np.zeros_like(arr).tolist() for arr in group_arrays], 1.0
+        return [np.zeros_like(arr).tolist() for arr in group_arrays], 1.0, "none"
 
     means = np.asarray([float(np.mean(group_arrays[i])) for i in multi_idx], dtype=np.float64)
     variances = np.asarray([float(np.var(group_arrays[i], ddof=1)) for i in multi_idx], dtype=np.float64)
@@ -198,20 +252,55 @@ def compute_james_stein_group_advantages(
 
     n_groups = means.size
     grand_mean = float(np.mean(means))
-    sigma_b2 = float(np.mean(variances / sizes))
-    ss_between = float(np.sum((means - grand_mean) ** 2))
-    if n_groups >= 4 and ss_between > 1e-12:
-        shrinkage = max(0.0, 1.0 - ((n_groups - 3.0) * sigma_b2) / ss_between)
-    else:
-        shrinkage = 1.0
 
-    pooled_std = math.sqrt(max(float(np.mean(variances)), 0.0))
+    ref_groups = raw_rewards_by_group if raw_rewards_by_group is not None else rewards_by_group
+    ref_vals = np.concatenate([np.asarray(ref_groups[i], dtype=np.float64) for i in multi_idx])
+    is_unit_verifier = bool(np.min(ref_vals) >= -1e-6 and np.max(ref_vals) <= 1.0 + 1e-6)
+
+    if prior_strength > 0.0 and is_unit_verifier and n_groups >= 2:
+        # Exact Beta-Binomial Law-of-Total-Variance method-of-moments concentration M = alpha + beta on raw [0, 1]
+        # verifier outcomes, floored by prior_strength so zero-variance binary groups keep calibrated shrinkage.
+        raw_means = np.asarray([float(np.mean(ref_groups[i])) for i in multi_idx], dtype=np.float64)
+        mu = float(np.clip(np.mean(raw_means), 1e-6, 1.0 - 1e-6))
+        bernoulli_var = mu * (1.0 - mu)
+        g_inv_mean = float(np.mean(1.0 / sizes))
+        s2_between = float(np.var(raw_means, ddof=1))
+        denom_mom = max(1.0 - g_inv_mean, 1e-9)
+        tau2 = max(0.0, (s2_between - bernoulli_var * g_inv_mean) / denom_mom)
+        if tau2 > 1e-12 and bernoulli_var > tau2:
+            m_hat = (bernoulli_var - tau2) / tau2
+        elif tau2 <= 1e-12:
+            m_hat = 1e6
+        else:
+            m_hat = 0.0
+        m_eff = max(m_hat, float(prior_strength))
+        per_group_shrinkage = sizes / (sizes + m_eff)
+        mean_shrinkage = float(np.mean(per_group_shrinkage))
+        pooled_std = math.sqrt(max(float(np.mean(variances)), bernoulli_var))
+        eb_mode = "beta_binomial"
+    else:
+        sigma_b2 = float(np.mean(variances / sizes))
+        ss_between = float(np.sum((means - grand_mean) ** 2))
+        if n_groups >= 4 and ss_between > 1e-12:
+            js_scalar = max(0.0, 1.0 - ((n_groups - 3.0) * sigma_b2) / ss_between)
+        else:
+            js_scalar = 1.0
+        if prior_strength > 0.0:
+            per_group_shrinkage = np.minimum(js_scalar, sizes / (sizes + float(prior_strength)))
+            eb_mode = "james_stein_prior"
+        else:
+            per_group_shrinkage = np.full(n_groups, js_scalar, dtype=np.float64)
+            eb_mode = "james_stein"
+        mean_shrinkage = float(np.mean(per_group_shrinkage))
+        pooled_std = math.sqrt(max(float(np.mean(variances)), 0.0))
+
     std_floor = max(0.5 * pooled_std, STD_EPS)
 
     out: list[list[float]] = [np.zeros_like(arr).tolist() for arr in group_arrays]
     for pos, idx in enumerate(multi_idx):
         arr = group_arrays[idx]
-        baseline = grand_mean + shrinkage * (float(means[pos]) - grand_mean)
+        shrink_i = float(per_group_shrinkage[pos])
+        baseline = grand_mean + shrink_i * (float(means[pos]) - grand_mean)
         group_std = math.sqrt(max(float(variances[pos]), 0.0))
         denom = max(group_std, std_floor) + STD_EPS
         adv = (arr - baseline) / denom
@@ -223,7 +312,19 @@ def compute_james_stein_group_advantages(
         if factor > 1.0:
             adv[arr == np.max(arr)] *= factor
         out[idx] = np.clip(adv, -10.0, 10.0).tolist()
-    return out, shrinkage
+    return out, mean_shrinkage, eb_mode
+
+
+def compute_james_stein_group_advantages(
+    rewards_by_group: Sequence[Sequence[float]],
+    *,
+    best_completion_emphasis: float | str = 0.0,
+) -> tuple[list[list[float]], float]:
+    """Positive-part James-Stein empirical-Bayes shrinkage of group baselines across a split."""
+    advs, shrinkage, _ = compute_empirical_bayes_group_advantages(
+        rewards_by_group, best_completion_emphasis=best_completion_emphasis, prior_strength=0.0
+    )
+    return advs, shrinkage
 
 
 def score_offline_groups(
@@ -236,8 +337,11 @@ def score_offline_groups(
     confounder_ridge_alpha: float,
     confounder_outcome_dominant: bool,
     james_stein_baseline: bool,
+    james_stein_prior_strength: float = 0.0,
+    teacher_scores_by_group: Sequence[Sequence[float]] | None = None,
+    teacher_tiebreak_weight: float = 0.0,
 ) -> tuple[list[list[float]], DebiasDiagnostics]:
-    """Compute split-level offline GRPO advantages with optional Chamberlain debiasing and James-Stein shrinkage."""
+    """Compute split-level offline GRPO advantages with Chamberlain debiasing, teacher tie-breaking, and EB."""
     for idx, (comps, rews) in enumerate(zip(completions_by_group, rewards_by_group, strict=True)):
         if len(comps) != len(rews):
             raise ValueError(
@@ -248,10 +352,12 @@ def score_offline_groups(
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Non-finite reward in completion group {idx}: {rews}")
 
-    working_rewards: list[list[float]] = [list(map(float, g)) for g in rewards_by_group]
+    raw_rewards: list[list[float]] = [list(map(float, g)) for g in rewards_by_group]
+    working_rewards: list[list[float]] = [list(g) for g in raw_rewards]
     betas = np.zeros(len(_CONFOUNDER_NAMES), dtype=np.float64)
     within_dof = sum(max(0, len(g) - 1) for g in working_rewards)
     var_removed = 0.0
+    raw_tier_gap = _detect_outcome_tier_gap(raw_rewards) if confounder_outcome_dominant else None
     tier_gap: float | None = None
 
     if confounder_debias:
@@ -263,10 +369,32 @@ def score_offline_groups(
             outcome_dominant=confounder_outcome_dominant,
         )
 
+    teacher_applied = False
+    if teacher_tiebreak_weight > 0.0:
+        if teacher_scores_by_group is None:
+            raise ValueError(
+                f"teacher_tiebreak_weight={teacher_tiebreak_weight} requires dataset column 'teacher_scores', "
+                f"which was not provided."
+            )
+        working_rewards = apply_teacher_tiebreak(
+            working_rewards,
+            teacher_scores_by_group,
+            weight=teacher_tiebreak_weight,
+            outcome_dominant=confounder_outcome_dominant,
+            tier_gap=raw_tier_gap,
+        )
+        if tier_gap is None:
+            tier_gap = raw_tier_gap
+        teacher_applied = True
+
     shrinkage: float | None = None
+    eb_mode: str | None = None
     if james_stein_baseline:
-        advantages, shrinkage = compute_james_stein_group_advantages(
-            working_rewards, best_completion_emphasis=best_completion_emphasis
+        advantages, shrinkage, eb_mode = compute_empirical_bayes_group_advantages(
+            working_rewards,
+            best_completion_emphasis=best_completion_emphasis,
+            prior_strength=james_stein_prior_strength,
+            raw_rewards_by_group=raw_rewards,
         )
     else:
         advantages = [compute_group_advantages(g, advantage_method, best_completion_emphasis) for g in working_rewards]
@@ -279,5 +407,7 @@ def score_offline_groups(
         variance_removed_fraction=float(var_removed),
         outcome_tier_gap=tier_gap,
         james_stein_shrinkage=shrinkage,
+        empirical_bayes_mode=eb_mode,
+        teacher_tiebreak_applied=teacher_applied,
     )
     return advantages, diagnostics

@@ -114,6 +114,28 @@ class SDPGArguments(ValidatedConfig):
             "Refused off its default when sdpg_fork_shield_quantile is 0."
         },
     )
+    sdpg_fork_wrong_loss: Literal["", "reverse_kl", "forward_kl", "unnormalized_kl", "jensen_shannon"] = field(
+        default="",
+        metadata={
+            "help": "Optional divergence used on wrong/ineligible rows (row_apply_mask=False) when Fork-Shield is "
+            "active, e.g. 'forward_kl' for mode-covering teacher redirects on failed rollouts. Empty = same as "
+            "sdpg_loss. Refused off its default when sdpg_fork_shield_quantile is 0."
+        },
+    )
+    sdpg_martingale_alpha: float = field(
+        default=0.0,
+        metadata={
+            "help": "Anytime-valid plug-in conformal test martingale significance level alpha in (0, 1) for online "
+            "OPD collapse governance (0 = off). Dampens beta smoothly once log M_t exceeds log(1 / alpha)."
+        },
+    )
+    sdpg_martingale_warmup_steps: int = field(
+        default=4,
+        metadata={
+            "help": "Optimizer steps (>= 2) used to calibrate the conformal martingale baseline anchor before "
+            "testing drift. Refused off its default when sdpg_martingale_alpha is 0."
+        },
+    )
 
     @staticmethod
     def sdpg_field_names(exclude: frozenset[str] = frozenset()) -> tuple[str, ...]:
@@ -151,11 +173,19 @@ class SDPGArguments(ValidatedConfig):
         require_finite(type(self).__name__, ge=0, lt=1, sdpg_fork_shield_quantile=self.sdpg_fork_shield_quantile)
         require_finite(type(self).__name__, ge=0, sdpg_fork_shield_min_drop=self.sdpg_fork_shield_min_drop)
         require_finite(type(self).__name__, ge=0, lt=1, sdpg_fork_shield_floor=self.sdpg_fork_shield_floor)
+        if self.sdpg_fork_wrong_loss and self.sdpg_fork_wrong_loss not in get_args(SelfDistillationLoss):
+            raise ValueError(
+                f"sdpg_fork_wrong_loss must be '' or one of {get_args(SelfDistillationLoss)}, "
+                f"got {self.sdpg_fork_wrong_loss!r}"
+            )
+        require_finite(type(self).__name__, ge=0, lt=1, sdpg_martingale_alpha=self.sdpg_martingale_alpha)
+        require_int(type(self).__name__, ge=2, sdpg_martingale_warmup_steps=self.sdpg_martingale_warmup_steps)
         if self.sdpg_beta_base == 0.0:
             reject_non_default_args(
-                "The OPD fork shield when OPD is off (sdpg_beta_base: 0)",
+                "The OPD fork shield and martingale governor when OPD is off (sdpg_beta_base: 0)",
                 self,
                 "sdpg_fork_shield_quantile",
+                "sdpg_martingale_alpha",
             )
         if self.sdpg_fork_shield_quantile == 0.0:
             reject_non_default_args(
@@ -163,6 +193,13 @@ class SDPGArguments(ValidatedConfig):
                 self,
                 "sdpg_fork_shield_min_drop",
                 "sdpg_fork_shield_floor",
+                "sdpg_fork_wrong_loss",
+            )
+        if self.sdpg_martingale_alpha == 0.0:
+            reject_non_default_args(
+                "The OPD conformal martingale governor when off (sdpg_martingale_alpha: 0)",
+                self,
+                "sdpg_martingale_warmup_steps",
             )
         self._validate_hint_template()
 

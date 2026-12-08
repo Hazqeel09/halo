@@ -190,10 +190,16 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         # The GRPO loss forward hands the student's completion rows to the term, so the student runs forward and
         # backward once.
         entropies: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        term = CompletionTerm(gate, functools.partial(self._opd_scores, teacher_hidden, entropies=entropies))
+        row_is_pos = (inputs["advantages"] > 0).view(-1)
+        term = CompletionTerm(
+            gate,
+            functools.partial(self._opd_scores, teacher_hidden, entropies=entropies, row_is_pos=row_is_pos),
+        )
         with self._scoring_with_completion_term(term):
             loss = super()._compute_loss(model, inputs)
-        opd_per_token, h_stu, h_tea = self._opd_token_divergence(model, prefix, completion, term, entropies)
+        opd_per_token, h_stu, h_tea = self._opd_token_divergence(
+            model, prefix, completion, term, entropies, row_is_pos=row_is_pos
+        )
 
         # Rows padding an eval split's final round repeat its first rows, so the OPD mean reads the split's own.
         real_rows = self.eval_split_rows(gate.size(0))
@@ -213,8 +219,13 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
             real_gate = real_gate * shield_weights.to(real_gate.dtype)
         opd = pooled_token_mean(split_rows_head(opd_per_token, real_rows), real_gate)
 
-        beta = self._opd_beta()
-        metrics = {**self._opd_metrics(opd, beta), **fork_metrics}
+        beta, martingale_metrics = self._apply_martingale_damping(
+            self._opd_beta(),
+            training=model.training,
+            fork_metrics=fork_metrics,
+            opd_loss=opd,
+        )
+        metrics = {**self._opd_metrics(opd, beta), **fork_metrics, **martingale_metrics}
         self.store_batch_metrics(metrics, "train" if model.training else "eval", real_rows)
         # TRL normalizes inside _compute_loss, so an undivided per-microbatch OPD mean inflates beta by grad_accum.
         if model.training:
@@ -228,6 +239,8 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         completion,
         term: CompletionTerm,
         entropies: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        *,
+        row_is_pos: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """``([B, C] divergence, student_entropy or None, teacher_entropy or None)``."""
         completion_ids = completion[0]
@@ -264,14 +277,25 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
                 ]
             )
             return div, None, None
+        wrong_fn = self._wrong_row_loss_fn()
         divs, h_stus, h_teas = [], [], []
+        offset = 0
         for student, teacher in zip(term.logits, teacher_logits.split(rows), strict=True):
-            d_i, hs_i, ht_i = token_divergence_and_entropies(
-                self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature
-            )
+            n_r = student.size(0)
+            if wrong_fn is not None and row_is_pos is not None:
+                d_i, w_i, hs_i, ht_i = token_divergence_and_entropies(
+                    self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature, alt_loss_fn=wrong_fn
+                )
+                sel = row_is_pos[offset : offset + n_r].to(device=d_i.device).unsqueeze(1)
+                d_i = torch.where(sel, d_i, w_i)
+            else:
+                d_i, hs_i, ht_i = token_divergence_and_entropies(
+                    self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature
+                )
             divs.append(d_i)
             h_stus.append(hs_i)
             h_teas.append(ht_i)
+            offset += n_r
         return torch.cat(divs), torch.cat(h_stus), torch.cat(h_teas)
 
     def _opd_scores(
@@ -281,21 +305,38 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         student: list[torch.Tensor],
         positions: torch.Tensor,
         entropies: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        row_is_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The divergence at ``positions`` of the ``[B, C]`` window, both sides projected through the head the GRPO
         sweep gathered: the student's with a gradient, from the head inputs its log-probs read, the teacher's without
         one and without the adapters' dropout, as its eval-mode pass runs."""
         teacher = head.head_inputs(teacher_hidden.flatten(0, 1).index_select(0, positions), dropout=False)
         if entropies is not None and self.sdpg.sdpg_fork_shield_quantile > 0.0:
-            div, h_stu, h_tea = projected_divergence_and_entropies(
-                self.sdpg_loss_fn,
-                head.project,
-                student,
-                head.project,
-                teacher,
-                self.sdpg.sdpg_temperature,
-                vocab=head.width,
-            )
+            wrong_fn = self._wrong_row_loss_fn()
+            if wrong_fn is not None and row_is_pos is not None:
+                div, wrong_div, h_stu, h_tea = projected_divergence_and_entropies(
+                    self.sdpg_loss_fn,
+                    head.project,
+                    student,
+                    head.project,
+                    teacher,
+                    self.sdpg.sdpg_temperature,
+                    vocab=head.width,
+                    alt_loss_fn=wrong_fn,
+                )
+                width = teacher_hidden.size(1)
+                pos_row_mask = row_is_pos.to(device=positions.device).index_select(0, positions // width)
+                div = torch.where(pos_row_mask, div, wrong_div)
+            else:
+                div, h_stu, h_tea = projected_divergence_and_entropies(
+                    self.sdpg_loss_fn,
+                    head.project,
+                    student,
+                    head.project,
+                    teacher,
+                    self.sdpg.sdpg_temperature,
+                    vocab=head.width,
+                )
             entropies.append((positions.detach(), h_stu, h_tea))
             return div
         return projected_divergence(

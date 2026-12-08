@@ -1,0 +1,95 @@
+#!/usr/bin/env python
+"""Walsh-Hadamard Boolean hypercube epistasis decomposition and diagonal Fisher-Pareto rank-preserving LoRA merging."""
+
+import json
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from scripts.ft_meta.fisher_epistasis_merge import (
+    _svd_compress_low_rank_sum,
+    fisher_pareto_merge_lora,
+    walsh_hadamard_epistasis,
+)
+
+
+def test_walsh_hadamard_epistasis_recovers_exact_main_effects_and_synergy():
+    """Planted 3-expert landscape with known additive main effects and pairwise synergy/interference."""
+    scores = {}
+    for x0 in (0, 1):
+        for x1 in (0, 1):
+            for x2 in (0, 1):
+                # True synthetic Boolean landscape with additive + pairwise epistasis terms.
+                y = 0.70 + 0.05 * x0 + 0.08 * x1 + 0.03 * x2 + 0.04 * (x0 * x1) - 0.02 * (x1 * x2)
+                scores[(x0, x1, x2)] = y
+    rep = walsh_hadamard_epistasis(scores, n_experts=3)
+    assert rep["best_subset"] == [1, 1, 1]
+    assert rep["best_score"] == pytest.approx(0.88)
+    assert rep["base_score"] == pytest.approx(0.70)
+    # Pairwise synergy of (0, 1) is +0.04, of (1, 2) is -0.02, of (0, 2) is 0.0.
+    assert rep["pairwise_synergy"]["expert_0x1"] == pytest.approx(0.04, abs=1e-12)
+    assert rep["pairwise_synergy"]["expert_1x2"] == pytest.approx(-0.02, abs=1e-12)
+    assert rep["pairwise_synergy"]["expert_0x2"] == pytest.approx(0.0, abs=1e-12)
+    assert 0.0 < rep["epistasis_fraction"] < 0.2
+
+
+def test_svd_compress_low_rank_sum_is_exact_without_dense_materialization():
+    gen = torch.Generator().manual_seed(0)
+    b1, a1 = torch.randn(64, 4, generator=gen), torch.randn(4, 48, generator=gen)
+    b2, a2 = torch.randn(64, 4, generator=gen), torch.randn(4, 48, generator=gen)
+    b_m, a_m, retained = _svd_compress_low_rank_sum([b1, b2], [a1, a2], [0.6, 0.4], target_rank=8)
+    assert retained == pytest.approx(1.0, abs=1e-10)
+    exact = 0.6 * (b1 @ a1) + 0.4 * (b2 @ a2)
+    torch.testing.assert_close(b_m @ a_m, exact, rtol=1e-5, atol=1e-5)
+
+
+def test_fisher_pareto_merge_lora_preserves_orthogonal_channels_without_dilution(tmp_path):
+    """On channels where expert 0 has high Fisher and expert 1 has zero Fisher, diagonal Fisher-Pareto merging keeps
+    100% of expert 0's weight delta (no 50% linear-averaging dilution), and vice versa."""
+    d_out, d_in, r = 16, 12, 4
+    cfg = {"r": r, "lora_alpha": 8, "peft_type": "LORA"}
+    k_a = "base_model.model.layers.0.mlp.up_proj.lora_A.weight"
+    k_b = "base_model.model.layers.0.mlp.up_proj.lora_B.weight"
+
+    gen = torch.Generator().manual_seed(5)
+    b0 = torch.zeros(d_out, r)
+    b0[:8] = torch.randn(8, r, generator=gen)
+    a0 = torch.randn(r, d_in, generator=gen)
+    b1 = torch.zeros(d_out, r)
+    b1[8:] = torch.randn(8, r, generator=gen)
+    a1 = torch.randn(r, d_in, generator=gen)
+
+    # Diagonal Fisher: expert 0 owns rows 0..7, expert 1 owns rows 8..15.
+    f0 = torch.zeros(d_out, r)
+    f0[:8] = 10.0
+    f1 = torch.zeros(d_out, r)
+    f1[8:] = 10.0
+
+    d0, d1, out = tmp_path / "e0", tmp_path / "e1", tmp_path / "merged"
+    for d, st, f in ((d0, {k_a: a0, k_b: b0}, {k_b: f0}), (d1, {k_a: a1, k_b: b1}, {k_b: f1})):
+        d.mkdir()
+        (d / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file(st, str(d / "adapter_model.safetensors"))
+        save_file(f, str(d / "fisher.safetensors"))
+
+    rep = fisher_pareto_merge_lora(
+        [d0, d1],
+        [0.5, 0.5],
+        out,
+        fisher_paths=[d0 / "fisher.safetensors", d1 / "fisher.safetensors"],
+        target_rank=8,
+    )
+    assert rep["n_tensors"] == 2
+    assert rep["used_fisher_weighting"] is True
+    assert rep["mean_svd_energy_retained"] == pytest.approx(1.0, abs=1e-10)
+    merged = load_file(str(out / "adapter_model.safetensors"))
+    out_cfg = json.loads((out / "adapter_config.json").read_text(encoding="utf-8"))
+    # Account for out_scale = alpha / target_rank vs expert scale = alpha / r: effective delta is (alpha/r_out) * B_m @ A_m
+    eff_merged = (out_cfg["lora_alpha"] / out_cfg["r"]) * (merged[k_b] @ merged[k_a])
+    eff_target = (8.0 / r) * (b0 @ a0 + b1 @ a1)  # 100% of each expert on its disjoint rows (ZERO 0.5 dilution!)
+    torch.testing.assert_close(eff_merged, eff_target, rtol=1e-4, atol=1e-4)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

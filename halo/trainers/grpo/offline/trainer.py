@@ -73,6 +73,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
     reject_encoder_decoder,
     reject_image_batches_cut_per_row,
+    reject_missing_teacher_scores,
     reject_offline_cp_options,
     reject_offline_pp_options,
     reject_offline_vlm_parallelism,
@@ -170,6 +171,7 @@ class OfflineGRPOTrainer(
             presharded=kwargs.get("dataset_presharded", False),
         )
         reject_presharded_pooled_advantages(args, presharded=kwargs.get("dataset_presharded", False))
+        reject_missing_teacher_scores(train_dataset, eval_dataset, args)
         # Read by LogprobScoringMixin: CP always scores through the chunked sweep, PP refuses it.
         self._use_chunked_grpo_logprobs = args.use_chunked_grpo_logprobs or (
             parallelism_config is not None and parallelism_config.is_cp_mode

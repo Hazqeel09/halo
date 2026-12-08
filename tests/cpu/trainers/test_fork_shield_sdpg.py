@@ -16,9 +16,11 @@ from halo.configs.distillation import SDPGArguments, SelfDistillScriptArguments
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.distillation.divergences import (
     fork_shield_weights,
+    forward_kl_loss,
     require_divergence,
     reverse_kl_loss,
 )
+from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
 from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
 from tests.common.models import TINY_QWEN3_CONFIG
@@ -97,6 +99,9 @@ def _self_distill_trainer(
     quantile: float = 0.75,
     min_drop: float = 0.0,
     floor: float = 0.0,
+    wrong_loss: str = "",
+    martingale_alpha: float = 0.0,
+    martingale_warmup_steps: int = 4,
     sdpg_loss: str = "reverse_kl",
     reference=None,
     opd_exclude_eos: bool = True,
@@ -111,8 +116,13 @@ def _self_distill_trainer(
         sdpg_fork_shield_quantile=quantile,
         sdpg_fork_shield_min_drop=min_drop,
         sdpg_fork_shield_floor=floor,
+        sdpg_fork_wrong_loss=wrong_loss,
+        sdpg_martingale_alpha=martingale_alpha,
+        sdpg_martingale_warmup_steps=martingale_warmup_steps,
     )
     trainer.sdpg_loss_fn = require_divergence(sdpg_loss, jsd_beta=0.5)
+    trainer.sdpg_wrong_loss_fn = require_divergence(wrong_loss, jsd_beta=0.5) if wrong_loss else None
+    trainer._martingale_governor = None
     trainer.reference_kl_coef = ALPHA if reference is not None else 0.0
     trainer.reference_kl_loss_fn = require_divergence("unnormalized_kl") if reference is not None else None
     trainer._reference_model = reference
@@ -402,8 +412,145 @@ def test_fork_shield_config_validation_refuses_invalid_and_silent_noop_values():
         SDPGArguments(sdpg_fork_shield_quantile=0.0, sdpg_fork_shield_min_drop=0.2)
     with pytest.raises(ValueError, match="sdpg_fork_shield_quantile"):
         SDPGArguments(sdpg_fork_shield_quantile=0.0, sdpg_fork_shield_floor=0.1)
+    with pytest.raises(ValueError, match="sdpg_fork_shield_quantile"):
+        SDPGArguments(sdpg_fork_shield_quantile=0.0, sdpg_fork_wrong_loss="forward_kl")
+    with pytest.raises(ValueError, match="sdpg_martingale_alpha"):
+        SDPGArguments(sdpg_martingale_alpha=0.0, sdpg_martingale_warmup_steps=8)
+    with pytest.raises(ValueError, match="sdpg_martingale_alpha"):
+        SDPGArguments(sdpg_martingale_alpha=1.0)
     with pytest.raises(ValueError, match="sdpg_beta_base"):
         SelfDistillScriptArguments(sdpg_beta_base=0.0, sdpg_fork_shield_quantile=0.8)
+    with pytest.raises(ValueError, match="sdpg_beta_base"):
+        SelfDistillScriptArguments(sdpg_beta_base=0.0, sdpg_martingale_alpha=0.05)
+
+
+def test_bidirectional_fork_sdpg_routes_wrong_rows_to_forward_kl_with_chunked_parity():
+    """When confidence_weight_opd=False and sdpg_fork_wrong_loss='forward_kl', positive-confidence rows run
+    Fork-Shielded reverse KL while zero-confidence (wrong) rows run unshielded forward KL, matching between
+    chunked and full-logits paths and holding zero vocab planes for backward."""
+    batch = _self_distill_batch(confidence_weights=torch.tensor([1.0, 0.0, 1.0], dtype=torch.float64))
+    trainer = _self_distill_trainer(
+        _student(peft=True),
+        quantile=0.65,
+        floor=0.0,
+        wrong_loss="forward_kl",
+        confidence_weight_opd=False,
+        reference=_reference(),
+    )
+    full_loss, full_grads, full_metrics = _run_self_distill_step(trainer, batch, chunked=False)
+    chunk_loss, chunk_grads, chunk_metrics = _run_self_distill_step(trainer, batch, chunked=True)
+    torch.testing.assert_close(chunk_loss, full_loss, rtol=FP32_RTOL, atol=1e-9)
+    for key in full_metrics:
+        torch.testing.assert_close(
+            torch.as_tensor(chunk_metrics[key]), torch.as_tensor(full_metrics[key]), rtol=FP32_RTOL, atol=1e-9
+        )
+    floor_norm = FP32_RTOL * max(g.norm() for g in full_grads.values() if g is not None)
+    for name, grad in chunk_grads.items():
+        if full_grads[name] is None:
+            assert grad is None
+            continue
+        err = (grad - full_grads[name]).norm() / torch.maximum(full_grads[name].norm(), floor_norm)
+        assert err < 10 * FP32_RTOL, f"{name}: relative gradient error {err:.3g}"
+
+    # Verify wrong_loss actually changed the OPD loss relative to reverse_kl-only on the same batch.
+    rev_only = _self_distill_trainer(
+        _student(peft=True),
+        quantile=0.65,
+        floor=0.0,
+        wrong_loss="",
+        confidence_weight_opd=False,
+        reference=_reference(),
+    )
+    _, _, rev_metrics = _run_self_distill_step(rev_only, batch, chunked=True)
+    assert abs(float(chunk_metrics["opd_loss"]) - float(rev_metrics["opd_loss"])) > 1e-4
+
+    # Direct single-row oracle: an ineligible (row_apply=False) row must exactly equal forward_kl_loss.
+    student_l = torch.randn(1, 5, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(9))
+    teacher_l = torch.randn(1, 5, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(10))
+    mask = torch.ones(1, 4, dtype=torch.bool)
+    opd_wrong, _ = trainer._fork_shielded_response_divergence(
+        reverse_kl_loss,
+        student_l,
+        mask,
+        teacher_l,
+        mask,
+        sample_weights=None,
+        row_apply_mask=torch.tensor([False]),
+    )
+    want_fkl = forward_kl_loss(student_l[:, :-1], teacher_l[:, :-1], TEMPERATURE).sum(-1).mean()
+    torch.testing.assert_close(opd_wrong, want_fkl, rtol=FP32_RTOL, atol=1e-7)
+
+
+@pytest.mark.parametrize("batch_size", [3, 1], ids=["padded", "dense"])
+def test_online_sdpg_bidirectional_wrong_loss_chunked_matches_full_logits(batch_size):
+    """Online SDPG with sdpg_fork_wrong_loss='forward_kl' agrees between full-logits and chunked (padded/dense)."""
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG, attn_implementation="eager")).train()
+    inputs = _online_sdpg_inputs()
+    results = []
+    for chunked in (False, True):
+        model.zero_grad(set_to_none=True)
+        trainer, stored = _online_sdpg_trainer(
+            model, chunked=chunked, batch_size=batch_size, positive_only=False, quantile=0.5, floor=0.1
+        )
+        trainer.sdpg = SDPGArguments(
+            sdpg_beta_base=0.5,
+            sdpg_temperature=1.2,
+            sdpg_fork_shield_quantile=0.5,
+            sdpg_fork_shield_floor=0.1,
+            sdpg_fork_wrong_loss="forward_kl",
+        )
+        trainer.sdpg_wrong_loss_fn = forward_kl_loss
+        loss = trainer._compute_loss(model, dict(inputs))
+        loss.backward()
+        grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        results.append((loss.detach(), grads, stored))
+    (full_loss, full_grads, full_metrics), (chunk_loss, chunk_grads, chunk_metrics) = results
+    rtol = 1e-4
+    torch.testing.assert_close(chunk_loss, full_loss, rtol=rtol, atol=rtol * full_loss.abs())
+    torch.testing.assert_close(chunk_metrics["opd_loss"], full_metrics["opd_loss"], rtol=rtol, atol=1e-5)
+    for name, grad in full_grads.items():
+        torch.testing.assert_close(chunk_grads[name], grad, rtol=rtol, atol=rtol * grad.abs().max(), msg=name)
+
+
+def test_conformal_martingale_governor_stationary_vs_collapse_and_microbatch_invariance():
+    """Stationary healthy training keeps damping=1.0; both thinking collapse and entropy explosion cross log(1/alpha)
+    and smoothly dampen beta; microbatch accumulation matches step-mean observation identically."""
+    # 1. Stationary sequence stays calm
+    gov_calm = ConformalMartingaleGovernor(alpha=0.05, warmup_steps=4)
+    stationary = [1.50, 1.52, 1.48, 1.51, 1.49, 1.53, 1.47, 1.50, 1.51, 1.48, 1.52, 1.49, 1.50, 1.51]
+    for step, val in enumerate(stationary):
+        gov_calm.observe(step, val)
+    gov_calm.flush()
+    assert gov_calm.damping == pytest.approx(1.0)
+
+    # 2. Monotone thinking collapse (1.5 -> 0.2) triggers Ville threshold and dampens beta
+    gov_collapse = ConformalMartingaleGovernor(alpha=0.05, warmup_steps=4)
+    collapse = [1.50, 1.51, 1.49, 1.50] + [1.50 - 0.08 * k for k in range(1, 20)]
+    for step, val in enumerate(collapse):
+        gov_collapse.observe(step, val)
+    gov_collapse.flush()
+    assert gov_collapse.log_m > gov_collapse.log_threshold
+    assert 0.0 < gov_collapse.damping < 0.5
+
+    # 3. Entropy explosion (1.5 -> 4.0) also triggers cleanly
+    gov_explode = ConformalMartingaleGovernor(alpha=0.05, warmup_steps=4)
+    explode = [1.50, 1.51, 1.49, 1.50] + [1.50 + 0.12 * k for k in range(1, 20)]
+    for step, val in enumerate(explode):
+        gov_explode.observe(step, val)
+    gov_explode.flush()
+    assert gov_explode.log_m > gov_explode.log_threshold
+    assert 0.0 < gov_explode.damping < 0.5
+
+    # 4. Microbatch invariance: 4 microbatches averaging to step mean match 1 call per step bit-for-bit,
+    #    and damping stays constant across all microbatches of the same step.
+    gov_mb = ConformalMartingaleGovernor(alpha=0.05, warmup_steps=4)
+    for step, val in enumerate(collapse):
+        step_damps = [gov_mb.observe(step, val + delta) for delta in (-0.03, -0.01, 0.01, 0.03)]
+        assert len(set(step_damps)) == 1
+    gov_mb.flush()
+    assert gov_mb.log_m == pytest.approx(gov_collapse.log_m, abs=1e-12)
+    assert gov_mb.damping == pytest.approx(gov_collapse.damping, abs=1e-12)
 
 
 if __name__ == "__main__":

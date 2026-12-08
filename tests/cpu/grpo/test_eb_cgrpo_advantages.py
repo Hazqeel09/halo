@@ -11,6 +11,8 @@ from datasets import Dataset
 
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.trainers.grpo.objective.confounder_advantages import (
+    apply_teacher_tiebreak,
+    compute_empirical_bayes_group_advantages,
     compute_james_stein_group_advantages,
     debias_group_rewards,
     extract_completion_confounders,
@@ -18,6 +20,7 @@ from halo.trainers.grpo.objective.confounder_advantages import (
     score_offline_groups,
 )
 from halo.trainers.grpo.offline.group_rows import _PRECOMPUTED_ADVANTAGES_COLUMN, tokenize_offline_splits
+from halo.trainers.grpo.offline.offline_rules import reject_missing_teacher_scores
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
@@ -293,6 +296,87 @@ def test_offline_grpo_eb_cgrpo_config_and_presharded_fail_loud():
             processing_class=_StubTokenizer(),
             dataset_presharded=True,
         )
+
+    with pytest.raises(ValueError, match="james_stein_baseline"):
+        OfflineGRPOConfig(output_dir="/tmp/t", james_stein_baseline=False, james_stein_prior_strength=1.0)
+    with pytest.raises(ValueError, match="teacher_tiebreak_weight"):
+        OfflineGRPOConfig(output_dir="/tmp/t", teacher_tiebreak_weight=0.25)
+    with pytest.raises(ValueError, match="teacher_scores"):
+        ds_no_teacher = Dataset.from_dict({"prompt": ["p"], "completions": [["a", "b"]], "rewards": [[0.0, 1.0]]})
+        reject_missing_teacher_scores(
+            ds_no_teacher, None, OfflineGRPOConfig(output_dir="/tmp/t", teacher_tiebreak_weight=0.1)
+        )
+
+
+def test_beta_binomial_eb_rescues_degenerate_binary_splits_and_scales_with_group_size():
+    """On a bimodal mostly-degenerate binary split (30 all-pass, 14 all-fail, 4 mixed, G=4 — matching live Glimmer
+    rollouts), Beta-Binomial EB with prior_strength=1.0 prevents shrinkage collapsing near 1.0 and gives stronger,
+    calibrated finite advantages to all-pass and all-fail groups; smaller groups shrink more than larger groups."""
+    rewards = (
+        [[1.0] * 4 for _ in range(30)] + [[0.0] * 4 for _ in range(14)] + [[1.0, 1.0, 0.0, 0.0] for _ in range(4)]
+    )
+    adv_norm, shrink_norm, mode_norm = compute_empirical_bayes_group_advantages(rewards, prior_strength=0.0)
+    adv_bb, shrink_bb, mode_bb = compute_empirical_bayes_group_advantages(rewards, prior_strength=1.0)
+    assert mode_norm == "james_stein"
+    assert mode_bb == "beta_binomial"
+    assert shrink_norm > 0.95
+    assert shrink_bb <= 0.80
+    # All-pass groups receive strictly positive, bounded advantages; all-fail receive strictly negative, bounded ones.
+    assert adv_bb[0][0] > adv_norm[0][0] > 0.0
+    assert adv_bb[30][0] < adv_norm[30][0] < 0.0
+    assert all(math.isfinite(x) and abs(x) < 3.0 for g in adv_bb for x in g)
+
+    # Unequal group sizes G in {2, 4, 8}: smaller G shrinks closer to grand mean -> larger |adv| on all-pass.
+    unequal = [[1.0, 1.0], [1.0] * 4, [1.0] * 8, [0.0, 0.0], [0.0] * 4, [0.0] * 8]
+    adv_un, _, mode_un = compute_empirical_bayes_group_advantages(unequal, prior_strength=1.0)
+    assert mode_un == "beta_binomial"
+    assert adv_un[0][0] > adv_un[1][0] > adv_un[2][0] > 0.0
+
+
+def test_teacher_tiebreak_ranks_tied_groups_while_preserving_strict_outcome_dominance():
+    """Privileged-teacher scores break ties inside all-pass and all-fail groups AND, even when combined with
+    Chamberlain debiasing and adversarial teacher scores, never flip a passing rollout below a failing rollout."""
+    comps = [
+        [
+            f"Wrong {g}.",
+            f"Wrong {g} " + " ".join(f"fw{g}_{i}" for i in range(6)),
+            f"Right {g} " + " ".join(f"cw{g}_{i}" for i in range(25)),
+            f"Right {g} " + " ".join(f"vw{g}_{i}" for i in range(120)),
+        ]
+        for g in range(16)
+    ]
+    # Add 2 all-pass and 2 all-fail tied groups.
+    comps += [[f"Pass {k} " + " ".join(f"p{k}_{i}" for i in range(15)) for k in range(4)] for _ in range(2)]
+    comps += [[f"Fail {k} " + " ".join(f"f{k}_{i}" for i in range(15)) for k in range(4)] for _ in range(2)]
+    rewards = [[0.0, 0.0, 1.0, 1.0] for _ in range(16)] + [[1.0] * 4] * 2 + [[0.0] * 4] * 2
+    # Adversarial teacher scores on mixed groups (favoring failing rollouts!), ordered scores on tied groups.
+    t_scores = [[5.0, 4.0, -4.0, -5.0] for _ in range(16)] + [[-2.0, -0.5, 0.5, 2.0]] * 4
+
+    advs, diag = score_offline_groups(
+        comps,
+        rewards,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        teacher_scores_by_group=t_scores,
+        teacher_tiebreak_weight=0.18,
+    )
+    assert diag.teacher_tiebreak_applied is True
+    assert diag.empirical_bayes_mode == "beta_binomial"
+    # Mixed groups: passing rollouts (indices 2, 3) STILL strictly dominate failing rollouts (indices 0, 1).
+    for g in range(16):
+        assert min(advs[g][2], advs[g][3]) > max(advs[g][0], advs[g][1]) + 0.05
+    # Tied all-pass and all-fail groups: monotonically ordered by privileged-teacher score!
+    for g in range(16, 20):
+        assert advs[g][0] < advs[g][1] < advs[g][2] < advs[g][3]
+
+    # Direct tiebreak helper checks non-finite refusal.
+    with pytest.raises(ValueError, match="Non-finite teacher_score"):
+        apply_teacher_tiebreak([[1.0, 1.0]], [[0.5, float("nan")]], weight=0.1)
 
 
 if __name__ == "__main__":

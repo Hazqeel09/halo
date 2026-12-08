@@ -258,18 +258,30 @@ def tokenize_offline_splits(
 
     def tokenize_split(dataset, split: str):
         num_groups_in = len(dataset)
-        use_split_scoring = getattr(args, "confounder_debias", False) or getattr(args, "james_stein_baseline", False)
+        teacher_tiebreak_weight = float(getattr(args, "teacher_tiebreak_weight", 0.0))
+        use_split_scoring = (
+            getattr(args, "confounder_debias", False)
+            or getattr(args, "james_stein_baseline", False)
+            or teacher_tiebreak_weight > 0.0
+        )
         if use_split_scoring and num_groups_in > 0:
             raw_completions = dataset["completions"]
             raw_rewards = dataset["rewards"]
+            raw_teacher = (
+                dataset["teacher_scores"]
+                if teacher_tiebreak_weight > 0.0 and "teacher_scores" in dataset.column_names
+                else None
+            )
             if args.drop_degenerate_groups:
                 kept_indices = [i for i, rews in enumerate(raw_rewards) if len(rews) >= 2 and max(rews) != min(rews)]
                 active_comps = [raw_completions[i] for i in kept_indices]
                 active_rews = [raw_rewards[i] for i in kept_indices]
+                active_teacher = [raw_teacher[i] for i in kept_indices] if raw_teacher is not None else None
             else:
                 kept_indices = list(range(num_groups_in))
                 active_comps = raw_completions
                 active_rews = raw_rewards
+                active_teacher = raw_teacher
             advantages_by_group: list[list[float]] = [[] for _ in range(num_groups_in)]
             if kept_indices:
                 scored, diag = score_offline_groups(
@@ -277,10 +289,13 @@ def tokenize_offline_splits(
                     active_rews,
                     advantage_method=args.advantage_method,
                     best_completion_emphasis=args.best_completion_emphasis,
-                    confounder_debias=args.confounder_debias,
-                    confounder_ridge_alpha=args.confounder_ridge_alpha,
-                    confounder_outcome_dominant=args.confounder_outcome_dominant,
-                    james_stein_baseline=args.james_stein_baseline,
+                    confounder_debias=getattr(args, "confounder_debias", False),
+                    confounder_ridge_alpha=getattr(args, "confounder_ridge_alpha", 1.0),
+                    confounder_outcome_dominant=getattr(args, "confounder_outcome_dominant", True),
+                    james_stein_baseline=getattr(args, "james_stein_baseline", False),
+                    james_stein_prior_strength=float(getattr(args, "james_stein_prior_strength", 0.0)),
+                    teacher_scores_by_group=active_teacher,
+                    teacher_tiebreak_weight=teacher_tiebreak_weight,
                 )
                 for idx, adv in zip(kept_indices, scored, strict=True):
                     advantages_by_group[idx] = adv
@@ -288,7 +303,8 @@ def tokenize_offline_splits(
                     logger.info(
                         f"Split-level offline GRPO scoring ({split}): groups={diag.n_groups}, "
                         f"within_dof={diag.within_dof}, var_removed={diag.variance_removed_fraction:.4f}, "
-                        f"tier_gap={diag.outcome_tier_gap}, js_shrinkage={diag.james_stein_shrinkage}, "
+                        f"tier_gap={diag.outcome_tier_gap}, eb_mode={diag.empirical_bayes_mode}, "
+                        f"js_shrinkage={diag.james_stein_shrinkage}, teacher_tiebreak={diag.teacher_tiebreak_applied}, "
                         f"betas={diag.confounder_betas}"
                     )
             dataset = dataset.add_column(_PRECOMPUTED_ADVANTAGES_COLUMN, advantages_by_group)

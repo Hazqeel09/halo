@@ -1,0 +1,243 @@
+#!/usr/bin/env python
+"""Walsh-Hadamard Boolean hypercube epistasis decomposition and diagonal Fisher-Pareto rank-preserving LoRA adapter
+merging for multi-expert post-training on meta-models/Muse-Glimmer-30B (100% stock PEFT / vLLM servable)."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from safetensors.torch import load_file, save_file
+
+
+def walsh_hadamard_epistasis(subset_scores: Mapping[tuple[int, ...], float], n_experts: int) -> dict[str, Any]:
+    """Exact 2^K Boolean hypercube Walsh-Hadamard epistasis decomposition (inspired by arah.fb.epistasis).
+
+    ``subset_scores`` maps every bitmask tuple ``x in {0, 1}^K`` (length ``n_experts``) to its scalar validation score.
+    Returns exact Fourier/Walsh coefficients ``f_hat(S)`` for every subset ``S``, order-wise energy fractions
+    (order 1 = additive main effects, order 2 = pairwise synergy/interference, order >= 3 = higher-order epistasis),
+    and the winning subset bitmask.
+    """
+    if n_experts < 1 or n_experts > 8:
+        raise ValueError(f"n_experts must be in [1, 8], got {n_experts}")
+    n_states = 1 << n_experts
+    y = np.zeros(n_states, dtype=np.float64)
+    for idx in range(n_states):
+        bits = tuple((idx >> k) & 1 for k in range(n_experts))
+        if bits not in subset_scores:
+            raise ValueError(f"Missing score for subset bitmask {bits}")
+        val = float(subset_scores[bits])
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite score for bitmask {bits}: {val}")
+        y[idx] = val
+
+    # Fast Walsh-Hadamard transform (in-place butterfly, O(K * 2^K))
+    wht = y.copy()
+    h = 1
+    while h < n_states:
+        for i in range(0, n_states, h * 2):
+            a = wht[i : i + h].copy()
+            b = wht[i + h : i + 2 * h].copy()
+            wht[i : i + h] = a + b
+            wht[i + h : i + 2 * h] = a - b
+        h *= 2
+    coeffs = wht / float(n_states)
+
+    # Note: with bits in {0, 1}, standard spin representation s_k = (-1)^{x_k} gives
+    # y(x) = sum_S coeffs[S] * (-1)^{<x, S>}, so main effect of flipping x_k from 0 -> 1 is -2 * coeffs[{k}],
+    # and pairwise synergy (positive when combining i & j beats sum of individual gains) is +4 * coeffs[{i, j}].
+    main_effects = {f"expert_{k}": float(-2.0 * coeffs[1 << k]) for k in range(n_experts)}
+    pairwise_synergy: dict[str, float] = {}
+    for i in range(n_experts):
+        for j in range(i + 1, n_experts):
+            mask = (1 << i) | (1 << j)
+            pairwise_synergy[f"expert_{i}x{j}"] = float(4.0 * coeffs[mask])
+
+    order_energy: dict[int, float] = {}
+    for mask in range(1, n_states):
+        order = int(mask).bit_count()
+        order_energy[order] = order_energy.get(order, 0.0) + float(coeffs[mask] ** 2)
+    total_nonconst_energy = sum(order_energy.values())
+    order_energy_frac = {
+        str(order): (energy / total_nonconst_energy if total_nonconst_energy > 1e-18 else 0.0)
+        for order, energy in sorted(order_energy.items())
+    }
+    epistasis_fraction = sum(e for order, e in order_energy.items() if order >= 2) / max(total_nonconst_energy, 1e-18)
+
+    best_idx = int(np.argmax(y))
+    best_bits = tuple((best_idx >> k) & 1 for k in range(n_experts))
+    return {
+        "n_experts": n_experts,
+        "mean_score": float(coeffs[0]),
+        "best_subset": list(best_bits),
+        "best_score": float(y[best_idx]),
+        "base_score": float(y[0]),
+        "main_effects": main_effects,
+        "pairwise_synergy": pairwise_synergy,
+        "order_energy_fraction": order_energy_frac,
+        "epistasis_fraction": float(epistasis_fraction) if total_nonconst_energy > 1e-18 else 0.0,
+    }
+
+
+def _svd_compress_low_rank_sum(
+    b_list: Sequence[torch.Tensor],
+    a_list: Sequence[torch.Tensor],
+    scales: Sequence[float],
+    target_rank: int,
+    *,
+    row_weights: Sequence[torch.Tensor | None] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Exact rank-r Eckart-Young compression of ``sum_k s_k * (B_k @ A_k)`` in O(d * R^2) without materializing
+    ``[d_out, d_in]``, with optional diagonal Fisher row weighting across experts.
+
+    Returns ``(B_new [d_out, r], A_new [r, d_in], retained_energy_frac)``.
+    """
+    b_parts: list[torch.Tensor] = []
+    a_parts: list[torch.Tensor] = []
+    for idx, (b_mat, a_mat, scale) in enumerate(zip(b_list, a_list, scales, strict=True)):
+        if abs(scale) < 1e-12:
+            continue
+        bf = b_mat.to(torch.float64)
+        af = a_mat.to(torch.float64)
+        if row_weights is not None and row_weights[idx] is not None:
+            rw = row_weights[idx].to(torch.float64).view(-1, 1)
+            bf = bf * rw
+        # Split |scale| symmetrically across B and A for numerical conditioning.
+        sgn = 1.0 if scale >= 0.0 else -1.0
+        root = math.sqrt(abs(scale))
+        b_parts.append(bf * (sgn * root))
+        a_parts.append(af * root)
+
+    d_out = b_list[0].shape[0]
+    d_in = a_list[0].shape[1]
+    if not b_parts:
+        return (
+            torch.zeros((d_out, target_rank), dtype=b_list[0].dtype),
+            torch.zeros((target_rank, d_in), dtype=a_list[0].dtype),
+            1.0,
+        )
+
+    b_cat = torch.cat(b_parts, dim=1)  # [d_out, R_tot]
+    a_cat = torch.cat(a_parts, dim=0)  # [R_tot, d_in]
+    # Thin QR on both tall matrices: B_cat = Q_b R_b, A_cat^T = Q_a R_a => B_cat A_cat = Q_b (R_b R_a^T) Q_a^T.
+    q_b, r_b = torch.linalg.qr(b_cat, mode="reduced")
+    q_a, r_a = torch.linalg.qr(a_cat.T, mode="reduced")
+    core = r_b @ r_a.T  # [R_tot, R_tot] tiny!
+    u, s, vh = torch.linalg.svd(core, full_matrices=False)
+
+    total_e = float((s * s).sum().item())
+    k = min(target_rank, s.numel())
+    kept_e = float((s[:k] * s[:k]).sum().item())
+    retained = (kept_e / total_e) if total_e > 1e-24 else 1.0
+
+    sqrt_s = torch.sqrt(s[:k].clamp(min=0.0))
+    b_k = (q_b @ u[:, :k]) * sqrt_s.unsqueeze(0)
+    a_k = sqrt_s.unsqueeze(1) * (vh[:k, :] @ q_a.T)
+
+    if k < target_rank:
+        b_pad = torch.zeros((d_out, target_rank), dtype=torch.float64)
+        a_pad = torch.zeros((target_rank, d_in), dtype=torch.float64)
+        b_pad[:, :k] = b_k
+        a_pad[:k, :] = a_k
+        b_k, a_k = b_pad, a_pad
+
+    return b_k.to(b_list[0].dtype), a_k.to(a_list[0].dtype), retained
+
+
+def fisher_pareto_merge_lora(
+    adapter_dirs: Sequence[str | Path],
+    weights: Sequence[float],
+    output_dir: str | Path,
+    *,
+    fisher_paths: Sequence[str | Path | None] | None = None,
+    target_rank: int | None = None,
+) -> dict[str, Any]:
+    """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting + exact thin-SVD compression.
+
+    Preserves the exact PEFT safetensors key schema (e.g. 728 tensors for Muse-Glimmer-30B) and ``adapter_config.json``
+    so the merged adapter loads cleanly in stock PEFT and vLLM ``--enable-lora``.
+    """
+    if len(adapter_dirs) != len(weights) or not adapter_dirs:
+        raise ValueError("adapter_dirs and weights must be non-empty sequences of equal length.")
+
+    paths = [Path(d) for d in adapter_dirs]
+    configs = [json.loads((p / "adapter_config.json").read_text(encoding="utf-8")) for p in paths]
+    states = [load_file(str(p / "adapter_model.safetensors")) for p in paths]
+    fishers: list[dict[str, torch.Tensor] | None] = []
+    if fisher_paths is not None:
+        if len(fisher_paths) != len(paths):
+            raise ValueError("fisher_paths length must match adapter_dirs length.")
+        fishers = [load_file(str(fp)) if fp is not None else None for fp in fisher_paths]
+    else:
+        fishers = [None] * len(paths)
+
+    ref_keys = set(states[0].keys())
+    for idx, st in enumerate(states[1:], start=1):
+        if set(st.keys()) != ref_keys:
+            raise ValueError(f"Adapter {idx} keys differ from adapter 0.")
+
+    out_cfg = dict(configs[0])
+    out_r = int(target_rank or out_cfg["r"])
+    out_alpha = float(out_cfg["lora_alpha"])
+    out_scale = out_alpha / float(out_r)
+    out_cfg["r"] = out_r
+
+    # Group keys by module prefix (<prefix>.lora_A.weight, <prefix>.lora_B.weight)
+    a_keys = sorted(k for k in ref_keys if k.endswith(".lora_A.weight"))
+    merged: dict[str, torch.Tensor] = {}
+    retained_energies: list[float] = []
+
+    for a_key in a_keys:
+        b_key = a_key[: -len(".lora_A.weight")] + ".lora_B.weight"
+        if b_key not in ref_keys:
+            raise ValueError(f"Missing paired lora_B key {b_key} for {a_key}")
+
+        a_list = [st[a_key] for st in states]
+        b_list = [st[b_key] for st in states]
+        scales = [
+            float(w) * (float(cfg["lora_alpha"]) / float(cfg["r"])) / out_scale
+            for w, cfg in zip(weights, configs, strict=True)
+        ]
+
+        # Diagonal Fisher-Pareto row weighting on lora_B output channels when provided:
+        # w_{k, i} = (w_k * F_{k, i}) / (sum_m w_m * F_{m, i} + eps) * (sum_m w_m)
+        row_weights: list[torch.Tensor | None] | None = None
+        if all(f is not None and b_key in f for f in fishers):
+            f_stack = [f[b_key].to(torch.float64).clamp(min=0.0) for f in fishers]  # type: ignore[index]
+            # Reduce lora_B Fisher [d_out, r] to per-output-channel importance [d_out]
+            f_ch = [ft.mean(dim=-1) if ft.ndim == 2 else ft for ft in f_stack]
+            w_sum = sum(abs(float(w)) for w in weights)
+            denom = sum(abs(float(w)) * fc for w, fc in zip(weights, f_ch, strict=True)) + 1e-12
+            # Replace scalar weight factor with channel-normalized Fisher weight (still keeps alpha/r scaling!).
+            row_weights = [
+                (fc / denom) * w_sum if abs(float(w)) > 0 else torch.zeros_like(fc)
+                for w, fc in zip(weights, f_ch, strict=True)
+            ]
+
+        b_new, a_new, ret = _svd_compress_low_rank_sum(b_list, a_list, scales, out_r, row_weights=row_weights)
+        merged[a_key] = a_new.contiguous()
+        merged[b_key] = b_new.contiguous()
+        retained_energies.append(ret)
+
+    # Copy any non-LoRA keys verbatim if present (e.g. modules_to_save)
+    for k in sorted(ref_keys - set(merged.keys())):
+        merged[k] = states[0][k].clone()
+
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    (out_path / "adapter_config.json").write_text(json.dumps(out_cfg, indent=2), encoding="utf-8")
+    save_file(merged, str(out_path / "adapter_model.safetensors"))
+    return {
+        "output_dir": str(out_path),
+        "n_tensors": len(merged),
+        "n_lora_modules": len(a_keys),
+        "target_rank": out_r,
+        "mean_svd_energy_retained": float(np.mean(retained_energies)) if retained_energies else 1.0,
+        "min_svd_energy_retained": float(np.min(retained_energies)) if retained_energies else 1.0,
+        "used_fisher_weighting": any(f is not None for f in fishers),
+    }

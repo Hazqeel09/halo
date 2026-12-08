@@ -7,6 +7,7 @@ import torch
 
 from halo.configs.distillation import SDPGArguments
 from halo.trainers.distillation.divergences import require_divergence
+from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
 
 
 def beta_warmup_decay(
@@ -47,6 +48,59 @@ class OPDTermMixin:
     def _adopt_sdpg_arguments(self, kwargs: dict, *, exclude: frozenset[str] = frozenset()) -> None:
         self.sdpg = SDPGArguments.pop_from(kwargs, exclude=exclude)
         self.sdpg_loss_fn = require_divergence(self.sdpg.sdpg_loss, jsd_beta=self.sdpg.sdpg_jsd_beta)
+        self.sdpg_wrong_loss_fn = (
+            require_divergence(self.sdpg.sdpg_fork_wrong_loss, jsd_beta=self.sdpg.sdpg_jsd_beta)
+            if self.sdpg.sdpg_fork_wrong_loss
+            else None
+        )
+        self._martingale_governor: ConformalMartingaleGovernor | None = (
+            ConformalMartingaleGovernor(
+                alpha=self.sdpg.sdpg_martingale_alpha,
+                warmup_steps=self.sdpg.sdpg_martingale_warmup_steps,
+            )
+            if self.sdpg.sdpg_martingale_alpha > 0.0
+            else None
+        )
+
+    def _get_martingale_governor(self) -> ConformalMartingaleGovernor | None:
+        if self.sdpg.sdpg_martingale_alpha <= 0.0:
+            return None
+        gov = getattr(self, "_martingale_governor", None)
+        if gov is None:
+            gov = ConformalMartingaleGovernor(
+                alpha=self.sdpg.sdpg_martingale_alpha,
+                warmup_steps=self.sdpg.sdpg_martingale_warmup_steps,
+            )
+            self._martingale_governor = gov
+        return gov
+
+    def _wrong_row_loss_fn(self):
+        fn = getattr(self, "sdpg_wrong_loss_fn", None)
+        if fn is None and self.sdpg.sdpg_fork_wrong_loss:
+            fn = require_divergence(self.sdpg.sdpg_fork_wrong_loss, jsd_beta=self.sdpg.sdpg_jsd_beta)
+            self.sdpg_wrong_loss_fn = fn
+        return fn
+
+    def _apply_martingale_damping(
+        self,
+        beta: float,
+        *,
+        training: bool,
+        fork_metrics: dict[str, torch.Tensor],
+        opd_loss: torch.Tensor,
+    ) -> tuple[float, dict[str, float]]:
+        """Update the anytime-valid conformal martingale governor on train steps and return ``(beta_eff, metrics)``."""
+        gov = self._get_martingale_governor()
+        if gov is None:
+            return beta, {}
+        if training:
+            # Prefer fork entropy when tracked; otherwise fall back to OPD divergence magnitude.
+            probe = fork_metrics.get("opd_fork_h_stu", opd_loss.detach())
+            val = float(probe.item()) if torch.is_tensor(probe) else float(probe)
+            damping = gov.observe(int(self.state.global_step), val, device=opd_loss.device)
+        else:
+            damping = gov.damping
+        return beta * damping, gov.metrics()
 
     def _opd_beta(self) -> float:
         return beta_warmup_decay(

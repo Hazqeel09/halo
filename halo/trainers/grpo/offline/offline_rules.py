@@ -159,12 +159,31 @@ def reject_presharded_pooled_advantages(args, *, presharded: bool) -> None:
     and fit different Chamberlain confounder weights or James-Stein shrinkage parameters. Runs before model loading."""
     if not presharded:
         return
-    if getattr(args, "confounder_debias", False) or getattr(args, "james_stein_baseline", False):
+    if (
+        getattr(args, "confounder_debias", False)
+        or getattr(args, "james_stein_baseline", False)
+        or getattr(args, "teacher_tiebreak_weight", 0.0) > 0.0
+    ):
         raise ValueError(
-            "confounder_debias and james_stein_baseline pool statistics across the whole split, and a "
-            "presharded dataset gives each rank a different shard. Load the raw dataset unsharded, or "
-            "disable confounder_debias and james_stein_baseline."
+            "confounder_debias, james_stein_baseline, and teacher_tiebreak_weight pool statistics across the whole "
+            "split, and a presharded dataset gives each rank a different shard. Load the raw dataset unsharded, or "
+            "disable split-level advantage options."
         )
+
+
+def reject_missing_teacher_scores(train_dataset, eval_dataset, args) -> None:
+    """Refuse teacher_tiebreak_weight > 0 before model loading when a split lacks the 'teacher_scores' column."""
+    if getattr(args, "teacher_tiebreak_weight", 0.0) <= 0.0:
+        return
+    for name, ds in (("train", train_dataset), ("eval", eval_dataset)):
+        if ds is None:
+            continue
+        cols = getattr(ds, "column_names", None)
+        if cols is not None and "teacher_scores" not in cols:
+            raise ValueError(
+                f"teacher_tiebreak_weight={args.teacher_tiebreak_weight} requires column 'teacher_scores' in the "
+                f"{name} split, which carries only {sorted(cols)}."
+            )
 
 
 def reject_encoder_decoder(model) -> None:

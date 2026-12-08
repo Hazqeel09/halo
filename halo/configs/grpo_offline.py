@@ -144,6 +144,22 @@ class OfflineGRPOConfig(
             "the split instead of unshrunk per-group sample means."
         },
     )
+    james_stein_prior_strength: float = field(
+        default=0.0,
+        metadata={
+            "help": "Minimum empirical-Bayes prior pseudo-count M (>= 0) for James-Stein / Beta-Binomial group "
+            "baseline shrinkage (0 = pure normal James-Stein; > 0 enables Beta-Binomial MoM on [0, 1] rewards "
+            "with minimum shrinkage floor G / (G + M)). Refused off its default when james_stein_baseline is false."
+        },
+    )
+    teacher_tiebreak_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Strictly outcome-dominant weight in [0, 0.20] for privileged-teacher process tie-breaking "
+            "from dataset column 'teacher_scores' (0 = off). Ranks reasoning traces inside tied all-pass / "
+            "all-fail groups without ever flipping passing rollouts below failing ones."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
@@ -186,10 +202,18 @@ class OfflineGRPOConfig(
             ),
         )
         require_finite(owner, gt=0, confounder_ridge_alpha=self.confounder_ridge_alpha)
+        require_finite(owner, ge=0, james_stein_prior_strength=self.james_stein_prior_strength)
+        require_finite(owner, ge=0, le=0.20, teacher_tiebreak_weight=self.teacher_tiebreak_weight)
         if not self.confounder_debias:
             reject_non_default_args(
                 "Offline GRPO with confounder_debias off",
                 self,
                 "confounder_ridge_alpha",
                 "confounder_outcome_dominant",
+            )
+        if not self.james_stein_baseline:
+            reject_non_default_args(
+                "Offline GRPO with james_stein_baseline off",
+                self,
+                "james_stein_prior_strength",
             )

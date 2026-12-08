@@ -52,6 +52,7 @@ from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
     reject_image_batches_cut_per_row,
+    reject_missing_teacher_scores,
     reject_offline_vlm_parallelism,
     reject_presharded_pooled_advantages,
     reject_unsupported_reference_input,
@@ -181,6 +182,7 @@ def main():
         presharded=dataset_presharded,
     )
     reject_presharded_pooled_advantages(offline_grpo_config, presharded=dataset_presharded)
+    reject_missing_teacher_scores(ds["train"], ds["test"], offline_grpo_config)
 
     # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
     requested_attn = default_padded_attn_implementation(

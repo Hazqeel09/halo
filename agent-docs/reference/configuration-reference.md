@@ -379,6 +379,8 @@ Five knobs are implemented inside the mixin's own FSDP2 wrap, so `accelerate lau
 | `confounder_ridge_alpha` | `float` | `1.0` | Ridge regularization strength `> 0` for `confounder_debias`; refused off its default when `confounder_debias` is off. |
 | `confounder_outcome_dominant` | `bool` | `True` | Bounds per-completion confounder adjustments smoothly inside `(-0.25 * gap, +0.25 * gap)` on discrete or bimodal verifier tiers so passing rollouts never flip below failing rollouts. Refused off its default when `confounder_debias` is off. |
 | `james_stein_baseline` | `bool` | `False` | Replaces unshrunk per-group reward means with positive-part James-Stein empirical-Bayes baselines pooled across the split, with a pooled within-group std floor. Refused with `dataset_presharded=True`. |
+| `james_stein_prior_strength` | `float` | `0.0` | Minimum empirical-Bayes prior pseudo-count `M >= 0` for group baseline shrinkage (`0` = normal James-Stein; `> 0` activates exact Beta-Binomial MoM on `[0, 1]` verifier rewards with shrinkage floor `G / (G + M)`). Refused off its default when `james_stein_baseline` is off. |
+| `teacher_tiebreak_weight` | `float` | `0.0` | Strictly outcome-dominant weight in `[0, 0.20]` for privileged-teacher process tie-breaking from column `teacher_scores` (`0` = off); ranks reasoning traces inside tied all-pass / all-fail groups without flipping outcome tiers. Refused when `teacher_scores` is absent or `dataset_presharded=True`. |
 
 ## SMPOConfig
 
@@ -689,6 +691,9 @@ The privileged-teacher OPD term, shared by [online SDPG](../training-methods/dis
 | `sdpg_fork_shield_quantile` | `float` | `0.0` | Per-row student-entropy quantile in `[0, 1)` for Fork-SDPG: `0.0` = off; `> 0` shields active tokens at or above that row quantile whose privileged teacher entropy drops by more than `sdpg_fork_shield_min_drop` on eligible (positive-outcome) rows. Refused off its default when `sdpg_beta_base: 0`. |
 | `sdpg_fork_shield_min_drop` | `float` | `0.0` | Minimum hindsight entropy drop `H_stu - H_tea` (nats, `>= 0`) required to shield a high-entropy fork token; refused off its default when `sdpg_fork_shield_quantile: 0`. |
 | `sdpg_fork_shield_floor` | `float` | `0.0` | Residual OPD weight in `[0, 1)` on shielded fork tokens (`0.0` = full shield); refused off its default when `sdpg_fork_shield_quantile: 0`. |
+| `sdpg_fork_wrong_loss` | `"" \| "reverse_kl" \| "forward_kl" \| "unnormalized_kl" \| "jensen_shannon"` | `""` | Optional divergence applied to wrong/ineligible rows (`row_apply_mask=False`) when Fork-Shield is active (e.g. `forward_kl` for mode-covering teacher redirects on failed rollouts). Empty = same as `sdpg_loss`. Refused off its default when `sdpg_fork_shield_quantile: 0`. |
+| `sdpg_martingale_alpha` | `float` | `0.0` | Anytime-valid plug-in conformal test martingale significance level `alpha` in `(0, 1)` for online OPD collapse governance (`0.0` = off); smoothly dampens `beta` once `log M_t` exceeds `log(1 / alpha)`. Refused off its default when `sdpg_beta_base: 0`. |
+| `sdpg_martingale_warmup_steps` | `int` | `4` | Optimizer steps (`>= 2`) used to calibrate the conformal martingale baseline anchor before drift testing; refused off its default when `sdpg_martingale_alpha: 0`. |
 
 ### SelfDistillScriptArguments
 
