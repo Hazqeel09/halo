@@ -118,6 +118,7 @@ def _collect_sealed_blocked_hashes() -> set[str]:
         ("openai/openai_humaneval", None, "test", "prompt"),
         ("fingertap/GPQA-Diamond", None, "test", "question"),
         ("TIGER-Lab/MMLU-Pro", None, "validation", "question"),
+        ("TIGER-Lab/MMLU-Pro", None, "test", "question"),
         ("google-research-datasets/mbpp", "sanitized", "test", "prompt"),
     ):
         try:
@@ -504,6 +505,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         anchors_kept += 1
 
+    # Save Pass-1 baseline dataset (before Causal Fork-Vine) so Stage F2 can run an exact controlled ablation
+    # comparing Stock GRPO and Token-Balanced Fork-EB-CGRPO with vs without Causal Fork-Vine rescued groups.
+    pass1_rows = list(out_rows)
+    for p_idx in all_fail_ids:
+        pass1_rows.append(
+            {
+                "prompt": [{"role": "user", "content": prompts[p_idx]["user_prompt"]}],
+                "completions": [[m] for m in p1_msgs[p_idx]],
+                "rewards": p1_rews[p_idx],
+                "reasoning_effort": "low",
+                "domain": prompts[p_idx]["domain"],
+                "group_type": "all_fail_raw",
+            }
+        )
+    pass1_jsonl = out_dir / "pass1_no_fork_vine_grpo.jsonl"
+    with pass1_jsonl.open("w", encoding="utf-8") as fp1:
+        for row in pass1_rows:
+            fp1.write(json.dumps(row, ensure_ascii=False) + "\n")
+
     rescued_prompts: set[int] = set()
     rescued_groups = 0
     rescued_entropies: list[float] = []
@@ -559,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
         else 0.0,
         "groups_by_domain": by_domain,
         "output_jsonl": str(out_jsonl),
+        "pass1_ablation_jsonl": str(pass1_jsonl),
     }
     (out_dir / "fork_tree_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)

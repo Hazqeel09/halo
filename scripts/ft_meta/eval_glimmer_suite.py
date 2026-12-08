@@ -226,13 +226,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--adapter_path", default=None, help="Optional stock PEFT LoRA adapter directory or HF repo.")
     p.add_argument("--chat_template", default=DEFAULT_TEMPLATE)
     p.add_argument("--attn_implementation", default="sdpa")
-    p.add_argument("--benchmarks", default="math500,aime24,humaneval,mmlu_pro")
-    p.add_argument("--math_offset", type=int, default=64)
-    p.add_argument("--math_limit", type=int, default=128)
-    p.add_argument("--humaneval_limit", type=int, default=64)
-    p.add_argument("--mmlu_limit", type=int, default=64)
+    p.add_argument("--benchmarks", default="math500,aime24,aime25,humaneval,gpqa_diamond,mmlu_pro")
+    p.add_argument("--math_offset", type=int, default=0)
+    p.add_argument("--math_limit", type=int, default=500)
+    p.add_argument("--humaneval_limit", type=int, default=164)
+    p.add_argument("--gpqa_limit", type=int, default=198)
+    p.add_argument("--mmlu_limit", type=int, default=128)
     p.add_argument("--pass_k", type=int, default=4)
-    p.add_argument("--multi_math_limit", type=int, default=64)
+    p.add_argument("--multi_math_limit", type=int, default=100)
     p.add_argument("--seeds", default="42,137,2026")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--output_json", default=None)
@@ -247,7 +248,14 @@ def _compare_reports(baseline_path: str, candidate_path: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     pooled_a: list[int] = []
     pooled_b: list[int] = []
-    for key in ("math500_greedy", "aime24_greedy", "humaneval_greedy", "mmlu_pro_greedy"):
+    for key in (
+        "math500_greedy",
+        "aime24_greedy",
+        "aime25_greedy",
+        "humaneval_greedy",
+        "gpqa_diamond_greedy",
+        "mmlu_pro_greedy",
+    ):
         if key in base and key in cand and "outcomes" in base[key] and "outcomes" in cand[key]:
             out[key] = certify_paired(cand[key]["outcomes"], base[key]["outcomes"])
             pooled_a.extend(cand[key]["outcomes"])
@@ -431,6 +439,53 @@ def main(argv: list[str] | None = None) -> int:
         if args.pass_k > 1:
             report["aime24_multi"] = _eval_math_multi(items, effort="medium", max_new=1536, use_seeds=(seeds[0],))
 
+    if "aime25" in benchmarks:
+        ds = load_dataset("math-ai/aime25", split="test")
+        items = [{"problem": row["problem"], "answer": str(row["answer"]).strip()} for row in ds]
+        report["aime25_greedy"] = _eval_math_greedy(items, effort="medium", max_new=1536)
+        if args.pass_k > 1:
+            report["aime25_multi"] = _eval_math_multi(items, effort="medium", max_new=1536, use_seeds=(seeds[0],))
+
+    if "gpqa_diamond" in benchmarks:
+        ds = load_dataset("fingertap/GPQA-Diamond", split="test")
+        items = [ds[i] for i in range(min(args.gpqa_limit, len(ds)))]
+        prompts = [
+            _render(
+                "Answer the following graduate-level science multiple-choice question. Reason carefully step by step, "
+                "then put ONLY the single capital letter (A, B, C, or D) of the correct option inside \\boxed{}.\n\n"
+                + str(row["question"]),
+                effort="medium",
+            )
+            for row in items
+        ]
+        outcomes = []
+        for start in range(0, len(prompts), args.batch_size):
+            batch_txt = prompts[start : start + args.batch_size]
+            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(
+                "cuda:0"
+            )
+            in_len = enc["input_ids"].shape[1]
+            with torch.inference_mode():
+                gen = model.generate(
+                    **enc,
+                    max_new_tokens=1024,
+                    do_sample=False,
+                    eos_token_id=stop_ids,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            for j in range(len(batch_txt)):
+                out_ids = _trim(gen[j, in_len:])
+                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+                reasoning, content = parse_muse_generation(raw_sp)
+                pred = extract_mcq_letter(content, reasoning)
+                outcomes.append(1 if pred == str(items[start + j]["answer"]).strip().upper() else 0)
+        report["gpqa_diamond_greedy"] = {
+            "n": len(items),
+            "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
+            "correct": int(sum(outcomes)),
+            "outcomes": outcomes,
+        }
+
     if "humaneval" in benchmarks:
         ds = load_dataset("openai/openai_humaneval", split="test")
         items = [ds[i] for i in range(min(args.humaneval_limit, len(ds)))]
@@ -474,8 +529,9 @@ def main(argv: list[str] | None = None) -> int:
         }
 
     if "mmlu_pro" in benchmarks:
-        ds = load_dataset("TIGER-Lab/MMLU-Pro", split="validation")
-        items = [row for row in ds if str(row.get("category", "")).lower() != "math"][: args.mmlu_limit]
+        ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+        excluded = {"math", "physics", "biology", "chemistry", "computer science"}
+        items = [row for row in ds if str(row.get("category", "")).lower() not in excluded][: args.mmlu_limit]
         letters = "ABCDEFGHIJ"
         prompts = [
             _render(
