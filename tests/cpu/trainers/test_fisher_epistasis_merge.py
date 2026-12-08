@@ -7,6 +7,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from scripts.ft_meta.crawl_frontier_science import extract_verifiable_items
 from scripts.ft_meta.eval_glimmer_suite import (
     certify_paired,
     extract_boxed,
@@ -147,6 +148,36 @@ def test_eval_verifiers_and_paired_statistical_certification():
     assert cert["mcnemar_p_two_sided"] < 0.001
     assert cert["grapa_e_value"] > 20.0
     assert cert["bootstrap_95ci"][0] > 0.0
+
+
+def test_frontier_science_crawler_parsers_extract_clean_verifiable_items():
+    """Verify Rosalind bioinformatics and Olympiad math/physics markdown parsers and leakage guard."""
+    rosalind_md = (
+        "# Counting DNA Nucleotides\n\n"
+        "A string is simply an ordered collection of symbols selected from some alphabet and formed into a word. "
+        "Given a DNA string s of length at most 1000 nt, return four integers counting the respective number of "
+        "times that the symbols 'A', 'C', 'G', and 'T' occur in s.\n\n"
+        "## Sample Dataset\n```\nAGCTTTTCATTCTGACTGCAACGGGCAATATGTCTCTGTGTGGATTAAAAAAAGAGTGTCTGATAGCAGC\n```\n"
+        "## Sample Output\n```\n20 12 17 21\n```\n"
+    )
+    bio_items = extract_verifiable_items(
+        rosalind_md, domain="bio_comp", source_url="https://rosalind.info/problems/dna/"
+    )
+    assert len(bio_items) == 1
+    assert bio_items[0]["answer"] == "20 12 17 21"
+    assert bio_items[0]["verifier"] == "exact_output"
+
+    phys_md = (
+        "## Problem 1\n"
+        "A block of mass 2 kg slides down a frictionless inclined plane of angle 30 degrees from rest over 10 meters. "
+        "Taking g = 9.8 m/s^2, find its final speed in m/s.\n"
+        "### Solution\n"
+        "Using energy conservation v = sqrt(2 g L sin(30)) = sqrt(98) = 9.90. Therefore Final Answer: 9.90\n"
+    )
+    phys_items = extract_verifiable_items(phys_md, domain="physics", source_url="https://fykos.org/p1")
+    assert len(phys_items) == 1
+    assert phys_items[0]["answer"] == "9.90"
+    assert "9.90" not in phys_items[0]["problem"]
 
 
 if __name__ == "__main__":
