@@ -1085,6 +1085,280 @@ def build_v6_delta_prompt_pool(
     return summary
 
 
+_WRAPPER_PREFIXES = (
+    "solve the following math problem",
+    "write a clean, self-contained python",
+    "complete the following python function",
+)
+_WRAPPER_SUFFIXES = (
+    "reason carefully step by step",
+    "put only your final answer",
+    "select the single best answer",
+    "put your final answer",
+)
+
+
+def _prompt_dedup_keys(text: str) -> set[str]:
+    """Return normalized SHA-256 keys covering full prompt and core question text with known wrappers stripped."""
+    keys: set[str] = set()
+    stripped = text.strip()
+    candidates = [stripped]
+    if "\n\n" in stripped:
+        head, tail = stripped.split("\n\n", 1)
+        if head.strip().lower().startswith(_WRAPPER_PREFIXES):
+            core = tail.strip()
+            candidates.append(core)
+            if "\n\nExample test:" in core:
+                candidates.append(core.split("\n\nExample test:", 1)[0].strip())
+        before_last, last_para = stripped.rsplit("\n\n", 1)
+        if last_para.strip().lower().startswith(_WRAPPER_SUFFIXES):
+            candidates.append(before_last.strip())
+    if "\n\nExample test:" in stripped:
+        candidates.append(stripped.split("\n\nExample test:", 1)[0].strip())
+    if "\n\nA. " in stripped:
+        candidates.append(stripped.split("\n\nA. ", 1)[0].strip())
+    for cand in candidates:
+        norm = re.sub(r"\s+", " ", cand.lower()).strip()
+        if len(norm) >= 20:
+            keys.add(hashlib.sha256(norm.encode()).hexdigest())
+    return keys
+
+
+def build_v7_round2_prompt_pool(
+    *,
+    exclude_prompt_files: list[Path],
+    output_dir: Path,
+    n_shards: int = 4,
+    seed: int = 2028,
+) -> dict[str, Any]:
+    """Build 1,800 fresh zero-contamination Round-2 prompts disjoint from v5/v6 and all 13,822 sealed eval rows."""
+    if load_dataset is None:
+        raise RuntimeError("datasets package is required to build the v7 Round-2 RLVR prompt pool.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    auditor = ContaminationAuditor.from_sealed_benchmarks()
+    seen: set[str] = set()
+    for pfile in exclude_prompt_files:
+        if not pfile.exists():
+            continue
+        for ln in pfile.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            up = str(r.get("user_prompt") or "")
+            if not up and isinstance(r.get("prompt"), list) and r["prompt"]:
+                up = str(r["prompt"][0].get("content") or "")
+            if up:
+                seen.update(_prompt_dedup_keys(up))
+
+    blocked = 0
+    prompts: list[dict[str, Any]] = []
+
+    def _add(item: dict[str, Any], raw_prob: str) -> bool:
+        nonlocal blocked
+        p = raw_prob.strip()
+        if len(p) < 25 or len(p) > 2800:
+            return False
+        item_keys = _prompt_dedup_keys(p) | _prompt_dedup_keys(item["user_prompt"])
+        if item_keys & seen:
+            return False
+        if auditor.check_text(p, gram5_threshold=0.40)["contaminated"]:
+            blocked += 1
+            return False
+        if auditor.check_text(item["user_prompt"], gram5_threshold=0.40)["contaminated"]:
+            blocked += 1
+            return False
+        seen.update(item_keys)
+        prompts.append(item)
+        return True
+
+    # 1. Fresh multi-constraint IF prompts (350 low, fresh seed 2028)
+    for item in generate_multiconstraint_if_prompts(350, seed=seed):
+        item["domain"] = "rlvr_if_multi_r2_low"
+        _add(item, item["user_prompt"])
+
+    # 2. Fresh unseen AceCode-87K Python execution (350 low; half function-completion style matching HumanEval)
+    ace_cnt = 0
+    for rec in load_dataset("TIGER-Lab/AceCode-87K", split="train", streaming=True):
+        if ace_cnt >= 350:
+            break
+        q = str(rec.get("question") or "").strip()
+        tests = [str(t).strip() for t in (rec.get("test_cases") or []) if str(t).strip().startswith("assert ")]
+        if len(tests) < 2 or len(tests) > 12:
+            continue
+        if ace_cnt % 2 == 0 and "def " in q:
+            up = (
+                "Complete the following Python function cleanly and accurately. "
+                "Return the complete function implementation inside a single ```python ... ``` code block.\n\n"
+                f"{q}\n\nExample test:\n{tests[0]}"
+            )
+        else:
+            up = (
+                "Write a clean, self-contained Python solution for the following task. "
+                "Put your complete Python code inside a single ```python ... ``` code block.\n\n"
+                f"{q}\n\nExample test:\n{tests[0]}"
+            )
+        if _add(
+            {
+                "domain": "code_ace_r2_low",
+                "verifier": "python_exec",
+                "effort": "low",
+                "user_prompt": up,
+                "answer": "",
+                "tests": tests,
+            },
+            q,
+        ):
+            ace_cnt += 1
+
+    # 3. Harder, longer PhD Science MCQ/Num from nvidia/OpenScienceReasoning-2 (500 medium — targets GPQA!)
+    sci_mcq = sci_num = 0
+    for rec in load_dataset("nvidia/OpenScienceReasoning-2", split="train", streaming=True):
+        if sci_mcq >= 360 and sci_num >= 140:
+            break
+        q = str(rec.get("input") or "").strip()
+        ans = str(rec.get("expected_answer") or "").strip()
+        if len(q) < 260 or not ans or len(ans) > 32:
+            continue
+        is_mcq = bool(re.fullmatch(r"[A-J]", ans.upper()))
+        if is_mcq and sci_mcq < 360:
+            up = (
+                q
+                if "\\boxed" in q
+                else (
+                    q + "\n\nReason carefully step by step, then put ONLY the single capital letter inside \\boxed{}."
+                )
+            )
+            if _add(
+                {
+                    "domain": "osr2_science_mcq_r2_med",
+                    "verifier": "mcq_letter",
+                    "effort": "medium",
+                    "user_prompt": up,
+                    "answer": ans.upper(),
+                },
+                q,
+            ):
+                sci_mcq += 1
+        elif not is_mcq and sci_num < 140:
+            up = q if "\\boxed" in q else (q + "\n\nPut ONLY your final answer inside \\boxed{}.")
+            if _add(
+                {
+                    "domain": "osr2_science_num_r2_med",
+                    "verifier": "math_symbolic",
+                    "effort": "medium",
+                    "user_prompt": up,
+                    "answer": ans,
+                },
+                q,
+            ):
+                sci_num += 1
+
+    # 4. Fresh unseen OpenR1-Math (180 low + 90 medium) + OpenMathReasoning (80 medium, excluding AIME 24/25)
+    m_low = m_med = 0
+    for rec in load_dataset("open-r1/OpenR1-Math-220k", "default", split="train", streaming=True):
+        if m_low >= 180 and m_med >= 90:
+            break
+        prob = str(rec.get("problem") or "").strip()
+        ans = str(rec.get("answer") or "").strip()
+        if not ans or len(ans) > 48:
+            continue
+        up = "Solve the following math problem step by step. Put your final answer inside \\boxed{}.\n\n" + prob
+        if (
+            len(prob) <= 450
+            and m_low < 180
+            and _add(
+                {
+                    "domain": "openr1_math_r2_low",
+                    "verifier": "math_symbolic",
+                    "effort": "low",
+                    "user_prompt": up,
+                    "answer": ans,
+                },
+                prob,
+            )
+        ):
+            m_low += 1
+        elif m_med < 90 and _add(
+            {
+                "domain": "openr1_math_r2_med",
+                "verifier": "math_symbolic",
+                "effort": "medium",
+                "user_prompt": up,
+                "answer": ans,
+            },
+            prob,
+        ):
+            m_med += 1
+
+    omr_cnt = 0
+    for rec in load_dataset("nvidia/OpenMathReasoning", split="cot", streaming=True):
+        if omr_cnt >= 80:
+            break
+        psrc = str(rec.get("problem_source") or "").lower()
+        if any(tag in psrc for tag in ("aime_2024", "aime_2025", "aime24", "aime25")):
+            continue
+        prob = str(rec.get("problem") or "").strip()
+        ans = str(rec.get("expected_answer") or "").strip()
+        if not ans or len(ans) > 48:
+            continue
+        up = "Solve the following math problem step by step. Put your final answer inside \\boxed{}.\n\n" + prob
+        if _add(
+            {
+                "domain": "omr_math_r2_med",
+                "verifier": "math_symbolic",
+                "effort": "medium",
+                "user_prompt": up,
+                "answer": ans,
+            },
+            prob,
+        ):
+            omr_cnt += 1
+
+    # 5. Fresh unseen cais/mmlu auxiliary_train (250 low Non-STEM MCQ)
+    mmlu_cnt = 0
+    for rec in load_dataset("cais/mmlu", "auxiliary_train", split="train", streaming=True):
+        if mmlu_cnt >= 250:
+            break
+        inner = rec.get("train") if isinstance(rec.get("train"), dict) else rec
+        q = str(inner.get("question") or "").strip()
+        choices = [str(c) for c in (inner.get("choices") or [])]
+        ans_idx = inner.get("answer")
+        if not choices or not isinstance(ans_idx, int) or not (0 <= ans_idx < len(choices)):
+            continue
+        ans_let = "ABCDEFGHIJ"[ans_idx]
+        up = _format_mcq_prompt(q, choices)
+        if _add(
+            {
+                "domain": "nonstem_mmlu_aux_r2_low",
+                "verifier": "mcq_letter",
+                "effort": "low",
+                "user_prompt": up,
+                "answer": ans_let,
+            },
+            q,
+        ):
+            mmlu_cnt += 1
+
+    random.Random(seed).shuffle(prompts)
+    pool_path = output_dir / "v7_r2_prompts_1800.jsonl"
+    pool_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in prompts) + "\n", encoding="utf-8")
+    for s in range(n_shards):
+        shard_rows = prompts[s::n_shards]
+        (output_dir / f"shard_{s}_prompts.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in shard_rows) + "\n", encoding="utf-8"
+        )
+    summary = {
+        "pool_path": str(pool_path),
+        "n_prompts": len(prompts),
+        "blocked_contaminated": blocked,
+        "n_shards": n_shards,
+        "by_domain": dict(Counter(x["domain"] for x in prompts)),
+        "by_effort": dict(Counter(x["effort"] for x in prompts)),
+    }
+    (output_dir / "v7_prompt_pool_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Build zero-contamination v5 RLVR prompt pool for Muse-Glimmer-30B.")
     p.add_argument("--crawled_jsonl", default="/mnt/halo/v3/crawled/frontier_science_1528_clean.jsonl")

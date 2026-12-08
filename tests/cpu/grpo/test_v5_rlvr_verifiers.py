@@ -6,6 +6,7 @@ import json
 import pytest
 
 from scripts.ft_meta.build_v5_rlvr_prompts import (
+    _prompt_dedup_keys,
     generate_multiconstraint_if_prompts,
     generate_programmatic_if_prompts,
     verify_programmatic_if,
@@ -156,6 +157,40 @@ def test_multiconstraint_if_prompts_and_verifiers_cover_all_6_compound_types():
     )
     assert verify_programmatic_if(good_c, spec_caps) == 1.0
     assert verify_programmatic_if(good_c.replace("hot gases", "hot, gases"), spec_caps) == 0.0
+
+
+def test_prompt_dedup_keys_catches_rewrapped_duplicates_without_false_positives():
+    # Two distinct math problems with identical wrapper prefix MUST NOT collide
+    m1 = (
+        "Solve the following math problem step by step. Put your final answer inside \\boxed{}.\n\n"
+        "Find the sum of all prime factors of 2026."
+    )
+    m2 = (
+        "Solve the following math problem step by step. Put your final answer inside \\boxed{}.\n\n"
+        "Find the smallest integer n such that n^2 > 500."
+    )
+    assert not (_prompt_dedup_keys(m1) & _prompt_dedup_keys(m2))
+
+    # Same AceCode problem under v5 wrapper vs v7 function-completion wrapper MUST collide
+    q_code = "def longest_palindrome(s: str) -> str:\n    '''Return the longest palindromic substring.'''"
+    c_v5 = (
+        "Write a clean, self-contained Python solution for the following task. "
+        "Put your complete Python code inside a single ```python ... ``` code block.\n\n"
+        f"{q_code}\n\nExample test:\nassert longest_palindrome('babad') in ('bab', 'aba')"
+    )
+    c_v7 = (
+        "Complete the following Python function cleanly and accurately. "
+        "Return the complete function implementation inside a single ```python ... ``` code block.\n\n"
+        f"{q_code}\n\nExample test:\nassert longest_palindrome('babad') in ('bab', 'aba')"
+    )
+    assert _prompt_dedup_keys(c_v5) & _prompt_dedup_keys(c_v7)
+    assert _prompt_dedup_keys(c_v5) & _prompt_dedup_keys(q_code)
+
+    # Same OSR2 science problem under different suffix instructions MUST collide
+    q_sci = "Consider a spin-1/2 particle in a uniform magnetic field along the z-axis with Larmor frequency omega."
+    s_v5 = q_sci + "\n\nSelect the single best answer and write ONLY the letter."
+    s_v7 = q_sci + "\n\nReason carefully step by step, then put ONLY the single capital letter inside \\boxed{}."
+    assert _prompt_dedup_keys(s_v5) & _prompt_dedup_keys(s_v7)
 
 
 if __name__ == "__main__":
