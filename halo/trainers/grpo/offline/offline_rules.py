@@ -6,6 +6,7 @@ from datasets import Dataset
 from transformers import ProcessorMixin
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
@@ -143,9 +144,30 @@ def resolve_pp_max_length(args, parallelism_config) -> int | None:
     return args.max_prompt_length + args.max_completion_length
 
 
-def reject_offline_cp_options(parallelism_config, ref_model, reference_mode: ReferenceMode) -> None:
+_REASONING_CLOSE_MARKERS: tuple[str, ...] = ("<|eom|>", "<|eot|>", "</think>", "<|end_of_thought|>")
+
+
+def resolve_stop_and_reasoning_end_ids(tokenizer, model_config=None, generation_config=None) -> frozenset[int]:
+    """Single source of truth for EOS plus reasoning-channel close markers protected by ``negative_exclude_eos``."""
+    ids = set(resolve_eos_token_ids(tokenizer, model_config, generation_config))
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    for marker in _REASONING_CLOSE_MARKERS:
+        tid = vocab.get(marker)
+        if isinstance(tid, int) and tid >= 0:
+            ids.add(tid)
+    return frozenset(ids)
+
+
+def reject_offline_cp_options(parallelism_config, ref_model, reference_mode: ReferenceMode, args=None) -> None:
     if parallelism_config is None or not parallelism_config.is_cp_mode:
         return
+    if args is not None and (
+        getattr(args, "fork_entropy_quantile", 0.0) > 0.0 or getattr(args, "negative_exclude_eos", False)
+    ):
+        raise ValueError(
+            "fork_entropy_quantile and negative_exclude_eos are not supported under context parallelism; "
+            "drop context_parallel_size or leave both off."
+        )
     if reference_mode is not ReferenceMode.RUN_START:
         raise ValueError(
             "Offline GRPO with CP requires a full policy fine-tune: PEFT and native expert LoRA are "

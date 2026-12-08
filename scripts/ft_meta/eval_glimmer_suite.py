@@ -84,6 +84,11 @@ def math_equal(pred: str | None, gold: str | None) -> bool:
     cp, cg = _clean_math(pred), _clean_math(gold)
     if not cp or not cg:
         return False
+    # Handle valid model responses like "\boxed{x = 42}" when the ground-truth answer is "42".
+    if "=" not in cg and "=" in cp:
+        m_var = re.fullmatch(r"[a-zA-Z]\\?[_a-zA-Z0-9]*=(.+)", cp)
+        if m_var:
+            cp = m_var.group(1)
     if cp == cg:
         return True
     cp_num = cp.replace("\\%", "").rstrip("%").replace(",", "")
@@ -457,7 +462,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seeds", default="42,137,2026")
     p.add_argument("--vllm_url", default=None, help="Optional OpenAI-compatible vLLM base URL.")
     p.add_argument("--vllm_model", default=None, help="Served model/LoRA name when using --vllm_url.")
-    p.add_argument("--batch_size", type=int, default=32)
+    p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--output_json", default=None)
     p.add_argument("--compare_baseline", default=None, help="Baseline JSON report for paired certification.")
     p.add_argument("--compare_candidate", default=None, help="Candidate JSON report for paired certification.")

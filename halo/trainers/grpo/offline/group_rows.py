@@ -35,6 +35,7 @@ from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
 from halo.trainers.grpo.objective.confounder_advantages import score_offline_groups
+from halo.trainers.grpo.offline.offline_rules import resolve_stop_and_reasoning_end_ids
 
 logger = logging.getLogger(__name__)
 
@@ -326,15 +327,14 @@ def tokenize_offline_splits(
             **map_kwargs,
         )
         if token_balance_neg_ratio > 0.0 and len(tokenized) > 0:
-            stop_ids = set(tokenize_kwargs["eos_token_ids"])
-            if getattr(args, "negative_exclude_eos", False):
-                tok = resolve_tokenizer(processing_class)
-                vocab = tok.get_vocab() if hasattr(tok, "get_vocab") else {}
-                for marker in ("<|eom|>", "<|eot|>", "</think>", "<|end_of_thought|>"):
-                    tid = vocab.get(marker)
-                    if isinstance(tid, int) and tid >= 0:
-                        stop_ids.add(tid)
-            exclude_neg_stop = bool(getattr(args, "negative_exclude_eos", False)) and bool(stop_ids)
+            stop_ids = (
+                resolve_stop_and_reasoning_end_ids(
+                    resolve_tokenizer(processing_class), model_config, generation_config
+                )
+                if getattr(args, "negative_exclude_eos", False)
+                else frozenset()
+            )
+            exclude_neg_stop = bool(stop_ids)
             adv_col = [float(a) for a in tokenized["advantage"]]
             comp_col = tokenized["completion_input_ids"]
             gsize_col = tokenized["group_size"]

@@ -44,7 +44,6 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPODataCollatorWithPadding,
     OfflineGRPOVLMDataCollatorWithPadding,
 )
-from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
@@ -85,6 +84,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     require_processor,
     require_tokenizer,
     resolve_pp_max_length,
+    resolve_stop_and_reasoning_end_ids,
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
@@ -159,17 +159,8 @@ class OfflineGRPOTrainer(
             resume_checkpoint=kwargs.pop("resume_checkpoint", None), resume_context_given=resume_context_given
         )
         reject_offline_cp_options(
-            parallelism_config, ref_model, self._reference_mode(model, parallelism_config, peft_config)
+            parallelism_config, ref_model, self._reference_mode(model, parallelism_config, peft_config), args=args
         )
-        if (
-            parallelism_config is not None
-            and (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode)
-            and (getattr(args, "fork_entropy_quantile", 0.0) > 0.0 or getattr(args, "negative_exclude_eos", False))
-        ):
-            raise ValueError(
-                "fork_entropy_quantile and negative_exclude_eos are not supported under context or pipeline "
-                "parallelism; drop context_parallel_size/pipeline_parallel_size or leave both off."
-            )
         self._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
         self._configure_objective(args, require_tokenizer(processing_class))
@@ -325,17 +316,10 @@ class OfflineGRPOTrainer(
         self.model.add_model_tags(self._tag_names)
         tok = resolve_tokenizer(self.processing_class)
         self._stop_token_ids = set(
-            resolve_eos_token_ids(
+            resolve_stop_and_reasoning_end_ids(
                 tok, getattr(self.model, "config", None), getattr(self.model, "generation_config", None)
             )
         )
-        # Also protect reasoning-channel close markers (e.g. Muse-Glimmer <|eom|>, Qwen </think>) from negative PG
-        # so negative updates never unlearn exiting the internal thinking channel into the final answer.
-        vocab = tok.get_vocab() if hasattr(tok, "get_vocab") else {}
-        for marker in ("<|eom|>", "<|eot|>", "</think>", "<|end_of_thought|>"):
-            tid = vocab.get(marker)
-            if isinstance(tid, int) and tid >= 0:
-                self._stop_token_ids.add(tid)
         self._stop_ids_tensor = None
         if self.ref_model is not None:
             place_and_freeze(self.ref_model, self.model)

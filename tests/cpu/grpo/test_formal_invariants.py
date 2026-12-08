@@ -298,6 +298,8 @@ def test_invariant_7_and_8_math_equal_contamination_idempotence_and_holdout_budg
         assert math_equal(lhs, lhs)
         assert math_equal(lhs, rhs)
         assert math_equal(rhs, lhs)
+    assert math_equal("x = 42", "42")
+    assert math_equal("y = \\frac{3}{4}", "0.75")
 
     # ContaminationAuditor idempotence: scrubbing ALWAYS leaves 0 exact, 0 13-gram, 0 5-gram matches
     sealed = [
