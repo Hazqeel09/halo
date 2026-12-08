@@ -156,6 +156,7 @@ def fisher_pareto_merge_lora(
     *,
     fisher_paths: Sequence[str | Path | None] | None = None,
     target_rank: int | None = None,
+    fisher_floor: float = 0.0,
 ) -> dict[str, Any]:
     """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting + exact thin-SVD compression.
 
@@ -164,6 +165,8 @@ def fisher_pareto_merge_lora(
     """
     if len(adapter_dirs) != len(weights) or not adapter_dirs:
         raise ValueError("adapter_dirs and weights must be non-empty sequences of equal length.")
+    if not (0.0 <= fisher_floor <= 1.0):
+        raise ValueError(f"fisher_floor must lie in [0, 1], got {fisher_floor}")
 
     paths = [Path(d) for d in adapter_dirs]
     configs = [json.loads((p / "adapter_config.json").read_text(encoding="utf-8")) for p in paths]
@@ -204,19 +207,27 @@ def fisher_pareto_merge_lora(
             for w, cfg in zip(weights, configs, strict=True)
         ]
 
-        # Diagonal Fisher-Pareto row weighting on lora_B output channels when provided:
-        # w_{k, i} = (w_k * F_{k, i}) / (sum_m w_m * F_{m, i} + eps) * (sum_m w_m)
+        # Scale-invariant diagonal Fisher-Pareto row weighting on lora_B output channels when provided:
+        # normalize each expert's per-module channel Fisher by its own module mean so disparate loss scales
+        # never let one expert dominate globally; zero-denom dead channels fall back cleanly to uniform 1.0.
         row_weights: list[torch.Tensor | None] | None = None
         if all(f is not None and b_key in f for f in fishers):
             f_stack = [f[b_key].to(torch.float64).clamp(min=0.0) for f in fishers]  # type: ignore[index]
-            # Reduce lora_B Fisher [d_out, r] to per-output-channel importance [d_out]
-            f_ch = [ft.mean(dim=-1) if ft.ndim == 2 else ft for ft in f_stack]
+            f_norm: list[torch.Tensor] = []
+            for ft in f_stack:
+                fc = ft.mean(dim=-1) if ft.ndim == 2 else ft
+                mean_fc = float(fc.mean().item())
+                normed = (fc / mean_fc) if mean_fc > 1e-18 else torch.ones_like(fc)
+                if fisher_floor > 0.0:
+                    normed = (1.0 - fisher_floor) * normed + fisher_floor
+                f_norm.append(normed)
             w_sum = sum(abs(float(w)) for w in weights)
-            denom = sum(abs(float(w)) * fc for w, fc in zip(weights, f_ch, strict=True)) + 1e-12
-            # Replace scalar weight factor with channel-normalized Fisher weight (still keeps alpha/r scaling!).
+            denom = sum(abs(float(w)) * fc for w, fc in zip(weights, f_norm, strict=True))
             row_weights = [
-                (fc / denom) * w_sum if abs(float(w)) > 0 else torch.zeros_like(fc)
-                for w, fc in zip(weights, f_ch, strict=True)
+                torch.where(denom > 1e-12, (fc / denom.clamp(min=1e-12)) * w_sum, torch.ones_like(fc))
+                if abs(float(w)) > 0
+                else torch.zeros_like(fc)
+                for w, fc in zip(weights, f_norm, strict=True)
             ]
 
         b_new, a_new, ret = _svd_compress_low_rank_sum(b_list, a_list, scales, out_r, row_weights=row_weights)

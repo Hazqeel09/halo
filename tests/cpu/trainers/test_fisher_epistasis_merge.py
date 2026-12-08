@@ -90,6 +90,28 @@ def test_fisher_pareto_merge_lora_preserves_orthogonal_channels_without_dilution
     eff_target = (8.0 / r) * (b0 @ a0 + b1 @ a1)  # 100% of each expert on its disjoint rows (ZERO 0.5 dilution!)
     torch.testing.assert_close(eff_merged, eff_target, rtol=1e-4, atol=1e-4)
 
+    # Scale-invariance + dead-channel fallback: rescaling f0 by 1000x gives the identical merge, and dead rows
+    # (zero Fisher on both experts) gracefully fall back to uniform scalar weights instead of zeroing out.
+    f0_big = f0 * 1000.0
+    f0_big[0] = 0.0
+    f1_dead = f1.clone()
+    f1_dead[0] = 0.0
+    save_file({k_b: f0_big}, str(d0 / "fisher_big.safetensors"))
+    save_file({k_b: f1_dead}, str(d1 / "fisher_dead.safetensors"))
+    out2 = tmp_path / "merged_scale"
+    fisher_pareto_merge_lora(
+        [d0, d1],
+        [0.5, 0.5],
+        out2,
+        fisher_paths=[d0 / "fisher_big.safetensors", d1 / "fisher_dead.safetensors"],
+        target_rank=8,
+    )
+    m2 = load_file(str(out2 / "adapter_model.safetensors"))
+    eff2 = (out_cfg["lora_alpha"] / out_cfg["r"]) * (m2[k_b] @ m2[k_a])
+    # Rows 1..15 remain identical (100% scale-invariant); row 0 falls back cleanly to 0.5 * (b0[0] @ a0 + b1[0] @ a1).
+    torch.testing.assert_close(eff2[1:], eff_target[1:], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(eff2[0], (8.0 / r) * 0.5 * (b0[0] @ a0 + b1[0] @ a1), rtol=1e-4, atol=1e-4)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
