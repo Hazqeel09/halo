@@ -311,7 +311,7 @@ def compute_empirical_bayes_group_advantages(
         else:
             factor = float(best_completion_emphasis)
         if factor > 1.0:
-            adv[arr == np.max(arr)] *= factor
+            adv[(arr == np.max(arr)) & (adv > 0.0)] *= factor
         out[idx] = np.clip(adv, -10.0, 10.0).tolist()
     return out, mean_shrinkage, eb_mode
 

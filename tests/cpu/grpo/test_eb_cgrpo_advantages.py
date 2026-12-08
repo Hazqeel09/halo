@@ -540,5 +540,97 @@ def test_fork_entropy_credit_weights_and_negative_eos_protection_and_chunked_par
         torch.testing.assert_close(chunk_grads[name], grad, rtol=1e-4, atol=1e-4, msg=name)
 
 
+def test_exact_post_tokenization_balance_eom_protection_and_pp_guard(tmp_path):
+    """Verify post-tokenization exact supervised token-mass conservation (accounting for negative EOS/EOM exclusion
+    and heterogeneous group sizes), automatic <|eom|>/<|eot|>/</think> protection, and fail-loud PP rejection."""
+
+    class _VarLenTokenizer(_StubTokenizer):
+        def get_vocab(self):
+            return {"<pad>": 0, "<bos>": 1, "<|eot|>": 2, "<|eom|>": 3, "</think>": 4}
+
+        def __call__(self, text, **kwargs):
+            def _enc(s):
+                # Short pass => 3 tokens ending in EOS; long fail => 12 tokens with <|eom|> and <|eot|>
+                n = max(2, len(str(s).split()))
+                return [5] * n + [3, 2]
+
+            if isinstance(text, list):
+                return {"input_ids": [_enc(t) for t in text]}
+            return {"input_ids": _enc(text)}
+
+    tok = _VarLenTokenizer()
+    ds = Dataset.from_dict(
+        {
+            "prompt": ["p1", "p2", "p3"],
+            "completions": [
+                ["a b", "w " * 14],
+                ["x " * 14, "y " * 14, "z " * 14],
+                ["m " * 14, "n " * 14],
+            ],
+            "rewards": [[1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0]],
+        }
+    )
+    args = OfflineGRPOConfig(
+        output_dir=str(tmp_path / "tokbal"),
+        per_device_train_batch_size=1,
+        max_prompt_length=16,
+        max_completion_length=12,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        token_balance_neg_ratio=0.75,
+        negative_exclude_eos=True,
+        remove_unused_columns=False,
+    )
+    tokenized, _ = tokenize_offline_splits(ds, None, args, tok, None, None)
+    stop_ids = {2, 3, 4}
+    pos_mass = sum(
+        (len(c) / float(g)) * a
+        for c, g, a in zip(
+            tokenized["completion_input_ids"], tokenized["group_size"], tokenized["advantage"], strict=True
+        )
+        if a > 0.0
+    )
+    neg_mass = sum(
+        (sum(1 for t in c if t not in stop_ids) / float(g)) * (-a)
+        for c, g, a in zip(
+            tokenized["completion_input_ids"], tokenized["group_size"], tokenized["advantage"], strict=True
+        )
+        if a < 0.0
+    )
+    assert pos_mass > 0.0
+    assert neg_mass == pytest.approx(0.75 * pos_mass, rel=1e-6)
+
+    # Verify <|eom|> and </think> are auto-protected in OfflineGRPOTrainer._stop_token_ids
+    cfg = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    trainer = OfflineGRPOTrainer(
+        model=Qwen2ForCausalLM(cfg),
+        args=args,
+        train_dataset=ds,
+        processing_class=tok,
+        parallelism_config=ParallelismConfig(),
+    )
+    assert {2, 3, 4}.issubset(trainer._stop_token_ids)
+
+    # Pipeline parallelism must fail loud when fork_entropy_quantile or negative_exclude_eos is enabled.
+    pp_cfg = types.SimpleNamespace(is_cp_mode=False, is_pp_mode=True)
+    with pytest.raises(ValueError, match="pipeline parallelism"):
+        OfflineGRPOTrainer(
+            model=Qwen2ForCausalLM(cfg),
+            args=args,
+            train_dataset=ds,
+            processing_class=tok,
+            parallelism_config=pp_cfg,
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

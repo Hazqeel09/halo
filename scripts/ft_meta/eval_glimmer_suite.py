@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import re
 import subprocess
 import sys
@@ -61,9 +60,23 @@ def _clean_math(text: str | None) -> str:
     if not text:
         return ""
     s = text.strip().strip("$").strip()
-    for pat in (r"\\left", r"\\right", r"\\,", r"\\;", r"\\!", r"\\:", r"\\text\{([^}]*)\}", r"\\mathrm\{([^}]*)\}"):
+    s = s.replace("{,}", "")
+    for pat in (
+        r"\\left",
+        r"\\right",
+        r"\\,",
+        r"\\;",
+        r"\\!",
+        r"\\:",
+        r"\\text\{([^}]*)\}",
+        r"\\mathrm\{([^}]*)\}",
+        r"\\mathbf\{([^}]*)\}",
+        r"\\textbf\{([^}]*)\}",
+    ):
         s = re.sub(pat, r"\1" if "([^}]*)" in pat else "", s)
-    return s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac").replace(" ", "").rstrip(".")
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = re.sub(r"\\frac(\d)(\d)", r"\\frac{\1}{\2}", s)
+    return s.replace(" ", "").rstrip(".")
 
 
 def math_equal(pred: str | None, gold: str | None) -> bool:
@@ -73,8 +86,10 @@ def math_equal(pred: str | None, gold: str | None) -> bool:
         return False
     if cp == cg:
         return True
+    cp_num = cp.replace("\\%", "").rstrip("%").replace(",", "")
+    cg_num = cg.replace("\\%", "").rstrip("%").replace(",", "")
     try:
-        fp, fg = float(cp.replace(",", "")), float(cg.replace(",", ""))
+        fp, fg = float(cp_num), float(cg_num)
         if math.isfinite(fp) and math.isfinite(fg) and abs(fp - fg) <= 1e-6 * max(1.0, abs(fg)):
             return True
     except ValueError:
@@ -83,9 +98,14 @@ def math_equal(pred: str | None, gold: str | None) -> bool:
         try:
 
             def _to_expr(expr: str):
-                e2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", expr)
+                e2 = expr.replace(",", "")
+                e2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", e2)
                 e2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", e2)
-                return sp.sympify(e2.replace("\\pi", "pi").replace("^", "**"))
+                e2 = e2.replace("\\pi", "pi").replace("^", "**")
+                # Insert implicit multiplication (e.g. 2pi -> 2*pi, 3sqrt(2) -> 3*sqrt(2), 2(x+1) -> 2*(x+1))
+                e2 = re.sub(r"(\d)([a-zA-Z(])", r"\1*\2", e2)
+                e2 = re.sub(r"(\))(\d|[a-zA-Z(])", r"\1*\2", e2)
+                return sp.sympify(e2)
 
             if sp.simplify(_to_expr(cp) - _to_expr(cg)) == 0:
                 return True
@@ -435,7 +455,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--multi_math_limit", type=int, default=100)
     p.add_argument("--seed", type=int, default=None, help="Optional single seed (overrides --seeds).")
     p.add_argument("--seeds", default="42,137,2026")
-    p.add_argument("--vllm_url", default=os.environ.get("VLLM_SERVER_URL"), help="Optional vLLM base URL.")
+    p.add_argument("--vllm_url", default=None, help="Optional OpenAI-compatible vLLM base URL.")
     p.add_argument("--vllm_model", default=None, help="Served model/LoRA name when using --vllm_url.")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--output_json", default=None)

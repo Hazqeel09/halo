@@ -286,6 +286,8 @@ def tokenize_offline_splits(
                 active_teacher = raw_teacher
             advantages_by_group: list[list[float]] = [[] for _ in range(num_groups_in)]
             if kept_indices:
+                # Defer token-mass balancing until post-tokenization so we conserve EXACT post-truncation supervised
+                # token mass rather than an approximate pre-tokenization character length proxy.
                 scored, diag = score_offline_groups(
                     active_comps,
                     active_rews,
@@ -298,7 +300,7 @@ def tokenize_offline_splits(
                     james_stein_prior_strength=float(getattr(args, "james_stein_prior_strength", 0.0)),
                     teacher_scores_by_group=active_teacher,
                     teacher_tiebreak_weight=teacher_tiebreak_weight,
-                    token_balance_neg_ratio=token_balance_neg_ratio,
+                    token_balance_neg_ratio=0.0,
                 )
                 for idx, adv in zip(kept_indices, scored, strict=True):
                     advantages_by_group[idx] = adv
@@ -308,7 +310,7 @@ def tokenize_offline_splits(
                         f"within_dof={diag.within_dof}, var_removed={diag.variance_removed_fraction:.4f}, "
                         f"tier_gap={diag.outcome_tier_gap}, eb_mode={diag.empirical_bayes_mode}, "
                         f"js_shrinkage={diag.james_stein_shrinkage}, teacher_tiebreak={diag.teacher_tiebreak_applied}, "
-                        f"neg_tok_scale={diag.token_balance_neg_scale:.4f}, betas={diag.confounder_betas}"
+                        f"betas={diag.confounder_betas}"
                     )
             dataset = dataset.add_column(_PRECOMPUTED_ADVANTAGES_COLUMN, advantages_by_group)
         tokenized = coordinated_map(
@@ -323,6 +325,42 @@ def tokenize_offline_splits(
             fn_kwargs=tokenize_kwargs,
             **map_kwargs,
         )
+        if token_balance_neg_ratio > 0.0 and len(tokenized) > 0:
+            stop_ids = set(tokenize_kwargs["eos_token_ids"])
+            if getattr(args, "negative_exclude_eos", False):
+                tok = resolve_tokenizer(processing_class)
+                vocab = tok.get_vocab() if hasattr(tok, "get_vocab") else {}
+                for marker in ("<|eom|>", "<|eot|>", "</think>", "<|end_of_thought|>"):
+                    tid = vocab.get(marker)
+                    if isinstance(tid, int) and tid >= 0:
+                        stop_ids.add(tid)
+            exclude_neg_stop = bool(getattr(args, "negative_exclude_eos", False)) and bool(stop_ids)
+            adv_col = [float(a) for a in tokenized["advantage"]]
+            comp_col = tokenized["completion_input_ids"]
+            gsize_col = tokenized["group_size"]
+            pos_mass = 0.0
+            neg_mass = 0.0
+            for adv_val, c_ids, g_sz in zip(adv_col, comp_col, gsize_col, strict=True):
+                if abs(adv_val) <= 1e-12:
+                    continue
+                inv_g = 1.0 / max(1.0, float(g_sz))
+                if adv_val > 0.0:
+                    pos_mass += max(1.0, float(len(c_ids))) * inv_g * adv_val
+                else:
+                    eff_len = sum(1 for tid in c_ids if tid not in stop_ids) if exclude_neg_stop else len(c_ids)
+                    neg_mass += max(1.0, float(eff_len)) * inv_g * (-adv_val)
+            if neg_mass > token_balance_neg_ratio * pos_mass and neg_mass > 1e-12:
+                neg_scale = 0.0 if pos_mass <= 1e-12 else float((token_balance_neg_ratio * pos_mass) / neg_mass)
+                balanced_adv = [a * neg_scale if a < 0.0 else a for a in adv_col]
+                tokenized = tokenized.remove_columns(["advantage"]).add_column("advantage", balanced_adv)
+            else:
+                neg_scale = 1.0
+            if is_global_main_process():
+                logger.info(
+                    f"Exact post-tokenization token-mass balance ({split}): pos_tok_mass={pos_mass:.1f}, "
+                    f"neg_tok_mass={neg_mass:.1f}, neg_tok_scale={neg_scale:.4f}, "
+                    f"target_ratio={token_balance_neg_ratio:.2f}"
+                )
         if is_vlm:
             verify_vlm_group_drop(args, tokenized, num_groups_in, split)
         else:

@@ -60,6 +60,10 @@ class HoldoutGuard:
         return [json.loads(ln) for ln in self.ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
     @property
+    def entries(self) -> list[dict[str, Any]]:
+        return self._read_entries()
+
+    @property
     def queries_used(self) -> int:
         return len(self._read_entries())
 

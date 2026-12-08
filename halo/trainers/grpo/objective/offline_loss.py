@@ -35,23 +35,35 @@ def fork_entropy_credit_weights(
     quantile: float,
     boost: float,
 ) -> torch.Tensor:
-    """Detached per-token credit weights ``[B, T]`` boosting high-entropy decision forks (mean-1 normalized per row)."""
+    """Zero-host-sync vectorized per-token credit weights ``[B, T]`` boosting high-entropy decision forks (mean-1 per row)."""
     active = mask.to(torch.bool)
     weights = active.to(torch.float32)
-    if boost <= 0.0:
+    if boost <= 0.0 or active.size(1) == 0:
         return weights
     ent = entropies.detach().float()
-    for row in range(active.size(0)):
-        row_active = active[row]
-        if int(row_active.sum()) < 2:
-            continue
-        row_h = ent[row, row_active]
-        thr = torch.quantile(row_h, quantile)
-        is_fork = row_active & ((ent[row] > thr) if thr <= row_h.min() else (ent[row] >= thr))
-        w_row = torch.where(is_fork, torch.full_like(weights[row], 1.0 + boost), weights[row])
-        mean_w = w_row[row_active].mean().clamp(min=1e-9)
-        weights[row] = torch.where(row_active, w_row / mean_w, torch.zeros_like(w_row))
-    return weights
+    n_active = active.sum(dim=1)  # [B], stays strictly on device (no GPU->CPU host sync!)
+    t_len = active.size(1)
+    # Sort active entropies descending while pushing masked tokens to -inf so active values occupy cols 0..n_active-1.
+    masked_desc = torch.where(active, ent, torch.full_like(ent, float("-inf")))
+    sorted_desc, _ = torch.sort(masked_desc, dim=1, descending=True)
+    # Exact linear-interpolation quantile matching torch.quantile(row_h, quantile) on ascending order:
+    # ascending rank r = quantile * (n_active - 1) corresponds to descending index d = (n_active - 1) - r.
+    max_idx = (n_active - 1).clamp(min=0)
+    desc_pos = max_idx.to(torch.float32) * (1.0 - float(quantile))
+    lo_idx = desc_pos.floor().to(torch.long).clamp(0, t_len - 1)
+    hi_idx = desc_pos.ceil().to(torch.long).clamp(0, t_len - 1)
+    frac = (desc_pos - lo_idx.to(torch.float32)).unsqueeze(1)
+    v_lo = sorted_desc.gather(1, lo_idx.unsqueeze(1))
+    v_hi = sorted_desc.gather(1, hi_idx.unsqueeze(1))
+    thr = v_lo + frac * (v_hi - v_lo)  # [B, 1]
+    row_min = sorted_desc.gather(1, max_idx.unsqueeze(1))  # [B, 1], smallest active entropy in row
+    use_strict = thr <= row_min
+    is_fork = active & torch.where(use_strict, ent > thr, ent >= thr)
+    w_raw = torch.where(is_fork, torch.full_like(weights, 1.0 + float(boost)), weights)
+    mean_w = (w_raw * weights).sum(dim=1, keepdim=True) / n_active.clamp(min=1).to(torch.float32).unsqueeze(1)
+    norm_w = torch.where(active, w_raw / mean_w.clamp(min=1e-9), torch.zeros_like(w_raw))
+    has_two = (n_active >= 2).unsqueeze(1)
+    return torch.where(has_two, norm_w, weights)
 
 
 def offline_token_objective(

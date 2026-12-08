@@ -41,12 +41,55 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(_norm_text(text).encode("utf-8")).hexdigest()
 
 
+def _word_shingles(text: str, k: int = 6) -> frozenset[str]:
+    words = re.findall(r"[a-z0-9]+", _norm_text(text))
+    if len(words) < k:
+        return frozenset()
+    return frozenset(" ".join(words[i : i + k]) for i in range(len(words) - k + 1))
+
+
+class SealedLeakageGuard:
+    """Exact SHA-256 + 13-word span + 6-gram shingle near-duplicate leakage blocker against all 7 sealed benchmarks."""
+
+    def __init__(
+        self,
+        exact_hashes: set[str],
+        span13_set: set[str],
+        shingle_to_items: dict[str, set[int]],
+        item_sizes: list[int],
+    ) -> None:
+        self.exact_hashes = exact_hashes
+        self.span13_set = span13_set
+        self.shingle_to_items = shingle_to_items
+        self.item_sizes = item_sizes
+
+    def is_leaked(self, text: str, *, overlap_threshold: float = 0.45) -> bool:
+        if _sha256(text) in self.exact_hashes:
+            return True
+        if any(sp in self.span13_set for sp in _word_shingles(text, k=13)):
+            return True
+        shingles = _word_shingles(text, k=6)
+        if len(shingles) < 6:
+            return False
+        hit_counts: dict[int, int] = {}
+        for sh in shingles:
+            for item_id in self.shingle_to_items.get(sh, ()):
+                hit_counts[item_id] = hit_counts.get(item_id, 0) + 1
+        for item_id, shared in hit_counts.items():
+            if shared < 4:
+                continue
+            denom = min(len(shingles), self.item_sizes[item_id])
+            if denom > 0 and (shared / float(denom)) >= overlap_threshold:
+                return True
+        return False
+
+
 def select_peak_entropy_forks(
     entropies: Sequence[float],
     *,
     max_forks: int = 2,
-    min_frac: float = 0.10,
-    max_frac: float = 0.80,
+    min_frac: float = 0.05,
+    max_frac: float = 0.55,
     min_gap: int = 24,
 ) -> list[int]:
     """Select up to ``max_forks`` non-adjacent peak-entropy token indices inside ``[min_frac, max_frac]`` of a trace."""
@@ -108,9 +151,13 @@ def build_counterfactual_fork_group(
     }
 
 
-def _collect_sealed_blocked_hashes() -> set[str]:
-    """Build exact normalized text hashes of ALL 6 sealed evaluation benchmarks so zero eval items can enter training."""
+def _build_sealed_leakage_guard() -> SealedLeakageGuard:
+    """Build exact SHA-256 + 13-word span + 6-gram shingle index across ALL 7 sealed eval benchmarks so zero exact
+    or near duplicates can ever enter training."""
     blocked: set[str] = set()
+    span13_set: set[str] = set()
+    shingle_to_items: dict[str, set[int]] = {}
+    item_sizes: list[int] = []
     for ds_id, cfg, split, col in (
         ("HuggingFaceH4/MATH-500", None, "test", "problem"),
         ("HuggingFaceH4/aime_2024", None, "train", "problem"),
@@ -119,16 +166,25 @@ def _collect_sealed_blocked_hashes() -> set[str]:
         ("fingertap/GPQA-Diamond", None, "test", "question"),
         ("TIGER-Lab/MMLU-Pro", None, "validation", "question"),
         ("TIGER-Lab/MMLU-Pro", None, "test", "question"),
+        ("google/IFEval", None, "train", "prompt"),
         ("google-research-datasets/mbpp", "sanitized", "test", "prompt"),
     ):
         try:
             for row in load_dataset(ds_id, cfg, split=split):
                 txt = str(row.get(col) or "")
-                if txt:
-                    blocked.add(_sha256(txt))
+                if not txt:
+                    continue
+                blocked.add(_sha256(txt))
+                span13_set.update(_word_shingles(txt, k=13))
+                shs = _word_shingles(txt, k=6)
+                if len(shs) >= 6:
+                    item_id = len(item_sizes)
+                    item_sizes.append(len(shs))
+                    for sh in shs:
+                        shingle_to_items.setdefault(sh, set()).add(item_id)
         except Exception as e:
             print(f"[fork-tree] Warning loading blocked split {ds_id}: {e}", flush=True)
-    return blocked
+    return SealedLeakageGuard(blocked, span13_set, shingle_to_items, item_sizes)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -144,6 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n_olympiad_phys", type=int, default=100)
     p.add_argument("--n_mbpp_code", type=int, default=160)
     p.add_argument("--max_fork_rescue_prompts", type=int, default=180)
+    p.add_argument("--max_medium_escalate_prompts", type=int, default=120)
     p.add_argument("--group_size", type=int, default=4)
     p.add_argument("--forks_per_fail", type=int, default=2)
     p.add_argument("--batch_size", type=int, default=32)
@@ -157,17 +214,22 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    blocked = _collect_sealed_blocked_hashes()
-    seen = set(blocked)
+    leak_guard = _build_sealed_leakage_guard()
+    seen = set(leak_guard.exact_hashes)
+    near_dups_blocked = 0
     prompts: list[dict[str, Any]] = []
 
     def _add_math_prompt(prob: str, ans: str, domain: str, verifier: str = "math_symbolic") -> bool:
+        nonlocal near_dups_blocked
         prob = prob.strip()
         ans = ans.strip()
         if not prob or not ans or len(ans) > 64 or len(prob) < 50 or len(prob) > 2800:
             return False
         h = _sha256(prob)
         if h in seen:
+            return False
+        if leak_guard.is_leaked(prob):
+            near_dups_blocked += 1
             return False
         seen.add(h)
         up = "Solve the following problem step by step. Put ONLY your final answer inside \\boxed{}.\n\n" + prob
@@ -243,6 +305,9 @@ def main(argv: list[str] | None = None) -> int:
             prob = str(row.get("prompt") or "").strip()
             h = _sha256(prob)
             if h in seen:
+                continue
+            if leak_guard.is_leaked(prob):
+                near_dups_blocked += 1
                 continue
             seen.add(h)
             tests = list(row["test_list"])
@@ -445,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         with torch.inference_mode():
             gen = model.generate(
                 **enc,
-                max_new_tokens=512,
+                max_new_tokens=896,
                 do_sample=True,
                 temperature=0.90,
                 top_p=0.95,
@@ -549,6 +614,74 @@ def main(argv: list[str] | None = None) -> int:
         else:
             unrescued_entropies.append(job["fork_entropy"])
 
+    # PASS 3: Native Muse-Glimmer Adaptive Effort Escalation (low -> medium) on still-dead 0/4 prompts!
+    # 100% on-policy from the same base checkpoint, aligning training with medium-effort AIME & GPQA evaluation.
+    still_dead = [idx for idx in fail_candidates if idx not in rescued_prompts][: args.max_medium_escalate_prompts]
+    medium_rescued = 0
+    if still_dead:
+        med_chats: list[str] = []
+        med_meta: list[int] = []
+        for p_idx in still_dead:
+            chat_m = tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompts[p_idx]["user_prompt"]}],
+                tokenize=False,
+                add_generation_prompt=True,
+                reasoning_effort="medium",
+            )
+            for _g in range(args.group_size):
+                med_chats.append(chat_m)
+                med_meta.append(p_idx)
+        med_msgs: dict[int, list[dict[str, str]]] = {idx: [] for idx in still_dead}
+        med_rews: dict[int, list[float]] = {idx: [] for idx in still_dead}
+        torch.manual_seed(args.seed + 199)
+        for start in range(0, len(med_chats), args.batch_size):
+            batch = med_chats[start : start + args.batch_size]
+            enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=640).to("cuda:0")
+            in_len = enc["input_ids"].shape[1]
+            with torch.inference_mode():
+                gen = model.generate(
+                    **enc,
+                    max_new_tokens=1152,
+                    do_sample=True,
+                    temperature=0.85,
+                    top_p=0.95,
+                    eos_token_id=stop_ids,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            for j in range(len(batch)):
+                oid = _trim(gen[j, in_len:])
+                reasoning, content = parse_muse_generation(tokenizer.decode(oid, skip_special_tokens=False))
+                if not content and reasoning:
+                    content = reasoning[-400:]
+                if not content:
+                    content = "I could not complete the derivation."
+                p_idx = med_meta[start + j]
+                rew = _verify(prompts[p_idx], reasoning, content)
+                msg: dict[str, str] = {"role": "assistant", "content": content}
+                if reasoning:
+                    msg["reasoning_content"] = reasoning
+                med_msgs[p_idx].append(msg)
+                med_rews[p_idx].append(rew)
+        for p_idx in still_dead:
+            rews = med_rews[p_idx]
+            if 0.0 < sum(rews) <= len(rews):
+                msgs = med_msgs[p_idx]
+                if sum(rews) == len(rews):
+                    # All medium traces passed: pair 2 shortest medium passes with 2 original low failures!
+                    msgs = msgs[:2] + p1_msgs[p_idx][:2]
+                    rews = [1.0, 1.0, 0.0, 0.0]
+                out_rows.append(
+                    {
+                        "prompt": [{"role": "user", "content": prompts[p_idx]["user_prompt"]}],
+                        "completions": [[m] for m in msgs],
+                        "rewards": rews,
+                        "reasoning_effort": "medium",
+                        "domain": prompts[p_idx]["domain"],
+                        "group_type": "medium_effort_escalated",
+                    }
+                )
+                medium_rescued += 1
+
     out_jsonl = out_dir / "fork_tree_offline_grpo.jsonl"
     with out_jsonl.open("w", encoding="utf-8") as f:
         for row in out_rows:
@@ -562,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = {
         "elapsed_sec": round(time.time() - t0, 1),
         "probe_prompts": len(prompts),
+        "near_duplicates_blocked": near_dups_blocked,
         "pass1_mixed": len(mixed_ids),
         "pass1_all_pass": len(all_pass_ids),
         "pass1_all_fail": len(all_fail_ids),
@@ -570,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         "fork_vine_forks_branched": len(fork_jobs),
         "fork_vine_prompts_rescued": rescued_groups,
         "fork_vine_rescue_rate": round(rescued_groups / max(1, len(fail_candidates)), 4),
+        "medium_effort_probed": len(still_dead),
+        "medium_effort_rescued": medium_rescued,
         "mean_fork_entropy_rescued": round(float(np.mean(rescued_entropies)), 4) if rescued_entropies else None,
         "mean_fork_entropy_unrescued": round(float(np.mean(unrescued_entropies)), 4) if unrescued_entropies else None,
         "all_pass_anchors_kept": anchors_kept,

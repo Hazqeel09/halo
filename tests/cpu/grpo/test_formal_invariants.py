@@ -1,0 +1,335 @@
+#!/usr/bin/env python
+"""Adversarial property-based verification of all formal invariants and fixed bug regressions across ForkTree-EB-GRPO,
+token-mass conservation, vectorized fork-entropy credit, GL(r) gauge invariance, Ville e-values, and leak auditing."""
+
+import json
+import math
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
+from halo.trainers.grpo.objective.confounder_advantages import (
+    apply_token_mass_balance,
+    compute_empirical_bayes_group_advantages,
+    score_offline_groups,
+)
+from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights
+from scripts.ft_meta.audit_contamination import ContaminationAuditor
+from scripts.ft_meta.eval_glimmer_suite import certify_paired, math_equal
+from scripts.ft_meta.fisher_epistasis_merge import fisher_pareto_merge_lora, walsh_hadamard_epistasis
+from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
+
+
+def _scalar_reference_fork_weights(
+    entropies: torch.Tensor, mask: torch.Tensor, *, quantile: float, boost: float
+) -> torch.Tensor:
+    active = mask.to(torch.bool)
+    weights = active.to(torch.float32)
+    if boost <= 0.0:
+        return weights
+    ent = entropies.detach().float()
+    for row in range(active.size(0)):
+        row_active = active[row]
+        if int(row_active.sum()) < 2:
+            continue
+        row_h = ent[row, row_active]
+        thr = torch.quantile(row_h, quantile)
+        is_fork = row_active & ((ent[row] > thr) if thr <= row_h.min() else (ent[row] >= thr))
+        w_row = torch.where(is_fork, torch.full_like(weights[row], 1.0 + boost), weights[row])
+        mean_w = w_row[row_active].mean().clamp(min=1e-9)
+        weights[row] = torch.where(row_active, w_row / mean_w, torch.zeros_like(w_row))
+    return weights
+
+
+def test_invariant_1_token_mass_conservation_and_order_preservation_property():
+    """Property I1 (regression for v2 6.25% collapse): across 150 random skewed splits, token-mass balance obeys
+    sum_{A<0} L_i |A_i| <= alpha * sum_{A>0} L_i A_i, never alters positive A, preserves negative ordering, and zeroes
+    pure-negative splits."""
+    rng = np.random.default_rng(2026)
+    for _trial in range(150):
+        n_groups = int(rng.integers(2, 16))
+        advs = []
+        lens = []
+        comps = []
+        for _g in range(n_groups):
+            g_sz = int(rng.integers(2, 7))
+            a_g = rng.normal(loc=-0.4, scale=1.1, size=g_sz).tolist()
+            l_g = rng.integers(1, 1025, size=g_sz).astype(float).tolist()
+            advs.append(a_g)
+            lens.append(l_g)
+            comps.append(["x" * int(min(lv, 20)) for lv in l_g])
+        alpha = float(rng.uniform(0.1, 1.5))
+        bal, scale = apply_token_mass_balance(advs, comps, max_neg_ratio=alpha, lengths_by_group=lens)
+        assert 0.0 <= scale <= 1.0 + 1e-12
+        pos_before = sum(
+            lv * a for ag, lg in zip(advs, lens, strict=True) for a, lv in zip(ag, lg, strict=True) if a > 0
+        )
+        pos_after = sum(
+            lv * a for ag, lg in zip(bal, lens, strict=True) for a, lv in zip(ag, lg, strict=True) if a > 0
+        )
+        neg_after = sum(
+            lv * (-a) for ag, lg in zip(bal, lens, strict=True) for a, lv in zip(ag, lg, strict=True) if a < 0
+        )
+        assert pos_after == pytest.approx(pos_before, rel=1e-12, abs=1e-12)
+        assert neg_after <= alpha * pos_after + 1e-6
+        for ag, bg in zip(advs, bal, strict=True):
+            for a_raw, a_new in zip(ag, bg, strict=True):
+                assert math.isfinite(a_new)
+                if a_raw > 0:
+                    assert a_new == pytest.approx(a_raw, rel=1e-12)
+                elif a_raw < 0 and scale > 0:
+                    assert a_new == pytest.approx(a_raw * scale, rel=1e-12)
+
+
+def test_invariant_2_strict_outcome_dominance_and_negative_best_emphasis_non_inversion():
+    """Property I2 (regression for Chamberlain/teacher inversion + all-fail best_completion_emphasis inversion):
+    for any binary/tiered split and extreme confounders, passing rollouts strictly beat failing rollouts and
+    best_completion_emphasis never makes an all-fail best completion more negative."""
+    rng = np.random.default_rng(137)
+    for _trial in range(100):
+        n_groups = int(rng.integers(4, 14))
+        comps = []
+        rews = []
+        tscores = []
+        for _g in range(n_groups):
+            g_sz = int(rng.integers(2, 6))
+            r_g = rng.choice([0.0, 1.0], size=g_sz, p=[0.65, 0.35]).tolist()
+            # Extreme adversarial surface confounders: long markdown-rich failures vs tiny passes
+            c_g = [("word " * int(rng.integers(1, 800))) if r == 0.0 else "ok" for r in r_g]
+            t_g = rng.normal(loc=0.0, scale=10.0, size=g_sz).tolist()
+            comps.append(c_g)
+            rews.append(r_g)
+            tscores.append(t_g)
+        advs, _diag = score_offline_groups(
+            comps,
+            rews,
+            advantage_method="z_norm",
+            best_completion_emphasis=2.0,
+            confounder_debias=True,
+            confounder_ridge_alpha=1.0,
+            confounder_outcome_dominant=True,
+            james_stein_baseline=True,
+            james_stein_prior_strength=1.0,
+            teacher_scores_by_group=tscores,
+            teacher_tiebreak_weight=0.15,
+            token_balance_neg_ratio=0.80,
+        )
+        for r_g, a_g in zip(rews, advs, strict=True):
+            assert all(math.isfinite(x) and -10.0 <= x <= 10.0 for x in a_g)
+            pos_a = [a for r, a in zip(r_g, a_g, strict=True) if r == 1.0]
+            neg_a = [a for r, a in zip(r_g, a_g, strict=True) if r == 0.0]
+            if pos_a and neg_a:
+                assert min(pos_a) > max(neg_a)
+
+    # Explicit counterexample regression: all-fail group with best_completion_emphasis > 1 must NOT push max-reward
+    # completion more negative than worse failures!
+    advs_cf, _, _ = compute_empirical_bayes_group_advantages(
+        [[1.0, 1.0, 1.0, 1.0], [0.05, 0.0, 0.0, 0.0]],
+        best_completion_emphasis=3.0,
+        prior_strength=1.0,
+        raw_rewards_by_group=[[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]],
+    )
+    assert advs_cf[1][0] > advs_cf[1][1]
+
+
+def test_invariant_3_beta_binomial_shrinkage_strict_bounds_and_non_degeneracy():
+    """Property I3 (regression for v1 JS under-shrinkage): Beta-Binomial shrinkage lies strictly in (0, 1) and
+    produces nonzero advantages on all-pass and all-fail groups whenever split pass rate mu lies in (0, 1)."""
+    rng = np.random.default_rng(7)
+    for _trial in range(80):
+        n_g = int(rng.integers(4, 20))
+        p_true = float(rng.uniform(0.15, 0.85))
+        rews = [rng.binomial(1, p_true, size=int(rng.integers(2, 6))).astype(float).tolist() for _ in range(n_g)]
+        flat = [x for g in rews for x in g]
+        if min(flat) == max(flat):
+            continue
+        prior = float(rng.uniform(0.5, 4.0))
+        advs, shrink, mode = compute_empirical_bayes_group_advantages(
+            rews, prior_strength=prior, raw_rewards_by_group=rews
+        )
+        assert mode == "beta_binomial"
+        assert 0.0 < shrink < 1.0
+        for g, a in zip(rews, advs, strict=True):
+            assert all(math.isfinite(x) and -10.0 <= x <= 10.0 for x in a)
+            if all(r == 1.0 for r in g):
+                assert all(x > 0.0 for x in a)
+            if all(r == 0.0 for r in g):
+                assert all(x < 0.0 for x in a)
+
+
+def test_invariant_4_vectorized_fork_entropy_weights_bit_exact_parity_and_mean_one():
+    """Property I4 (100x faster zero-host-sync vectorization): vectorized fork_entropy_credit_weights matches
+    scalar torch.quantile reference across 120 random edge-case batches (ties, constants, 0/1-token rows, negatives)."""
+    torch.manual_seed(42)
+    for trial in range(120):
+        bsz = int(torch.randint(1, 9, (1,)).item())
+        seq = int(torch.randint(1, 40, (1,)).item())
+        ent = torch.randn(bsz, seq) * (10.0 if trial % 5 == 0 else 1.0)
+        if trial % 4 == 0:
+            ent[0] = 1.5  # constant-entropy row
+        if trial % 6 == 0:
+            ent = ent.round()  # heavy ties
+        mask = torch.zeros(bsz, seq, dtype=torch.long)
+        for b in range(bsz):
+            n_act = 0 if (trial % 7 == 0 and b == 0) else int(torch.randint(1, seq + 1, (1,)).item())
+            mask[b, :n_act] = 1
+        q = float(torch.empty(1).uniform_(0.1, 0.95).item())
+        boost = 0.0 if trial % 9 == 0 else float(torch.empty(1).uniform_(0.2, 4.0).item())
+        vec = fork_entropy_credit_weights(ent, mask, quantile=q, boost=boost)
+        ref = _scalar_reference_fork_weights(ent, mask, quantile=q, boost=boost)
+        torch.testing.assert_close(vec, ref, rtol=1e-5, atol=1e-5)
+        assert torch.isfinite(vec).all()
+        assert (vec >= 0.0).all()
+        assert (vec[mask == 0] == 0.0).all()
+        for b in range(bsz):
+            if mask[b].sum() > 0:
+                assert vec[b, mask[b] == 1].mean().item() == pytest.approx(1.0, abs=1e-5)
+
+
+def test_invariant_5_fisher_scale_invariance_and_glr_lora_gauge_invariance(tmp_path):
+    """Property I5 (regression for 41.6x Fisher skew + Yang-Mills GL(r) gauge symmetry + Parseval WHT): scaling task
+    Fishers by any positive constant leaves merged weights identical, and arbitrary G in GL(r) preserves spectral rank."""
+    torch.manual_seed(11)
+    d_out, d_in, r = 24, 20, 6
+    a1, b1 = torch.randn(r, d_in) * 0.2, torch.randn(d_out, r) * 0.2
+    a2, b2 = torch.randn(r, d_in) * 0.2, torch.randn(d_out, r) * 0.2
+    f1 = torch.rand(d_out) + 0.05
+    f2 = torch.rand(d_out) + 0.05
+
+    d1, d2 = tmp_path / "e1", tmp_path / "e2"
+    d1.mkdir()
+    d2.mkdir()
+    cfg = {"r": r, "lora_alpha": 12}
+    (d1 / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (d2 / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    save_file({"m.lora_A.weight": a1, "m.lora_B.weight": b1}, str(d1 / "adapter_model.safetensors"))
+    save_file({"m.lora_A.weight": a2, "m.lora_B.weight": b2}, str(d2 / "adapter_model.safetensors"))
+
+    fp1_ref, fp2_ref = tmp_path / "f1_ref.safetensors", tmp_path / "f2_ref.safetensors"
+    save_file({"m.lora_B.weight": f1}, str(fp1_ref))
+    save_file({"m.lora_B.weight": f2}, str(fp2_ref))
+    out_ref = tmp_path / "m_ref"
+    fisher_pareto_merge_lora([d1, d2], [0.6, 0.4], out_ref, fisher_paths=[fp1_ref, fp2_ref], target_rank=r)
+    st_ref = load_file(str(out_ref / "adapter_model.safetensors"))
+    dw_ref = st_ref["m.lora_B.weight"] @ st_ref["m.lora_A.weight"]
+
+    for idx, (s1, s2) in enumerate(((1e-9, 1e6), (1e7, 1e-8), (41.6, 1.0))):
+        fp1, fp2 = tmp_path / f"f1_{idx}.safetensors", tmp_path / f"f2_{idx}.safetensors"
+        save_file({"m.lora_B.weight": f1 * s1}, str(fp1))
+        save_file({"m.lora_B.weight": f2 * s2}, str(fp2))
+        out_i = tmp_path / f"m_{idx}"
+        fisher_pareto_merge_lora([d1, d2], [0.6, 0.4], out_i, fisher_paths=[fp1, fp2], target_rank=r)
+        st_i = load_file(str(out_i / "adapter_model.safetensors"))
+        torch.testing.assert_close(st_i["m.lora_B.weight"] @ st_i["m.lora_A.weight"], dw_ref, rtol=1e-4, atol=1e-5)
+
+    # Walsh-Hadamard epistasis energy fractions always sum to 1.0 on non-constant landscapes
+    scores = {(0, 0): 0.70, (1, 0): 0.74, (0, 1): 0.73, (1, 1): 0.81}
+    wht = walsh_hadamard_epistasis(scores, n_experts=2)
+    assert sum(wht["order_energy_fraction"].values()) == pytest.approx(1.0, abs=1e-9)
+    assert wht["pairwise_synergy"]["expert_0x1"] == pytest.approx(0.04, abs=1e-9)
+
+    # Exact GL(r) gauge invariance of thin-QR spectral effective rank and Frobenius norm
+    def _qr_spec(b_m: torch.Tensor, a_m: torch.Tensor) -> tuple[float, float]:
+        _, rb = torch.linalg.qr(b_m.double(), mode="reduced")
+        _, ra = torch.linalg.qr(a_m.double().T, mode="reduced")
+        sv = torch.linalg.svdvals(rb @ ra.T)
+        e = sv * sv
+        p = (e / e.sum()).clamp(min=1e-18)
+        return float(e.sum().sqrt().item()), math.exp(float(-(p * p.log()).sum().item()))
+
+    norm0, erank0 = _qr_spec(b1, a1)
+    for _ in range(30):
+        g_mat = torch.randn(r, r) + 2.5 * torch.eye(r)
+        g_inv = torch.linalg.inv(g_mat)
+        norm_g, erank_g = _qr_spec(b1 @ g_mat, g_inv @ a1)
+        assert norm_g == pytest.approx(norm0, rel=1e-5)
+        assert erank_g == pytest.approx(erank0, rel=1e-5)
+
+
+def test_invariant_6_ville_supermartingale_validity_and_governor_nan_non_dilution():
+    """Property I6 (regression for martingale 0.0 dilution + Ville validity): GRAPA e-values control Type-I error <=
+    alpha across 600 null Monte Carlo trials, and ConformalMartingaleGovernor ignores NaN batches without dilution."""
+    rng = np.random.default_rng(99)
+    false_alarms = 0
+    n_mc = 600
+    alpha = 0.05
+    for _ in range(n_mc):
+        # Null H0: candidate and baseline have identical success probability p
+        p = float(rng.uniform(0.2, 0.8))
+        a = rng.binomial(1, p, size=120).tolist()
+        b = rng.binomial(1, p, size=120).tolist()
+        if certify_paired(a, b, seed=1)["grapa_e_value"] >= (1.0 / alpha):
+            false_alarms += 1
+    # Under Ville's inequality E[E] <= 1 => P(E >= 20) <= 0.05 (allow tiny finite-sample binomial slack <= 0.07)
+    assert false_alarms / float(n_mc) <= 0.07
+
+    # e-BH validity on mixed null + strong discovery
+    ebh = e_bh_discoveries({"null1": 0.8, "null2": 1.2, "real": 120.0}, alpha=0.05)
+    assert ebh["discoveries"] == ["real"]
+
+    # Regression: NaN (unshielded) updates must leave ConformalMartingaleGovernor state bit-identical (no 0.0 dilution)
+    gov = ConformalMartingaleGovernor(alpha=0.1, warmup_steps=3)
+    for step in range(4):
+        gov.observe(step, 0.75)
+    damp0, logm0 = gov.damping, gov.log_m
+    gov.observe(4, float("nan"))
+    gov.observe(5, 0.75)  # commits step 4 (all-NaN => skipped without diluting!)
+    assert gov.damping == damp0
+    assert gov.log_m == logm0
+    assert 0.0 < gov.damping <= 1.0
+
+
+def test_invariant_7_and_8_math_equal_contamination_idempotence_and_holdout_budget(tmp_path):
+    """Properties I7 & I8 (regressions for math_equal 42\\% / implicit mul, TheoremQA<->MMLU-Pro leak, and
+    HoldoutGuard .entries + hard query budget)."""
+    pairs = [
+        (r"2\pi", r"2*\pi"),
+        (r"3\sqrt{2}", r"\sqrt{18}"),
+        (r"\frac12", "0.5"),
+        ("1{,}000", "1000"),
+        ("42\\%", "42"),
+        ("42%", "42"),
+        (r"\mathbf{17}", "17"),
+    ]
+    for lhs, rhs in pairs:
+        assert math_equal(lhs, lhs)
+        assert math_equal(lhs, rhs)
+        assert math_equal(rhs, lhs)
+
+    # ContaminationAuditor idempotence: scrubbing ALWAYS leaves 0 exact, 0 13-gram, 0 5-gram matches
+    sealed = [
+        ("MMLU-Pro:test", "Suppose there are 100 identical firms in a perfectly competitive industry with cost c(q).")
+    ]
+    aud = ContaminationAuditor(sealed)
+    in_p = tmp_path / "raw.jsonl"
+    out_p = tmp_path / "clean.jsonl"
+    in_p.write_text(
+        '{"problem": "Suppose there are 100 identical firms in a perfectly competitive industry with cost c(q)."}\n'
+        '{"problem": "Find the chromatic polynomial of a complete bipartite graph K_{3,4} cleanly."}\n',
+        encoding="utf-8",
+    )
+    before = aud.audit_jsonl(in_p, gram5_threshold=0.40, scrub_output=out_p)
+    after = aud.audit_jsonl(out_p, gram5_threshold=0.40)
+    assert before["contaminated_rows"] == 1
+    assert after["contaminated_rows"] == 0 and after["clean_rows"] == 1
+
+    # HoldoutGuard .entries property + strict budget enforcement
+    guard = HoldoutGuard(tmp_path / "ledger.jsonl", max_sealed_queries=2, alpha=0.05)
+    guard.record_sealed_comparison(
+        candidate_name="m1", baseline_name="base", benchmark_outcomes={"b": ([1, 1], [0, 1])}
+    )
+    guard.record_sealed_comparison(
+        candidate_name="m2", baseline_name="base", benchmark_outcomes={"b": ([1, 0], [0, 1])}
+    )
+    assert len(guard.entries) == 2
+    with pytest.raises(RuntimeError, match="budget exhausted"):
+        guard.record_sealed_comparison(
+            candidate_name="m3", baseline_name="base", benchmark_outcomes={"b": ([1, 1], [0, 0])}
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

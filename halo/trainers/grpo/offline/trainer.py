@@ -163,12 +163,12 @@ class OfflineGRPOTrainer(
         )
         if (
             parallelism_config is not None
-            and parallelism_config.is_cp_mode
+            and (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode)
             and (getattr(args, "fork_entropy_quantile", 0.0) > 0.0 or getattr(args, "negative_exclude_eos", False))
         ):
             raise ValueError(
-                "fork_entropy_quantile and negative_exclude_eos are not supported under context parallelism; "
-                "drop context_parallel_size or leave both off."
+                "fork_entropy_quantile and negative_exclude_eos are not supported under context or pipeline "
+                "parallelism; drop context_parallel_size/pipeline_parallel_size or leave both off."
             )
         self._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
@@ -329,6 +329,13 @@ class OfflineGRPOTrainer(
                 tok, getattr(self.model, "config", None), getattr(self.model, "generation_config", None)
             )
         )
+        # Also protect reasoning-channel close markers (e.g. Muse-Glimmer <|eom|>, Qwen </think>) from negative PG
+        # so negative updates never unlearn exiting the internal thinking channel into the final answer.
+        vocab = tok.get_vocab() if hasattr(tok, "get_vocab") else {}
+        for marker in ("<|eom|>", "<|eot|>", "</think>", "<|end_of_thought|>"):
+            tid = vocab.get(marker)
+            if isinstance(tid, int) and tid >= 0:
+                self._stop_token_ids.add(tid)
         self._stop_ids_tensor = None
         if self.ref_model is not None:
             place_and_freeze(self.ref_model, self.model)
