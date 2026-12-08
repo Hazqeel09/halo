@@ -93,6 +93,27 @@ class SDPGArguments(ValidatedConfig):
     sdpg_beta_decay_steps: int = field(
         default=0, metadata={"help": "Final steps over which beta decays back to 0 (SDPG decay; 0 = off)."}
     )
+    sdpg_fork_shield_quantile: float = field(
+        default=0.0,
+        metadata={
+            "help": "Per-sequence student-entropy quantile in [0, 1) above which hindsight-collapsed fork tokens "
+            "(H_teacher < H_student - min_drop) have their OPD weight reduced to sdpg_fork_shield_floor (0 = off)."
+        },
+    )
+    sdpg_fork_shield_min_drop: float = field(
+        default=0.0,
+        metadata={
+            "help": "Minimum entropy drop H_student - H_teacher (nats, >= 0) required before shielding a high-entropy "
+            "fork token. Refused off its default when sdpg_fork_shield_quantile is 0."
+        },
+    )
+    sdpg_fork_shield_floor: float = field(
+        default=0.0,
+        metadata={
+            "help": "Residual OPD weight in [0, 1) applied to shielded high-entropy fork tokens (0 = full shield). "
+            "Refused off its default when sdpg_fork_shield_quantile is 0."
+        },
+    )
 
     @staticmethod
     def sdpg_field_names(exclude: frozenset[str] = frozenset()) -> tuple[str, ...]:
@@ -127,6 +148,22 @@ class SDPGArguments(ValidatedConfig):
             sdpg_beta_warmup_steps=self.sdpg_beta_warmup_steps,
             sdpg_beta_decay_steps=self.sdpg_beta_decay_steps,
         )
+        require_finite(type(self).__name__, ge=0, lt=1, sdpg_fork_shield_quantile=self.sdpg_fork_shield_quantile)
+        require_finite(type(self).__name__, ge=0, sdpg_fork_shield_min_drop=self.sdpg_fork_shield_min_drop)
+        require_finite(type(self).__name__, ge=0, lt=1, sdpg_fork_shield_floor=self.sdpg_fork_shield_floor)
+        if self.sdpg_beta_base == 0.0:
+            reject_non_default_args(
+                "The OPD fork shield when OPD is off (sdpg_beta_base: 0)",
+                self,
+                "sdpg_fork_shield_quantile",
+            )
+        if self.sdpg_fork_shield_quantile == 0.0:
+            reject_non_default_args(
+                "The OPD fork shield when off (sdpg_fork_shield_quantile: 0)",
+                self,
+                "sdpg_fork_shield_min_drop",
+                "sdpg_fork_shield_floor",
+            )
         self._validate_hint_template()
 
     def _validate_hint_template(self) -> None:

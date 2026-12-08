@@ -154,6 +154,19 @@ def reject_offline_cp_options(parallelism_config, ref_model, reference_mode: Ref
         )
 
 
+def reject_presharded_pooled_advantages(args, *, presharded: bool) -> None:
+    """Refuse a presharded dataset when split-level advantage pooling is active: each rank would hold a different shard
+    and fit different Chamberlain confounder weights or James-Stein shrinkage parameters. Runs before model loading."""
+    if not presharded:
+        return
+    if getattr(args, "confounder_debias", False) or getattr(args, "james_stein_baseline", False):
+        raise ValueError(
+            "confounder_debias and james_stein_baseline pool statistics across the whole split, and a "
+            "presharded dataset gives each rank a different shard. Load the raw dataset unsharded, or "
+            "disable confounder_debias and james_stein_baseline."
+        )
+
+
 def reject_encoder_decoder(model) -> None:
     """The objective scores each completion as the continuation of its prompt in one causal sequence."""
     if model.config.is_encoder_decoder:

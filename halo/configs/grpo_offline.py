@@ -3,7 +3,7 @@ from typing import ClassVar, Literal
 
 from transformers import TrainingArguments
 
-from halo.config_validation import ValidatedConfig, present, require_finite, require_int
+from halo.config_validation import ValidatedConfig, present, reject_non_default_args, require_finite, require_int
 from halo.configs.grpo import ChunkedLogprobsArguments
 from halo.configs.script_arguments import (
     CommonScriptArguments,
@@ -114,6 +114,36 @@ class OfflineGRPOConfig(
             "or 'reinforce' (L = -log π·A, unscaled, more aggressive and less stable offline)."
         },
     )
+    confounder_debias: bool = field(
+        default=False,
+        metadata={
+            "help": "Fit a split-level pooled within-prompt Chamberlain ridge regression on completion surface "
+            "confounders (log length, thinking fraction, markdown density, trigram repetition) and subtract "
+            "confounder bias from rewards before computing advantages."
+        },
+    )
+    confounder_ridge_alpha: float = field(
+        default=1.0,
+        metadata={
+            "help": "L2 ridge penalty (> 0) for split-level Chamberlain confounder debiasing. Refused off its "
+            "default when confounder_debias is false."
+        },
+    )
+    confounder_outcome_dominant: bool = field(
+        default=True,
+        metadata={
+            "help": "Enforce strict outcome dominance on discrete/tiered verifier rewards so confounder debiasing "
+            "ranks style strictly within outcome tiers and never flips a passing rollout below a failing one. "
+            "Refused off its default when confounder_debias is false."
+        },
+    )
+    james_stein_baseline: bool = field(
+        default=False,
+        metadata={
+            "help": "Use positive-part James-Stein empirical-Bayes shrinkage for group reward baselines across "
+            "the split instead of unshrunk per-group sample means."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
@@ -155,3 +185,11 @@ class OfflineGRPOConfig(
                 max_completion_length=self.max_completion_length,
             ),
         )
+        require_finite(owner, gt=0, confounder_ridge_alpha=self.confounder_ridge_alpha)
+        if not self.confounder_debias:
+            reject_non_default_args(
+                "Offline GRPO with confounder_debias off",
+                self,
+                "confounder_ridge_alpha",
+                "confounder_outcome_dominant",
+            )

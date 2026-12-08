@@ -22,6 +22,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distillation.divergences import (
     ProjectedTarget,
+    fork_shield_weights,
     logits_forward_inputs,
     masked_token_mean,
     place_frozen_scorer,
@@ -29,6 +30,7 @@ from halo.trainers.distillation.divergences import (
     require_divergence,
     shifted_token_cross_entropy,
     token_divergence,
+    token_divergence_and_entropies,
 )
 from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
 from halo.trainers.full_logits_memory import LogitsWidth, warn_if_full_logits_large
@@ -242,11 +244,11 @@ class DistributedSelfDistillationTrainer(
         self._vision_cache = None
         if self.use_chunked_distillation_loss:
             student_outputs = CausalLMOutputWithPast()
-            sft_loss, opd_loss, ref_loss = self._projected_losses(
+            sft_loss, opd_loss, ref_loss, fork_metrics = self._projected_losses(
                 model, model_inputs, labels, teacher, real, confidence_weights, reuse
             )
         else:
-            student_outputs, sft_loss, opd_loss, ref_loss = self._full_logits_losses(
+            student_outputs, sft_loss, opd_loss, ref_loss, fork_metrics = self._full_logits_losses(
                 model, model_inputs, labels, teacher, real, confidence_weights, reuse
             )
 
@@ -256,6 +258,7 @@ class DistributedSelfDistillationTrainer(
             beta = self._opd_beta()
             loss = loss + beta * opd_loss
             metrics.update(self._opd_metrics(opd_loss, beta))
+            metrics.update(fork_metrics)
         if ref_loss is not None:
             loss = loss + self.reference_kl_coef * ref_loss
             metrics["reference_kl"] = ref_loss.detach()
@@ -276,6 +279,7 @@ class DistributedSelfDistillationTrainer(
         sft_loss = self._weighted_cross_entropy(student_logits, labels, confidence_weights)
 
         opd_loss = None
+        fork_metrics: dict[str, torch.Tensor] = {}
         # The teacher forward is a collective: config-gated, never batch-gated, so every rank enters it.
         if self.sdpg.sdpg_beta_base != 0.0:
             self._vision_replay = reuse
@@ -285,21 +289,34 @@ class DistributedSelfDistillationTrainer(
             self._vision_cache = None
             # Each branch's response rows are gathered by its own mask, which the collators align
             # (require_aligned_responses); opd_exclude_eos drops EOS/stop tokens from OPD, not SFT.
-            opd_loss = self._response_divergence(
-                self.sdpg_loss_fn,
-                student_logits,
-                self._opd_mask(labels),
-                teacher_logits,
-                self._opd_mask(split_rows_head(teacher["labels"], real)),
-                confidence_weights if self.confidence_weight_opd else None,
-            )
+            opd_student_mask = self._opd_mask(labels)
+            opd_teacher_mask = self._opd_mask(split_rows_head(teacher["labels"], real))
+            opd_weights = confidence_weights if self.confidence_weight_opd else None
+            if self.sdpg.sdpg_fork_shield_quantile > 0.0:
+                opd_loss, fork_metrics = self._fork_shielded_response_divergence(
+                    self.sdpg_loss_fn,
+                    student_logits,
+                    opd_student_mask,
+                    teacher_logits,
+                    opd_teacher_mask,
+                    opd_weights,
+                )
+            else:
+                opd_loss = self._response_divergence(
+                    self.sdpg_loss_fn,
+                    student_logits,
+                    opd_student_mask,
+                    teacher_logits,
+                    opd_teacher_mask,
+                    opd_weights,
+                )
 
         ref_loss = None
         if self.reference_kl_coef > 0:
             with torch.no_grad():
                 ref_logits = split_rows_head(self._reference_model(**model_inputs).logits, real)
             ref_loss = self._reference_loss(student_logits, ref_logits, labels)
-        return student_outputs, sft_loss, opd_loss, ref_loss
+        return student_outputs, sft_loss, opd_loss, ref_loss, fork_metrics
 
     def _projected_losses(self, model, model_inputs, labels, teacher, real, confidence_weights, reuse):
         """``(sft, opd or None, reference or None)``, every term taken at the supervised positions alone, the only ones
@@ -357,15 +374,25 @@ class DistributedSelfDistillationTrainer(
         labels, supervised = split_rows_head(labels, real), split_rows_head(supervised, real)
         sft_loss = masked_token_mean(per_token(terms[0]), supervised, confidence_weights)
         opd_loss = ref_loss = None
+        fork_metrics: dict[str, torch.Tensor] = {}
         if teacher_inputs is not None:
-            opd_loss = masked_token_mean(
-                per_token(terms[1]),
-                self._opd_mask(labels),
-                confidence_weights if self.confidence_weight_opd else None,
-            )
+            opd_mask = self._opd_mask(labels)
+            opd_weights = confidence_weights if self.confidence_weight_opd else None
+            if self.sdpg.sdpg_fork_shield_quantile > 0.0:
+                row_apply = None if opd_weights is None else (opd_weights > 0)
+                opd_mask, fork_metrics = fork_shield_weights(
+                    per_token(terms[2]),
+                    per_token(terms[3]),
+                    opd_mask,
+                    quantile=self.sdpg.sdpg_fork_shield_quantile,
+                    min_drop=self.sdpg.sdpg_fork_shield_min_drop,
+                    floor=self.sdpg.sdpg_fork_shield_floor,
+                    row_apply_mask=row_apply,
+                )
+            opd_loss = masked_token_mean(per_token(terms[1]), opd_mask, opd_weights)
         if reference is not None:
             ref_loss = masked_token_mean(per_token(terms[-1]), supervised)
-        return sft_loss, opd_loss, ref_loss
+        return sft_loss, opd_loss, ref_loss, fork_metrics
 
     def _projected_student_terms(
         self,
@@ -398,7 +425,14 @@ class DistributedSelfDistillationTrainer(
                 teacher_rows = head.head_inputs_at(teacher_hidden, teacher_positions)
             self._vision_replay = False
             self._vision_cache = None
-            targets.append(ProjectedTarget(self.sdpg_loss_fn, head.project, teacher_rows))
+            targets.append(
+                ProjectedTarget(
+                    self.sdpg_loss_fn,
+                    head.project,
+                    teacher_rows,
+                    track_entropies=self.sdpg.sdpg_fork_shield_quantile > 0.0,
+                )
+            )
         if reference is not None:
             targets.append(reference)
         return projected_distillation_terms(
@@ -481,13 +515,43 @@ class DistributedSelfDistillationTrainer(
     def _response_divergence(
         self, loss_fn, student_logits, student_mask, target_logits, target_mask, sample_weights=None
     ):
-        """``loss_fn`` at the masked positions, the k-th masked row of one side paired with the k-th of the other, as a
-        per-sample token mean. One gather per side, so the divergence covers the response rows only."""
+        """Divergence at the masked positions, the k-th masked row of one side paired with the k-th of the other,
+        as a per-sample token mean. One gather per side, so the divergence covers the response rows only."""
         # One mask on both sides (the reference term) pairs trivially.
         if student_mask is not target_mask:
             _reject_misaligned_responses(student_mask, target_mask)
-        student_rows = student_logits[:, :-1][student_mask]
-        target_rows = target_logits[:, :-1][target_mask]
-        per_row = token_divergence(loss_fn, student_rows, target_rows, self.sdpg.sdpg_temperature)
+        per_row = token_divergence(
+            loss_fn,
+            student_logits[:, :-1][student_mask],
+            target_logits[:, :-1][target_mask],
+            self.sdpg.sdpg_temperature,
+        )
         per_token = per_row.new_zeros(student_mask.shape).masked_scatter(student_mask, per_row)
         return masked_token_mean(per_token, student_mask, sample_weights)
+
+    def _fork_shielded_response_divergence(
+        self, loss_fn, student_logits, student_mask, target_logits, target_mask, sample_weights=None
+    ):
+        """``(loss, fork_metrics)`` at the masked positions with per-row hindsight-collapse fork shielding."""
+        if student_mask is not target_mask:
+            _reject_misaligned_responses(student_mask, target_mask)
+        per_row, h_stu_row, h_tea_row = token_divergence_and_entropies(
+            loss_fn,
+            student_logits[:, :-1][student_mask],
+            target_logits[:, :-1][target_mask],
+            self.sdpg.sdpg_temperature,
+        )
+        h_stu = h_stu_row.new_zeros(student_mask.shape).masked_scatter(student_mask, h_stu_row)
+        h_tea = h_tea_row.new_zeros(student_mask.shape).masked_scatter(student_mask, h_tea_row)
+        row_apply = None if sample_weights is None else (sample_weights > 0)
+        effective_mask, fork_metrics = fork_shield_weights(
+            h_stu,
+            h_tea,
+            student_mask,
+            quantile=self.sdpg.sdpg_fork_shield_quantile,
+            min_drop=self.sdpg.sdpg_fork_shield_min_drop,
+            floor=self.sdpg.sdpg_fork_shield_floor,
+            row_apply_mask=row_apply,
+        )
+        per_token = per_row.new_zeros(student_mask.shape).masked_scatter(student_mask, per_row)
+        return masked_token_mean(per_token, effective_mask, sample_weights), fork_metrics

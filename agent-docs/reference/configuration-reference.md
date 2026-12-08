@@ -375,6 +375,10 @@ Five knobs are implemented inside the mixin's own FSDP2 wrap, so `accelerate lau
 | `policy_gradient_formulation` | `"prob_weighted" \| "reinforce"` | `"prob_weighted"` | `prob_weighted`: `L = -(π(a\|s) * advantage)`, probability-weighted REINFORCE, more conservative offline. `reinforce`: `L = -(log π(a\|s) * advantage)`, equal weight, more aggressive but less stable offline. |
 | `drop_degenerate_groups` | `bool` | `False` | Drop groups whose completions all scored **exactly** the same reward (or with < 2 completions) at tokenization: their advantages are all 0, so they spend forward compute only to dilute the loss normalizer. Near-ties are kept (the rank methods train them at full scale). Applies to the train and eval splits alike; raises if the whole dataset would be dropped. |
 | `use_chunked_grpo_logprobs` | `bool` | `False` | Vocab-chunked completion log-probs instead of full `[B, T, vocab]` logits: the shared `ChunkedLogprobsArguments` switch; covers the policy and the `kl_beta > 0` reference forward. CP always takes the chunked path, as do DeepSeek-V4 and the towers that scale queries by position, Mistral 4 and Ministral 3 among them ([Row positions](../training-methods/grpo/offline.md#row-positions)). See [Offline GRPO](../training-methods/grpo/offline.md#memory-chunked-log-probs). LoRA on `lm_head`: [Chunked log-probs](../training-methods/async-grpo/performance.md#chunked-log-probs). Off, construction refuses a full-logits plane the device's free memory cannot hold; the check is skipped with `max_completion_length` unset ([the logits plane](../training-methods/async-grpo/performance.md#the-logits-plane)). Refused under PP, whose pipeline drives its own stages. |
+| `confounder_debias` | `bool` | `False` | Pooled within-prompt Chamberlain fixed-effects ridge debiasing of offline group rewards against surface confounders (`log_len`, `think_frac`, `markdown_density`, `repetition_ratio`) across the split. Refused with `dataset_presharded=True`. |
+| `confounder_ridge_alpha` | `float` | `1.0` | Ridge regularization strength `> 0` for `confounder_debias`; refused off its default when `confounder_debias` is off. |
+| `confounder_outcome_dominant` | `bool` | `True` | Bounds per-completion confounder adjustments smoothly inside `(-0.25 * gap, +0.25 * gap)` on discrete or bimodal verifier tiers so passing rollouts never flip below failing rollouts. Refused off its default when `confounder_debias` is off. |
+| `james_stein_baseline` | `bool` | `False` | Replaces unshrunk per-group reward means with positive-part James-Stein empirical-Bayes baselines pooled across the split, with a pooled within-group std floor. Refused with `dataset_presharded=True`. |
 
 ## SMPOConfig
 
@@ -682,6 +686,9 @@ The privileged-teacher OPD term, shared by [online SDPG](../training-methods/dis
 | `sdpg_temperature` | `float` | `1.0` | OPD softmax temperature; finite, `> 0`. |
 | `sdpg_beta_base` | `float` | `1.0` | Base OPD coefficient; finite, `>= 0`. `0` drops the term. |
 | `sdpg_beta_warmup_steps` / `sdpg_beta_decay_steps` | `int` | `0` / `0` | Steps over which beta ramps from 0 to `sdpg_beta_base`, and the final steps over which it decays back to 0; `>= 0`. |
+| `sdpg_fork_shield_quantile` | `float` | `0.0` | Per-row student-entropy quantile in `[0, 1)` for Fork-SDPG: `0.0` = off; `> 0` shields active tokens at or above that row quantile whose privileged teacher entropy drops by more than `sdpg_fork_shield_min_drop` on eligible (positive-outcome) rows. Refused off its default when `sdpg_beta_base: 0`. |
+| `sdpg_fork_shield_min_drop` | `float` | `0.0` | Minimum hindsight entropy drop `H_stu - H_tea` (nats, `>= 0`) required to shield a high-entropy fork token; refused off its default when `sdpg_fork_shield_quantile: 0`. |
+| `sdpg_fork_shield_floor` | `float` | `0.0` | Residual OPD weight in `[0, 1)` on shielded fork tokens (`0.0` = full shield); refused off its default when `sdpg_fork_shield_quantile: 0`. |
 
 ### SelfDistillScriptArguments
 

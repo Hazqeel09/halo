@@ -11,7 +11,14 @@ from halo.data.collators.self_distill import format_field_names, hint_literal_by
 from halo.log import warn_once
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.trainers.distillation.divergences import pooled_token_mean, projected_divergence, token_divergence
+from halo.trainers.distillation.divergences import (
+    fork_shield_weights,
+    pooled_token_mean,
+    projected_divergence,
+    projected_divergence_and_entropies,
+    token_divergence,
+    token_divergence_and_entropies,
+)
 from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
 from halo.trainers.grpo.logprob_scoring import FULL_LOGITS_BYTES_PER_LOGIT, CompletionTerm, rows_forward_densely
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
@@ -182,25 +189,47 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
                 )
         # The GRPO loss forward hands the student's completion rows to the term, so the student runs forward and
         # backward once.
-        term = CompletionTerm(gate, functools.partial(self._opd_scores, teacher_hidden))
+        entropies: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        term = CompletionTerm(gate, functools.partial(self._opd_scores, teacher_hidden, entropies=entropies))
         with self._scoring_with_completion_term(term):
             loss = super()._compute_loss(model, inputs)
-        opd_per_token = self._opd_token_divergence(model, prefix, completion, term)
+        opd_per_token, h_stu, h_tea = self._opd_token_divergence(model, prefix, completion, term, entropies)
 
         # Rows padding an eval split's final round repeat its first rows, so the OPD mean reads the split's own.
         real_rows = self.eval_split_rows(gate.size(0))
-        opd = pooled_token_mean(split_rows_head(opd_per_token, real_rows), split_rows_head(gate, real_rows))
+        real_gate = split_rows_head(gate, real_rows)
+        fork_metrics: dict[str, torch.Tensor] = {}
+        if self.sdpg.sdpg_fork_shield_quantile > 0.0:
+            real_adv = split_rows_head(inputs["advantages"], real_rows)
+            shield_weights, fork_metrics = fork_shield_weights(
+                split_rows_head(h_stu, real_rows),
+                split_rows_head(h_tea, real_rows),
+                real_gate,
+                quantile=self.sdpg.sdpg_fork_shield_quantile,
+                min_drop=self.sdpg.sdpg_fork_shield_min_drop,
+                floor=self.sdpg.sdpg_fork_shield_floor,
+                row_apply_mask=real_adv > 0,
+            )
+            real_gate = real_gate * shield_weights.to(real_gate.dtype)
+        opd = pooled_token_mean(split_rows_head(opd_per_token, real_rows), real_gate)
 
         beta = self._opd_beta()
-        self.store_batch_metrics(self._opd_metrics(opd, beta), "train" if model.training else "eval", real_rows)
+        metrics = {**self._opd_metrics(opd, beta), **fork_metrics}
+        self.store_batch_metrics(metrics, "train" if model.training else "eval", real_rows)
         # TRL normalizes inside _compute_loss, so an undivided per-microbatch OPD mean inflates beta by grad_accum.
         if model.training:
             opd = opd / self.current_gradient_accumulation_steps
         return loss + beta * opd
 
-    def _opd_token_divergence(self, model, prefix, completion, term: CompletionTerm) -> torch.Tensor:
-        """``[B, C]`` divergence of the student from the teacher: the chunked scorer's values, or the full-logits
-        scorer's student logits against the teacher's."""
+    def _opd_token_divergence(
+        self,
+        model,
+        prefix,
+        completion,
+        term: CompletionTerm,
+        entropies: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """``([B, C] divergence, student_entropy or None, teacher_entropy or None)``."""
         completion_ids = completion[0]
         parts = term.per_token or term.logits
         if sum(part.size(0) for part in parts) != completion_ids.size(0) or any(
@@ -213,17 +242,37 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
                 f"override forwards around it. Keep the loss forward on that scorer, or set sdpg_beta_base: 0 to drop "
                 f"the term."
             )
+        track = self.sdpg.sdpg_fork_shield_quantile > 0.0
         if term.per_token:
-            return torch.cat(term.per_token)
+            div = torch.cat(term.per_token)
+            if not track:
+                return div, None, None
+            h_stu = torch.zeros(completion_ids.numel(), dtype=torch.float32, device=div.device)
+            h_tea = torch.zeros_like(h_stu)
+            for pos, hs, ht in entropies:
+                h_stu.index_put_((pos,), hs.to(h_stu.dtype))
+                h_tea.index_put_((pos,), ht.to(h_tea.dtype))
+            return div, h_stu.view_as(completion_ids), h_tea.view_as(completion_ids)
         with privileged_teacher_pass(model):
             teacher_logits = self._completion_logits(model, *prefix, *completion)
         rows = [part.size(0) for part in term.logits]
-        return torch.cat(
-            [
-                token_divergence(self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature)
-                for student, teacher in zip(term.logits, teacher_logits.split(rows), strict=True)
-            ]
-        )
+        if not track:
+            div = torch.cat(
+                [
+                    token_divergence(self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature)
+                    for student, teacher in zip(term.logits, teacher_logits.split(rows), strict=True)
+                ]
+            )
+            return div, None, None
+        divs, h_stus, h_teas = [], [], []
+        for student, teacher in zip(term.logits, teacher_logits.split(rows), strict=True):
+            d_i, hs_i, ht_i = token_divergence_and_entropies(
+                self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature
+            )
+            divs.append(d_i)
+            h_stus.append(hs_i)
+            h_teas.append(ht_i)
+        return torch.cat(divs), torch.cat(h_stus), torch.cat(h_teas)
 
     def _opd_scores(
         self,
@@ -231,11 +280,24 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         head: HeadProjector,
         student: list[torch.Tensor],
         positions: torch.Tensor,
+        entropies: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         """The divergence at ``positions`` of the ``[B, C]`` window, both sides projected through the head the GRPO
         sweep gathered: the student's with a gradient, from the head inputs its log-probs read, the teacher's without
         one and without the adapters' dropout, as its eval-mode pass runs."""
         teacher = head.head_inputs(teacher_hidden.flatten(0, 1).index_select(0, positions), dropout=False)
+        if entropies is not None and self.sdpg.sdpg_fork_shield_quantile > 0.0:
+            div, h_stu, h_tea = projected_divergence_and_entropies(
+                self.sdpg_loss_fn,
+                head.project,
+                student,
+                head.project,
+                teacher,
+                self.sdpg.sdpg_temperature,
+                vocab=head.width,
+            )
+            entropies.append((positions.detach(), h_stu, h_tea))
+            return div
         return projected_divergence(
             self.sdpg_loss_fn,
             head.project,

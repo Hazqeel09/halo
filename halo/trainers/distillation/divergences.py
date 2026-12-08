@@ -29,13 +29,15 @@ _MASKED_LOGIT_FLOOR = torch.finfo(torch.float32).min
 class ProjectedTarget:
     """A no-grad target of :func:`projected_distillation_terms`: ``project`` maps its ``rows``, aligned with the
     student's, to ``[rows, vocab]`` logits, compared by ``loss_fn``. ``width`` cuts the student's logits to the compared
-    vocabulary, ``None`` keeps them whole; ``gates`` adds the detached gold-token gate against this target."""
+    vocabulary, ``None`` keeps them whole; ``gates`` adds the detached gold-token gate against this target;
+    ``track_entropies`` adds detached student and target token entropies inside the same chunk."""
 
     loss_fn: Callable[..., torch.Tensor]
     project: Callable[..., torch.Tensor]
     rows: Sequence[torch.Tensor]
     width: int | None = None
     gates: bool = False
+    track_entropies: bool = False
 
 
 def logits_forward_inputs(inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -260,6 +262,126 @@ def _vocab_summed_divergence(
     return loss.sum(-1) if loss.dim() == student.dim() else loss
 
 
+@torch.no_grad()
+def token_entropy(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+    """Detached fp32 Shannon entropy ``-sum(p * log p)`` per token at ``temperature``, in nats."""
+    logprobs = softened_log_probs(logits.detach(), temperature)
+    return -(logprobs.exp() * logprobs).sum(dim=-1)
+
+
+@torch.no_grad()
+def fork_shield_weights(
+    student_entropy: torch.Tensor,
+    teacher_entropy: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    quantile: float,
+    min_drop: float = 0.0,
+    floor: float = 0.0,
+    row_apply_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Per-token OPD weights ``[B, S]`` shielding hindsight-collapsed high-entropy forks.
+
+    Within each eligible row (``row_apply_mask`` True, default all rows) with at least two active tokens in ``mask``,
+    active tokens at or above the row's ``quantile`` of ``student_entropy`` whose privileged teacher entropy drops by
+    more than ``min_drop`` (``student_entropy - teacher_entropy > min_drop``) take weight ``floor``; all other active
+    tokens take ``1.0``. Returns ``(weights, diagnostics)`` with detached scalar metrics.
+    """
+    active = mask.to(torch.bool)
+    weights = active.to(torch.float32)
+    shielded = torch.zeros_like(active)
+    h_stu = student_entropy.detach().float()
+    h_tea = teacher_entropy.detach().float()
+    eligible_rows = (
+        torch.ones(active.size(0), dtype=torch.bool, device=active.device)
+        if row_apply_mask is None
+        else row_apply_mask.to(dtype=torch.bool, device=active.device)
+    )
+
+    for row in range(active.size(0)):
+        if not bool(eligible_rows[row]):
+            continue
+        row_active = active[row]
+        count = int(row_active.sum())
+        if count < 2:
+            continue
+        row_h = h_stu[row, row_active]
+        threshold = torch.quantile(row_h, quantile)
+        # Strict inequality when the quantile equals the row minimum prevents constant-entropy rows from shielding
+        # every supervised token.
+        is_high = row_active & ((h_stu[row] > threshold) if threshold <= row_h.min() else (h_stu[row] >= threshold))
+        is_collapsed = is_high & ((h_stu[row] - h_tea[row]) > min_drop)
+        if int(is_collapsed.sum()) >= count and floor == 0.0:
+            # Keep the lowest-entropy active token unshielded so the row denominator stays positive.
+            min_idx = row_active.nonzero(as_tuple=False).squeeze(-1)[row_h.argmin()]
+            is_collapsed[min_idx] = False
+        shielded[row] = is_collapsed
+        if floor == 0.0:
+            weights[row] = torch.where(is_collapsed, torch.zeros_like(weights[row]), weights[row])
+        else:
+            weights[row] = torch.where(is_collapsed, torch.full_like(weights[row], floor), weights[row])
+
+    active_count = active.sum(dtype=torch.float32)
+    shield_count = shielded.sum(dtype=torch.float32)
+    exec_mask = active & ~shielded
+    exec_count = exec_mask.sum(dtype=torch.float32)
+    zero = active_count.new_tensor(0.0)
+    metrics = {
+        "opd_fork_shield_frac": shield_count / active_count.clamp(min=1.0),
+        "opd_fork_h_stu": h_stu[shielded].mean() if int(shield_count) > 0 else zero,
+        "opd_fork_h_tea": h_tea[shielded].mean() if int(shield_count) > 0 else zero,
+        "opd_exec_h_stu": h_stu[exec_mask].mean() if int(exec_count) > 0 else zero,
+    }
+    return weights, metrics
+
+
+def token_divergence_and_entropies(
+    loss_fn: Callable,
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    temperature: float,
+    hard_labels: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(divergence, student_entropy, teacher_entropy)`` per token from one chunked pass."""
+
+    def per_token(student: torch.Tensor, teacher: torch.Tensor, *labels: torch.Tensor) -> torch.Tensor:
+        divergence = _vocab_summed_divergence(loss_fn, student, teacher, temperature, *labels)
+        h_stu = token_entropy(student, temperature).to(divergence.dtype)
+        h_tea = token_entropy(teacher, temperature).to(divergence.dtype)
+        return torch.stack([divergence, h_stu, h_tea], dim=-1)
+
+    labels = (hard_labels,) if hard_labels is not None and uses_hard_labels(loss_fn) else ()
+    packed = map_token_chunks(per_token, student_logits, teacher_logits, *labels)
+    return packed[..., 0], packed[..., 1].detach(), packed[..., 2].detach()
+
+
+def projected_divergence_and_entropies(
+    loss_fn: Callable,
+    student_logits: Callable[..., torch.Tensor],
+    student_rows: Sequence[torch.Tensor],
+    teacher_logits: Callable[..., torch.Tensor],
+    teacher_rows: Sequence[torch.Tensor],
+    temperature: float,
+    *,
+    vocab: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunked ``(divergence, student_entropy, teacher_entropy)`` ``[N]`` without materializing ``[N, vocab]``."""
+    student_inputs = len(student_rows)
+
+    def per_token(*rows: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            target = teacher_logits(*rows[student_inputs:])
+        student = student_logits(*rows[:student_inputs])
+        divergence = _vocab_summed_divergence(loss_fn, student, target, temperature)
+        h_stu = token_entropy(student, temperature).to(divergence.dtype)
+        h_tea = token_entropy(target, temperature).to(divergence.dtype)
+        return torch.stack([divergence, h_stu, h_tea], dim=-1)
+
+    chunks = checkpointed_chunks(per_token, *student_rows, *teacher_rows, chunk_rows=logit_chunk_rows(vocab))
+    packed = torch.cat(list(chunks))
+    return packed[:, 0], packed[:, 1].detach(), packed[:, 2].detach()
+
+
 def token_divergence(
     loss_fn: Callable,
     student_logits: torch.Tensor,
@@ -360,6 +482,9 @@ def projected_distillation_terms(
             terms.append(_vocab_summed_divergence(target.loss_fn, compared, target_logits, temperature, labels))
             if target.gates:
                 terms.append(_hard_labels_gate(compared, target_logits, labels))
+            if target.track_entropies:
+                terms.append(token_entropy(compared, temperature))
+                terms.append(token_entropy(target_logits, temperature))
         dtype = functools.reduce(torch.promote_types, (term.dtype for term in terms))
         return torch.stack([term.to(dtype) for term in terms], dim=-1)
 

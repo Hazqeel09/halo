@@ -34,8 +34,11 @@ from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
+from halo.trainers.grpo.objective.confounder_advantages import score_offline_groups
 
 logger = logging.getLogger(__name__)
+
+_PRECOMPUTED_ADVANTAGES_COLUMN = "_precomputed_advantages"
 
 _IMAGES_COLUMN = VLM_RAW_IMAGE_COLUMNS[0]
 # Pinned: a writer batch whose groups hold no image would infer ``images`` as ``List(null)`` and refuse the image rows
@@ -63,6 +66,7 @@ def _scored_groups(
     drop_degenerate_groups: bool,
 ) -> Iterator[tuple[int, int, list[float]]]:
     """``(position in batch, group index, advantages)`` of each group the map keeps."""
+    precomputed = batch.get(_PRECOMPUTED_ADVANTAGES_COLUMN)
     for position, (completions_list, rewards_list, idx) in enumerate(
         zip(batch["completions"], batch["rewards"], indices, strict=True)
     ):
@@ -77,7 +81,10 @@ def _scored_groups(
         # across every mode, PP's metadata denominators included.
         if drop_degenerate_groups and (len(rewards_list) < 2 or max(rewards_list) == min(rewards_list)):
             continue
-        yield position, idx, compute_group_advantages(rewards_list, advantage_method, best_completion_emphasis)
+        if precomputed is not None:
+            yield position, idx, list(precomputed[position])
+        else:
+            yield position, idx, compute_group_advantages(rewards_list, advantage_method, best_completion_emphasis)
 
 
 def _append_group(
@@ -251,6 +258,40 @@ def tokenize_offline_splits(
 
     def tokenize_split(dataset, split: str):
         num_groups_in = len(dataset)
+        use_split_scoring = getattr(args, "confounder_debias", False) or getattr(args, "james_stein_baseline", False)
+        if use_split_scoring and num_groups_in > 0:
+            raw_completions = dataset["completions"]
+            raw_rewards = dataset["rewards"]
+            if args.drop_degenerate_groups:
+                kept_indices = [i for i, rews in enumerate(raw_rewards) if len(rews) >= 2 and max(rews) != min(rews)]
+                active_comps = [raw_completions[i] for i in kept_indices]
+                active_rews = [raw_rewards[i] for i in kept_indices]
+            else:
+                kept_indices = list(range(num_groups_in))
+                active_comps = raw_completions
+                active_rews = raw_rewards
+            advantages_by_group: list[list[float]] = [[] for _ in range(num_groups_in)]
+            if kept_indices:
+                scored, diag = score_offline_groups(
+                    active_comps,
+                    active_rews,
+                    advantage_method=args.advantage_method,
+                    best_completion_emphasis=args.best_completion_emphasis,
+                    confounder_debias=args.confounder_debias,
+                    confounder_ridge_alpha=args.confounder_ridge_alpha,
+                    confounder_outcome_dominant=args.confounder_outcome_dominant,
+                    james_stein_baseline=args.james_stein_baseline,
+                )
+                for idx, adv in zip(kept_indices, scored, strict=True):
+                    advantages_by_group[idx] = adv
+                if is_global_main_process():
+                    logger.info(
+                        f"Split-level offline GRPO scoring ({split}): groups={diag.n_groups}, "
+                        f"within_dof={diag.within_dof}, var_removed={diag.variance_removed_fraction:.4f}, "
+                        f"tier_gap={diag.outcome_tier_gap}, js_shrinkage={diag.james_stein_shrinkage}, "
+                        f"betas={diag.confounder_betas}"
+                    )
+            dataset = dataset.add_column(_PRECOMPUTED_ADVANTAGES_COLUMN, advantages_by_group)
         tokenized = coordinated_map(
             dataset,
             tokenize_rows,

@@ -1,0 +1,299 @@
+#!/usr/bin/env python
+"""EB-CGRPO: pooled within-prompt Chamberlain confounder debiasing, strict outcome dominance on discrete verifier
+tiers, positive-part James-Stein baselines, and OfflineGRPOConfig / OfflineGRPOTrainer fail-loud guards."""
+
+import math
+import types
+
+import numpy as np
+import pytest
+from datasets import Dataset
+
+from halo.configs.grpo_offline import OfflineGRPOConfig
+from halo.trainers.grpo.objective.confounder_advantages import (
+    compute_james_stein_group_advantages,
+    debias_group_rewards,
+    extract_completion_confounders,
+    fit_chamberlain_confounder_weights,
+    score_offline_groups,
+)
+from halo.trainers.grpo.offline.group_rows import _PRECOMPUTED_ADVANTAGES_COLUMN, tokenize_offline_splits
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+
+
+class _StubTokenizer:
+    bos_token_id = None
+    eos_token_id = 2
+    pad_token_id = 0
+
+    def __call__(self, text, **kwargs):
+        if isinstance(text, list):
+            return {"input_ids": [[1, 3, 2] for _ in text]}
+        return {"input_ids": [1, 3, 2]}
+
+    def decode(self, ids, **kwargs):
+        return "tok"
+
+
+def test_extract_completion_confounders_handles_strings_muse_reasoning_and_chat_dicts():
+    groups = [
+        [
+            "Short plain answer 42.",
+            "<think>Let me carefully check 6 * 7 = 42 step by step.</think>\n# Heading\n- bullet\n**bold**\n"
+            + "repeat me now " * 8,
+            "<|start|>assistant to=self<|message|>Internal Muse reasoning trace.<|eom|>"
+            "<|start|>assistant to=user<|message|>42<|eot|>",
+            " to=self<|message|>Post-prompt rendered Muse reasoning trace.<|eom|>"
+            "<|start|>assistant to=user<|message|>42<|eot|>",
+            {"role": "assistant", "reasoning_content": "Internal reasoning.", "content": "42"},
+        ]
+    ]
+    z_list = extract_completion_confounders(groups)
+    assert len(z_list) == 1
+    z = z_list[0]
+    assert z.shape == (5, 4)
+    assert np.all(np.isfinite(z))
+    # Row 1 is longest, has highest markdown density and repetition ratio.
+    assert z[1, 0] > z[0, 0]
+    assert z[1, 2] > z[0, 2]
+    assert z[1, 3] > z[0, 3]
+    # Row 0 has no thinking; rows 1..4 all carry thinking (<think>, full Muse, post-prompt Muse, reasoning_content).
+    for idx in (1, 2, 3, 4):
+        assert z[idx, 1] > z[0, 1]
+
+
+def test_pooled_chamberlain_recovers_planted_confounder_bias_on_small_groups():
+    """On 48 groups of G=4 (where per-group regression with 4 confounders would have -1 DoF), pooled within-prompt
+    Chamberlain ridge accurately recovers the planted surface-style weights and removes spurious length bias."""
+    rng = np.random.default_rng(42)
+    n_groups, group_size = 48, 4
+    completions_by_group = []
+    for g in range(n_groups):
+        group_comps = []
+        for k in range(group_size):
+            n_words = int(rng.integers(5, 80))
+            n_bullets = int(rng.integers(0, 6))
+            rep = int(rng.integers(0, 5))
+            body = " ".join(f"w{g}_{k}_{i}" for i in range(n_words))
+            if n_bullets:
+                body = "\n".join(f"- item {b}" for b in range(n_bullets)) + "\n" + body
+            if rep:
+                body = body + " " + ("loop token here " * (rep + 2))
+            group_comps.append(body)
+        completions_by_group.append(group_comps)
+
+    z_by_group = extract_completion_confounders(completions_by_group)
+    true_beta = np.array([1.2, 0.0, 0.7, -0.5])
+    rewards_by_group = []
+    for g in range(n_groups):
+        prompt_effect = rng.normal(0.0, 3.0)
+        true_quality = rng.normal(0.0, 0.3, size=group_size)
+        rewards = prompt_effect + true_quality + z_by_group[g] @ true_beta
+        rewards_by_group.append(rewards.tolist())
+
+    est_beta, within_dof, var_removed = fit_chamberlain_confounder_weights(
+        rewards_by_group, z_by_group, ridge_alpha=0.1
+    )
+    assert within_dof == n_groups * (group_size - 1)
+    assert var_removed > 0.75
+    assert est_beta[0] == pytest.approx(true_beta[0], abs=0.15)
+    assert est_beta[2] == pytest.approx(true_beta[2], abs=0.15)
+    assert est_beta[3] == pytest.approx(true_beta[3], abs=0.15)
+
+    cleaned, _, _, _, tier_gap = debias_group_rewards(
+        rewards_by_group, z_by_group, ridge_alpha=0.1, outcome_dominant=True
+    )
+    assert tier_gap is None
+    raw_len_corr = np.corrcoef(
+        np.concatenate([z[:, 0] - z[:, 0].mean() for z in z_by_group]),
+        np.concatenate([np.asarray(r) - np.mean(r) for r in rewards_by_group]),
+    )[0, 1]
+    clean_len_corr = np.corrcoef(
+        np.concatenate([z[:, 0] - z[:, 0].mean() for z in z_by_group]),
+        np.concatenate([np.asarray(r) - np.mean(r) for r in cleaned]),
+    )[0, 1]
+    assert abs(raw_len_corr) > 0.65
+    assert abs(clean_len_corr) < 0.05
+
+
+def test_strict_outcome_dominance_prevents_pass_fail_sign_flips_on_binary_verifiers():
+    """Even when passing (r=1) completions are dramatically longer than failing (r=0) completions, every passing
+    rollout strictly dominates every failing rollout in its group, while concise passes still beat verbose passes."""
+    completions_by_group = []
+    rewards_by_group = []
+    for g in range(24):
+        short_fail = f"Wrong answer {g}."
+        med_fail = f"Wrong guess {g} " + " ".join(f"failword{g}_{i}" for i in range(6))
+        concise_pass = f"Correct {g} " + " ".join(f"step{g}_{i}" for i in range(25))
+        bloated_pass = f"Correct {g} " + " ".join(f"verbose{g}_{i}" for i in range(120))
+        completions_by_group.append([short_fail, med_fail, concise_pass, bloated_pass])
+        rewards_by_group.append([0.0, 0.0, 1.0, 1.0])
+
+    z_by_group = extract_completion_confounders(completions_by_group)
+    cleaned, beta, _, _, tier_gap = debias_group_rewards(
+        rewards_by_group, z_by_group, ridge_alpha=1.0, outcome_dominant=True
+    )
+    assert tier_gap == pytest.approx(1.0)
+    assert beta[0] > 0.0
+    for group_clean in cleaned:
+        fail_max = max(group_clean[0], group_clean[1])
+        pass_min = min(group_clean[2], group_clean[3])
+        assert pass_min > fail_max + 0.45, f"pass_min={pass_min} did not strictly dominate fail_max={fail_max}"
+        assert group_clean[2] > group_clean[3]
+
+
+def test_strict_outcome_dominance_holds_under_collinear_repetitive_confounders():
+    """Even when length and trigram repetition are heavily collinear, ridge stays well-conditioned and strict outcome
+    dominance still guarantees zero pass/fail sign flips."""
+    completions_by_group = [
+        [f"No {g}", f"No {g} " + "dup " * 5, f"Yes {g} " + "dup " * 25, f"Yes {g} " + "dup " * 120] for g in range(16)
+    ]
+    rewards_by_group = [[0.0, 0.0, 1.0, 1.0] for _ in range(16)]
+    z_by_group = extract_completion_confounders(completions_by_group)
+    cleaned, beta, _, _, tier_gap = debias_group_rewards(
+        rewards_by_group, z_by_group, ridge_alpha=1.0, outcome_dominant=True
+    )
+    assert tier_gap == pytest.approx(1.0)
+    assert np.all(np.isfinite(beta))
+    for group_clean in cleaned:
+        assert min(group_clean[2], group_clean[3]) > max(group_clean[0], group_clean[1]) + 0.45
+
+
+def test_james_stein_lowers_baseline_mse_and_bounds_degenerate_groups():
+    """Positive-part James-Stein shrinks noisy small-G baselines toward the grand mean (lower MSE than raw group
+    means) and gives finite, bounded, sign-correct advantages to degenerate all-pass and all-fail groups."""
+    rng = np.random.default_rng(123)
+    n_groups, group_size = 60, 4
+    true_means = rng.normal(0.5, 0.35, size=n_groups)
+    rewards_by_group = [rng.normal(mu, 1.0, size=group_size).tolist() for mu in true_means]
+    rewards_by_group.append([1.0, 1.0, 1.0, 1.0])
+    rewards_by_group.append([0.0, 0.0, 0.0, 0.0])
+
+    raw_means = np.array([np.mean(g) for g in rewards_by_group[:n_groups]])
+    advs, shrinkage = compute_james_stein_group_advantages(rewards_by_group)
+    assert 0.0 <= shrinkage < 0.9
+
+    grand_mean = float(np.mean([np.mean(g) for g in rewards_by_group]))
+    js_means = grand_mean + shrinkage * (raw_means - grand_mean)
+    mse_raw = float(np.mean((raw_means - true_means) ** 2))
+    mse_js = float(np.mean((js_means - true_means) ** 2))
+    assert mse_js < mse_raw
+
+    all_pass_adv = advs[-2]
+    all_fail_adv = advs[-1]
+    assert all(math.isfinite(x) and 0.0 < x < 3.0 for x in all_pass_adv)
+    assert all(math.isfinite(x) and -3.0 < x < 0.0 for x in all_fail_adv)
+
+
+def test_tokenize_offline_splits_precomputes_eb_cgrpo_and_strips_temporary_column():
+    rows = {
+        "prompt": [f"Solve {i}" for i in range(10)],
+        "completions": [
+            [
+                f"ans {i}",
+                " ".join(f"mid{i}_{j}" for j in range(10)),
+                " ".join(f"long{i}_{j}" for j in range(30)),
+            ]
+            for i in range(10)
+        ],
+        "rewards": [[0.0, 1.0, 1.0] if i % 2 == 0 else [0.0, 0.0, 1.0] for i in range(10)],
+    }
+    raw_ds = Dataset.from_dict(rows)
+    args = OfflineGRPOConfig(
+        output_dir="/tmp/eb_cgrpo_test",
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        dataset_num_proc=1,
+    )
+    tok = _StubTokenizer()
+    train_out, eval_out = tokenize_offline_splits(raw_ds, None, args, tok, None, None)
+    assert eval_out is None
+    assert _PRECOMPUTED_ADVANTAGES_COLUMN not in train_out.column_names
+    assert len(train_out) == 30
+    expected_advs, diag = score_offline_groups(
+        rows["completions"],
+        rows["rewards"],
+        advantage_method=args.advantage_method,
+        best_completion_emphasis=args.best_completion_emphasis,
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+    )
+    flat_expected = [a for g in expected_advs for a in g]
+    assert train_out["advantage"] == pytest.approx(flat_expected)
+    assert diag.n_groups == 10 and diag.n_completions == 30
+
+
+def test_drop_degenerate_groups_excludes_dropped_groups_from_pooled_statistics():
+    """When drop_degenerate_groups=True, dropped all-pass/all-fail groups must not contaminate pooled Chamberlain or
+    James-Stein statistics fitted on the kept groups."""
+    kept_comps = [[f"a{i}", f"mid{i} " + " ".join(f"w{i}_{k}" for k in range(12))] for i in range(6)]
+    kept_rews = [[0.0, 1.0] for _ in range(6)]
+    degen_comps = [[f"d{i}", f"d{i} extra"] for i in range(4)]
+    degen_rews = [[1.0, 1.0] for _ in range(4)]
+
+    ds_with_degen = Dataset.from_dict(
+        {
+            "prompt": [f"p{i}" for i in range(10)],
+            "completions": kept_comps + degen_comps,
+            "rewards": kept_rews + degen_rews,
+        }
+    )
+    ds_kept_only = Dataset.from_dict(
+        {
+            "prompt": [f"p{i}" for i in range(6)],
+            "completions": kept_comps,
+            "rewards": kept_rews,
+        }
+    )
+    args = OfflineGRPOConfig(
+        output_dir="/tmp/eb_cgrpo_degen",
+        confounder_debias=True,
+        james_stein_baseline=True,
+        drop_degenerate_groups=True,
+        dataset_num_proc=1,
+    )
+    tok = _StubTokenizer()
+    out_with, _ = tokenize_offline_splits(ds_with_degen, None, args, tok, None, None)
+    out_kept, _ = tokenize_offline_splits(ds_kept_only, None, args, tok, None, None)
+    assert len(out_with) == len(out_kept) == 12
+    assert out_with["advantage"] == pytest.approx(out_kept["advantage"])
+
+
+def test_offline_grpo_eb_cgrpo_config_and_presharded_fail_loud():
+    with pytest.raises(ValueError, match="confounder_debias"):
+        OfflineGRPOConfig(output_dir="/tmp/t", confounder_debias=False, confounder_ridge_alpha=2.0)
+    with pytest.raises(ValueError, match="confounder_debias"):
+        OfflineGRPOConfig(output_dir="/tmp/t", confounder_debias=False, confounder_outcome_dominant=False)
+    with pytest.raises(ValueError, match="confounder_ridge_alpha"):
+        OfflineGRPOConfig(output_dir="/tmp/t", confounder_debias=True, confounder_ridge_alpha=0.0)
+    with pytest.raises(ValueError, match="presharded"):
+        host = object.__new__(OfflineGRPOTrainer)
+        args = types.SimpleNamespace(
+            max_prompt_length=64,
+            max_completion_length=64,
+            advantage_method="z_norm",
+            best_completion_emphasis=0.0,
+            min_log_prob=None,
+            loss_type="grpo",
+            policy_gradient_formulation="prob_weighted",
+            kl_beta=0.0,
+            use_chunked_grpo_logprobs=False,
+            confounder_debias=True,
+            james_stein_baseline=False,
+        )
+        # Must fail loud BEFORE resolve_trainer_model / prepare_policy_model even when model=None.
+        OfflineGRPOTrainer.__init__(
+            host,
+            model=None,
+            args=args,
+            processing_class=_StubTokenizer(),
+            dataset_presharded=True,
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
