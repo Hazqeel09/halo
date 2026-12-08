@@ -1,0 +1,528 @@
+#!/usr/bin/env python
+"""Standalone multi-benchmark evaluator and paired statistical certifier for meta-models/Muse-Glimmer-30B adapters
+(MATH-500 Pass@1/Pass@k + fork entropy, AIME 2024, HumanEval live execution, and MMLU-Pro non-math retention)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from datasets import load_dataset
+from peft import PeftModel
+from transformers import AutoModelForImageTextToText, AutoTokenizer
+
+try:
+    import sympy as sp
+except ImportError:
+    sp = None
+
+DEFAULT_MODEL_ID = "meta-models/Muse-Glimmer-30B"
+DEFAULT_MODEL_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
+DEFAULT_TEMPLATE = "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja"
+
+
+def extract_boxed(text: str) -> str | None:
+    """Extract the last balanced ``\\boxed{...}`` expression, with fallbacks for ``####`` and final-answer phrases."""
+    idx = text.rfind("\\boxed{")
+    if idx != -1:
+        start = idx + len("\\boxed{")
+        depth = 1
+        i = start
+        while i < len(text) and depth > 0:
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            return text[start : i - 1].strip()
+    m = re.findall(r"####\s*([^\n]+)", text)
+    if m:
+        return m[-1].strip()
+    m2 = re.findall(r"(?:final answer|answer is)[:\s]*\$?([^\n\.$]+)", text, flags=re.IGNORECASE)
+    if m2:
+        return m2[-1].strip()
+    return None
+
+
+def _clean_math(text: str | None) -> str:
+    if not text:
+        return ""
+    s = text.strip().strip("$").strip()
+    for pat in (r"\\left", r"\\right", r"\\,", r"\\;", r"\\!", r"\\:", r"\\text\{([^}]*)\}", r"\\mathrm\{([^}]*)\}"):
+        s = re.sub(pat, r"\1" if "([^}]*)" in pat else "", s)
+    return s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac").replace(" ", "").rstrip(".")
+
+
+def math_equal(pred: str | None, gold: str | None) -> bool:
+    """Deterministic exact, numeric, and symbolic (SymPy) equivalence check for math answers."""
+    cp, cg = _clean_math(pred), _clean_math(gold)
+    if not cp or not cg:
+        return False
+    if cp == cg:
+        return True
+    try:
+        fp, fg = float(cp.replace(",", "")), float(cg.replace(",", ""))
+        if math.isfinite(fp) and math.isfinite(fg) and abs(fp - fg) <= 1e-6 * max(1.0, abs(fg)):
+            return True
+    except ValueError:
+        pass
+    if sp is not None:
+        try:
+
+            def _to_expr(expr: str):
+                e2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", expr)
+                e2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", e2)
+                return sp.sympify(e2.replace("\\pi", "pi").replace("^", "**"))
+
+            if sp.simplify(_to_expr(cp) - _to_expr(cg)) == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def parse_muse_generation(raw_with_special: str) -> tuple[str, str]:
+    """Parse Muse-Glimmer ``to=self`` / ``to=user`` channels into ``(reasoning_content, content)``."""
+    reasoning = ""
+    content = ""
+    m_self = re.search(
+        r"(?:<\|start\|>assistant)?\s*to=self<\|message\|>(.*?)(?:<\|eom\|>|<\|eot\|>|$)",
+        raw_with_special,
+        flags=re.DOTALL,
+    )
+    if m_self:
+        reasoning = m_self.group(1).strip()
+    m_user = re.search(
+        r"(?:<\|start\|>assistant)?\s*to=user<\|message\|>(.*?)(?:<\|eot\|>|<\|eom\|>|$)",
+        raw_with_special,
+        flags=re.DOTALL,
+    )
+    if m_user:
+        content = m_user.group(1).strip()
+    if not content and not reasoning:
+        content = re.sub(r"<\|[^|]+\|>", "", raw_with_special).strip()
+    return reasoning, content
+
+
+def extract_python_code(text: str) -> str:
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    return blocks[-1].strip() if blocks else text.strip()
+
+
+def run_python_script(script: str, timeout_sec: float = 3.0) -> bool:
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=True) as f:
+            f.write(script)
+            f.flush()
+            res = subprocess.run(
+                [sys.executable, "-I", f.name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            return res.returncode == 0
+    except Exception:
+        return False
+
+
+def extract_mcq_letter(content: str, reasoning: str) -> str | None:
+    boxed = extract_boxed(content) or extract_boxed(reasoning)
+    if boxed:
+        m = re.search(r"\b([A-J])\b", boxed.upper())
+        if m:
+            return m.group(1)
+        m2 = re.search(r"([A-J])", boxed.upper())
+        if m2:
+            return m2.group(1)
+    m3 = re.findall(r"(?:answer is|option|choice)\s*\(?([A-J])\)?", content, flags=re.IGNORECASE)
+    return m3[-1].upper() if m3 else None
+
+
+def distinct_n(token_lists: list[list[int]], n: int = 4) -> float:
+    total = 0
+    uniq: set[tuple[int, ...]] = set()
+    for seq in token_lists:
+        if len(seq) < n:
+            continue
+        for i in range(len(seq) - n + 1):
+            uniq.add(tuple(seq[i : i + n]))
+            total += 1
+    return float(len(uniq) / total) if total > 0 else 0.0
+
+
+def certify_paired(outcomes_a: list[int], outcomes_b: list[int], *, seed: int = 42) -> dict[str, Any]:
+    """Exact paired certification of candidate A vs baseline B: exact two-sided McNemar p-value,
+    10,000-resample paired bootstrap 95% CI, and anytime-valid predictable GRAPA e-value."""
+    a = np.asarray(outcomes_a, dtype=np.int64)
+    b = np.asarray(outcomes_b, dtype=np.int64)
+    if a.shape != b.shape or a.ndim != 1 or a.size == 0:
+        raise ValueError(
+            f"outcomes_a {a.shape} and outcomes_b {b.shape} must be non-empty 1-D arrays of equal length."
+        )
+    n = int(a.size)
+    diff = (a - b).astype(np.float64)
+    wins = int(np.sum((a == 1) & (b == 0)))
+    losses = int(np.sum((a == 0) & (b == 1)))
+    discordant = wins + losses
+
+    if discordant == 0:
+        mcnemar_p = 1.0
+    else:
+        k = min(wins, losses)
+        tail = sum(math.comb(discordant, i) for i in range(k + 1)) / (2.0**discordant)
+        mcnemar_p = min(1.0, 2.0 * tail)
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(10000, n))
+    boot_means = diff[idx].mean(axis=1)
+    ci_low, ci_high = float(np.quantile(boot_means, 0.025)), float(np.quantile(boot_means, 0.975))
+
+    log_e = 0.0
+    sum_d = 0.0
+    sum_d2 = 0.0
+    for i in range(n):
+        if i >= 1:
+            mean_prev = sum_d / float(i)
+            var_prev = max(sum_d2 / float(i), 0.25)
+            lam = max(0.0, min(0.5, mean_prev / var_prev))
+        else:
+            lam = 0.0
+        log_e += math.log(max(1e-12, 1.0 + lam * float(diff[i])))
+        sum_d += float(diff[i])
+        sum_d2 += float(diff[i] * diff[i])
+    e_value = math.exp(min(log_e, 50.0))
+
+    return {
+        "n": n,
+        "acc_a": round(float(a.mean()), 4),
+        "acc_b": round(float(b.mean()), 4),
+        "delta": round(float(diff.mean()), 4),
+        "wins_a": wins,
+        "losses_a": losses,
+        "mcnemar_p_two_sided": round(mcnemar_p, 6),
+        "bootstrap_95ci": [round(ci_low, 4), round(ci_high, 4)],
+        "grapa_e_value": round(e_value, 4),
+        "log_grapa_e": round(log_e, 4),
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Evaluate Muse-Glimmer-30B base or LoRA adapters on sealed benchmarks.")
+    p.add_argument("--model_name_or_path", default=DEFAULT_MODEL_ID)
+    p.add_argument("--model_revision", default=DEFAULT_MODEL_REV)
+    p.add_argument("--adapter_path", default=None, help="Optional stock PEFT LoRA adapter directory or HF repo.")
+    p.add_argument("--chat_template", default=DEFAULT_TEMPLATE)
+    p.add_argument("--attn_implementation", default="sdpa")
+    p.add_argument("--benchmarks", default="math500,aime24,humaneval,mmlu_pro")
+    p.add_argument("--math_offset", type=int, default=64)
+    p.add_argument("--math_limit", type=int, default=128)
+    p.add_argument("--humaneval_limit", type=int, default=64)
+    p.add_argument("--mmlu_limit", type=int, default=64)
+    p.add_argument("--pass_k", type=int, default=4)
+    p.add_argument("--multi_math_limit", type=int, default=64)
+    p.add_argument("--seeds", default="42,137,2026")
+    p.add_argument("--batch_size", type=int, default=32)
+    p.add_argument("--output_json", default=None)
+    p.add_argument("--compare_baseline", default=None, help="Baseline JSON report for paired certification.")
+    p.add_argument("--compare_candidate", default=None, help="Candidate JSON report for paired certification.")
+    return p
+
+
+def _compare_reports(baseline_path: str, candidate_path: str) -> dict[str, Any]:
+    base = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+    cand = json.loads(Path(candidate_path).read_text(encoding="utf-8"))
+    out: dict[str, Any] = {}
+    pooled_a: list[int] = []
+    pooled_b: list[int] = []
+    for key in ("math500_greedy", "aime24_greedy", "humaneval_greedy", "mmlu_pro_greedy"):
+        if key in base and key in cand and "outcomes" in base[key] and "outcomes" in cand[key]:
+            out[key] = certify_paired(cand[key]["outcomes"], base[key]["outcomes"])
+            pooled_a.extend(cand[key]["outcomes"])
+            pooled_b.extend(base[key]["outcomes"])
+    if pooled_a:
+        out["pooled_all"] = certify_paired(pooled_a, pooled_b)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.compare_baseline and args.compare_candidate:
+        report = _compare_reports(args.compare_baseline, args.compare_candidate)
+        print(json.dumps(report, indent=2))
+        if args.output_json:
+            Path(args.output_json).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return 0
+
+    t0 = time.time()
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path, revision=args.model_revision)
+    if args.chat_template and Path(args.chat_template).exists():
+        tokenizer.chat_template = Path(args.chat_template).read_text(encoding="utf-8")
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    stop_ids = sorted(
+        {
+            tid
+            for tid in (tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|eot|>"))
+            if isinstance(tid, int) and tid >= 0
+        }
+    )
+    stop_set = set(stop_ids)
+
+    def _trim(ids_1d: torch.Tensor) -> torch.Tensor:
+        vals = ids_1d.tolist()
+        end = len(vals)
+        for idx_t, tok_id in enumerate(vals):
+            if tok_id in stop_set or tok_id == tokenizer.pad_token_id:
+                end = idx_t + 1 if tok_id in stop_set else idx_t
+                break
+        return ids_1d[:end]
+
+    def _render(user_text: str, effort: str = "low") -> str:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": user_text}],
+            tokenize=False,
+            add_generation_prompt=True,
+            reasoning_effort=effort,
+        )
+
+    model = AutoModelForImageTextToText.from_pretrained(
+        args.model_name_or_path,
+        revision=args.model_revision,
+        dtype=torch.bfloat16,
+        attn_implementation=args.attn_implementation,
+        device_map="cuda:0",
+    ).eval()
+    if args.adapter_path:
+        model = PeftModel.from_pretrained(model, args.adapter_path).eval()
+
+    benchmarks = {b.strip() for b in args.benchmarks.split(",") if b.strip()}
+    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    report: dict[str, Any] = {
+        "model": args.model_name_or_path,
+        "revision": args.model_revision,
+        "adapter_path": args.adapter_path,
+        "seeds": list(seeds),
+    }
+
+    def _eval_math_greedy(items: list[dict[str, Any]], *, effort: str, max_new: int) -> dict[str, Any]:
+        prompts = [
+            _render(
+                "Solve the following math problem step by step. Put your final answer inside \\boxed{}.\n\n"
+                + x["problem"],
+                effort=effort,
+            )
+            for x in items
+        ]
+        outcomes: list[int] = []
+        tok_lens: list[int] = []
+        for start in range(0, len(prompts), args.batch_size):
+            batch_txt = prompts[start : start + args.batch_size]
+            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=768).to("cuda:0")
+            in_len = enc["input_ids"].shape[1]
+            with torch.inference_mode():
+                gen = model.generate(
+                    **enc,
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                    eos_token_id=stop_ids,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            for j in range(len(batch_txt)):
+                out_ids = _trim(gen[j, in_len:])
+                tok_lens.append(int(out_ids.numel()))
+                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+                reasoning, content = parse_muse_generation(raw_sp)
+                pred = extract_boxed(content) or extract_boxed(reasoning)
+                outcomes.append(1 if math_equal(pred, items[start + j]["answer"]) else 0)
+        return {
+            "n": len(items),
+            "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
+            "correct": int(sum(outcomes)),
+            "mean_tokens": round(float(np.mean(tok_lens)), 1) if tok_lens else 0.0,
+            "outcomes": outcomes,
+        }
+
+    def _eval_math_multi(
+        items: list[dict[str, Any]], *, effort: str, max_new: int, use_seeds: tuple[int, ...]
+    ) -> dict[str, Any]:
+        prompts = [
+            _render(
+                "Solve the following math problem step by step. Put your final answer inside \\boxed{}.\n\n"
+                + x["problem"],
+                effort=effort,
+            )
+            for x in items
+        ]
+        per_seed_pk: list[float] = []
+        per_seed_ak: list[float] = []
+        all_tok_lists: list[list[int]] = []
+        for s_idx, seed in enumerate(use_seeds):
+            torch.manual_seed(seed)
+            flat_txt = [p for p in prompts for _ in range(args.pass_k)]
+            flat_gold = [x["answer"] for x in items for _ in range(args.pass_k)]
+            hits = [[0] * args.pass_k for _ in range(len(items))]
+            for start in range(0, len(flat_txt), args.batch_size):
+                batch_txt = flat_txt[start : start + args.batch_size]
+                enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=768).to(
+                    "cuda:0"
+                )
+                in_len = enc["input_ids"].shape[1]
+                with torch.inference_mode():
+                    gen = model.generate(
+                        **enc,
+                        max_new_tokens=max_new,
+                        do_sample=True,
+                        temperature=0.7,
+                        top_p=0.95,
+                        eos_token_id=stop_ids,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+                for j in range(len(batch_txt)):
+                    out_ids = _trim(gen[j, in_len:])
+                    if s_idx == 0:
+                        all_tok_lists.append(out_ids.tolist())
+                    raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+                    reasoning, content = parse_muse_generation(raw_sp)
+                    pred = extract_boxed(content) or extract_boxed(reasoning)
+                    gidx = start + j
+                    hits[gidx // args.pass_k][gidx % args.pass_k] = 1 if math_equal(pred, flat_gold[gidx]) else 0
+            per_seed_pk.append(float(np.mean([1 if any(g) else 0 for g in hits])))
+            per_seed_ak.append(float(np.mean([x for g in hits for x in g])))
+        return {
+            "n": len(items),
+            "k": args.pass_k,
+            "pass_at_k_mean": round(float(np.mean(per_seed_pk)), 4),
+            "pass_at_k_std": round(float(np.std(per_seed_pk)), 4),
+            "avg_at_k_mean": round(float(np.mean(per_seed_ak)), 4),
+            "distinct_4": round(distinct_n(all_tok_lists, 4), 4),
+        }
+
+    if "math500" in benchmarks:
+        ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
+        end = min(len(ds), args.math_offset + args.math_limit)
+        items = [
+            {"problem": ds[i]["problem"], "answer": str(ds[i]["answer"]).strip()} for i in range(args.math_offset, end)
+        ]
+        report["math500_greedy"] = _eval_math_greedy(items, effort="low", max_new=768)
+        if args.pass_k > 1 and args.multi_math_limit > 0:
+            report["math500_multi"] = _eval_math_multi(
+                items[: args.multi_math_limit], effort="low", max_new=768, use_seeds=seeds
+            )
+
+    if "aime24" in benchmarks:
+        ds = load_dataset("HuggingFaceH4/aime_2024", split="train")
+        items = [{"problem": row["problem"], "answer": str(row["answer"]).strip()} for row in ds]
+        report["aime24_greedy"] = _eval_math_greedy(items, effort="medium", max_new=1536)
+        if args.pass_k > 1:
+            report["aime24_multi"] = _eval_math_multi(items, effort="medium", max_new=1536, use_seeds=(seeds[0],))
+
+    if "humaneval" in benchmarks:
+        ds = load_dataset("openai/openai_humaneval", split="test")
+        items = [ds[i] for i in range(min(args.humaneval_limit, len(ds)))]
+        prompts = [
+            _render(
+                "Complete the following Python function cleanly and accurately. "
+                "Return the complete function implementation inside a single ```python ... ``` code block.\n\n"
+                f"```python\n{row['prompt']}\n```",
+                effort="low",
+            )
+            for row in items
+        ]
+        outcomes: list[int] = []
+        for start in range(0, len(prompts), args.batch_size):
+            batch_txt = prompts[start : start + args.batch_size]
+            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=640).to("cuda:0")
+            in_len = enc["input_ids"].shape[1]
+            with torch.inference_mode():
+                gen = model.generate(
+                    **enc,
+                    max_new_tokens=512,
+                    do_sample=False,
+                    eos_token_id=stop_ids,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            for j in range(len(batch_txt)):
+                out_ids = _trim(gen[j, in_len:])
+                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+                _r, content = parse_muse_generation(raw_sp)
+                code = extract_python_code(content)
+                row = items[start + j]
+                entry = row["entry_point"]
+                if f"def {entry}" not in code:
+                    code = row["prompt"] + "\n" + code
+                outcomes.append(1 if run_python_script(code + "\n\n" + row["test"] + f"\n\ncheck({entry})\n") else 0)
+        report["humaneval_greedy"] = {
+            "n": len(items),
+            "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
+            "correct": int(sum(outcomes)),
+            "outcomes": outcomes,
+        }
+
+    if "mmlu_pro" in benchmarks:
+        ds = load_dataset("TIGER-Lab/MMLU-Pro", split="validation")
+        items = [row for row in ds if str(row.get("category", "")).lower() != "math"][: args.mmlu_limit]
+        letters = "ABCDEFGHIJ"
+        prompts = [
+            _render(
+                "Answer the following multiple-choice question. Reason concisely, then put ONLY the single "
+                "capital letter of the correct option inside \\boxed{}.\n\n"
+                f"Question: {row['question']}\n\nOptions:\n"
+                + "\n".join(f"{letters[k]}. {opt}" for k, opt in enumerate(row["options"][:10])),
+                effort="low",
+            )
+            for row in items
+        ]
+        outcomes = []
+        for start in range(0, len(prompts), args.batch_size):
+            batch_txt = prompts[start : start + args.batch_size]
+            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=768).to("cuda:0")
+            in_len = enc["input_ids"].shape[1]
+            with torch.inference_mode():
+                gen = model.generate(
+                    **enc,
+                    max_new_tokens=512,
+                    do_sample=False,
+                    eos_token_id=stop_ids,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            for j in range(len(batch_txt)):
+                out_ids = _trim(gen[j, in_len:])
+                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+                reasoning, content = parse_muse_generation(raw_sp)
+                pred = extract_mcq_letter(content, reasoning)
+                outcomes.append(1 if pred == str(items[start + j]["answer"]).strip().upper() else 0)
+        report["mmlu_pro_greedy"] = {
+            "n": len(items),
+            "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
+            "correct": int(sum(outcomes)),
+            "outcomes": outcomes,
+        }
+
+    report["elapsed_sec"] = round(time.time() - t0, 1)
+    if args.output_json:
+        Path(args.output_json).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    compact = {
+        k: ({sk: sv for sk, sv in v.items() if sk != "outcomes"} if isinstance(v, dict) else v)
+        for k, v in report.items()
+    }
+    print(json.dumps(compact, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

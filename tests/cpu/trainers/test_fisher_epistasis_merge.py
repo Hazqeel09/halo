@@ -7,6 +7,13 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from scripts.ft_meta.eval_glimmer_suite import (
+    certify_paired,
+    extract_boxed,
+    extract_mcq_letter,
+    math_equal,
+    parse_muse_generation,
+)
 from scripts.ft_meta.fisher_epistasis_merge import (
     _svd_compress_low_rank_sum,
     fisher_pareto_merge_lora,
@@ -111,6 +118,35 @@ def test_fisher_pareto_merge_lora_preserves_orthogonal_channels_without_dilution
     # Rows 1..15 remain identical (100% scale-invariant); row 0 falls back cleanly to 0.5 * (b0[0] @ a0 + b1[0] @ a1).
     torch.testing.assert_close(eff2[1:], eff_target[1:], rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(eff2[0], (8.0 / r) * 0.5 * (b0[0] @ a0 + b1[0] @ a1), rtol=1e-4, atol=1e-4)
+
+
+def test_eval_verifiers_and_paired_statistical_certification():
+    """Verify nested boxed parsing, symbolic math equality, Muse channel parsing, MCQ parsing, and exact McNemar +
+    anytime-valid GRAPA e-values."""
+    assert extract_boxed(r"Step 1: $\boxed{\frac{1}{2}}$ final $\boxed{\frac{3}{6}}$") == r"\frac{3}{6}"
+    assert math_equal(r"\frac{3}{6}", "0.5")
+    assert not math_equal("2", "3")
+
+    r, c = parse_muse_generation(
+        " to=self<|message|>check x=2<|eom|><|start|>assistant to=user<|message|>\\boxed{4}<|eot|>"
+    )
+    assert r == "check x=2" and c == "\\boxed{4}"
+    assert extract_mcq_letter(r"Hence \boxed{G}.", "") == "G"
+
+    # Identical models -> McNemar p=1, GRAPA e=1, delta=0
+    tied = certify_paired([1, 0, 1, 1, 0], [1, 0, 1, 1, 0])
+    assert tied["mcnemar_p_two_sided"] == pytest.approx(1.0)
+    assert tied["grapa_e_value"] == pytest.approx(1.0)
+    assert tied["delta"] == pytest.approx(0.0)
+
+    # Clear improvement (18 wins, 2 losses out of 100) -> p < 0.001, GRAPA e > 20, 95% CI strictly > 0
+    base = [1] * 60 + [0] * 40
+    cand = [1] * 58 + [0] * 2 + [1] * 18 + [0] * 22
+    cert = certify_paired(cand, base)
+    assert cert["wins_a"] == 18 and cert["losses_a"] == 2
+    assert cert["mcnemar_p_two_sided"] < 0.001
+    assert cert["grapa_e_value"] > 20.0
+    assert cert["bootstrap_95ci"][0] > 0.0
 
 
 if __name__ == "__main__":
