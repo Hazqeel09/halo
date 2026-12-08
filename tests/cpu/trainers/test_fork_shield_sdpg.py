@@ -552,6 +552,17 @@ def test_conformal_martingale_governor_stationary_vs_collapse_and_microbatch_inv
     assert gov_mb.log_m == pytest.approx(gov_collapse.log_m, abs=1e-12)
     assert gov_mb.damping == pytest.approx(gov_collapse.damping, abs=1e-12)
 
+    # 5. Unshielded wrong-outcome microbatches passed as NaN never dilute the step mean or trigger false collapse,
+    #    and an all-NaN step is skipped without polluting the martingale state.
+    gov_nan = ConformalMartingaleGovernor(alpha=0.05, warmup_steps=4)
+    for step, val in enumerate(stationary):
+        gov_nan.observe(step * 2, val)
+        gov_nan.observe(step * 2, float("nan"))
+        gov_nan.observe(step * 2 + 1, float("nan"))
+    gov_nan.flush()
+    assert gov_nan.log_m == pytest.approx(gov_calm.log_m, abs=1e-12)
+    assert gov_nan.damping == pytest.approx(1.0)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

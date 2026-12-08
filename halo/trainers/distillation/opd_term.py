@@ -94,9 +94,19 @@ class OPDTermMixin:
         if gov is None:
             return beta, {}
         if training:
-            # Prefer fork entropy when tracked; otherwise fall back to OPD divergence magnitude.
-            probe = fork_metrics.get("opd_fork_h_stu", opd_loss.detach())
-            val = float(probe.item()) if torch.is_tensor(probe) else float(probe)
+            # Prefer fork entropy when tracked; omit microbatches with zero shielded forks (e.g. wrong-outcome rows)
+            # via NaN so 0.0 placeholders never contaminate the martingale mean as false entropy collapse.
+            if "opd_fork_h_stu" in fork_metrics:
+                shield_frac = fork_metrics.get("opd_fork_shield_frac", 0.0)
+                sf = float(shield_frac.item()) if torch.is_tensor(shield_frac) else float(shield_frac)
+                if sf > 0.0:
+                    probe = fork_metrics["opd_fork_h_stu"]
+                    val = float(probe.item()) if torch.is_tensor(probe) else float(probe)
+                else:
+                    val = float("nan")
+            else:
+                probe = opd_loss.detach()
+                val = float(probe.item()) if torch.is_tensor(probe) else float(probe)
             damping = gov.observe(int(self.state.global_step), val, device=opd_loss.device)
         else:
             damping = gov.damping

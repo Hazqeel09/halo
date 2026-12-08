@@ -58,14 +58,19 @@ class ConformalMartingaleGovernor:
         self.log_max_m: float = 0.0
         self.damping: float = 1.0
 
-    def _commit_step(self, value: float, *, device: torch.device | None = None) -> None:
-        """Advance the causal martingale by one optimizer step's scalar metric."""
+    def _commit_step(self, sum_val: float, count: int, *, device: torch.device | None = None) -> None:
+        """Advance the causal martingale by one optimizer step's globally averaged metric (DDP-collective-safe)."""
+        total_sum = float(sum_val) if (count > 0 and math.isfinite(sum_val)) else 0.0
+        total_count = float(count) if (count > 0 and math.isfinite(sum_val)) else 0.0
+        if dist.is_available() and dist.is_initialized():
+            tensor = torch.tensor([total_sum, total_count], dtype=torch.float64, device=device or torch.device("cpu"))
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+            total_sum, total_count = float(tensor[0].item()), float(tensor[1].item())
+        if total_count <= 0.0:
+            return
+        value = total_sum / total_count
         if not math.isfinite(value):
             return
-        if dist.is_available() and dist.is_initialized():
-            tensor = torch.tensor([value], dtype=torch.float64, device=device or torch.device("cpu"))
-            dist.all_reduce(tensor, op=dist.ReduceOp.AVG)
-            value = float(tensor.item())
 
         if self._anchor is None:
             self._warmup_values.append(value)
@@ -99,25 +104,28 @@ class ConformalMartingaleGovernor:
     def observe(self, global_step: int, metric: float, *, device: torch.device | None = None) -> float:
         """Record a microbatch scalar for ``global_step``; commits the prior step once ``global_step`` advances.
 
+        Non-finite ``metric`` (e.g. an unshielded wrong-outcome microbatch with no fork tokens) is omitted from the
+        step mean while still keeping step transitions aligned across distributed ranks.
         Returns the current step's damping factor in ``(0, 1]`` (constant across all microbatches of a step).
         """
         if self._active_step is None:
             self._active_step = global_step
-        elif global_step > self._active_step and self._step_buffer:
-            mean_val = sum(self._step_buffer) / float(len(self._step_buffer))
+        elif global_step > self._active_step:
+            sum_val = sum(self._step_buffer)
+            count = len(self._step_buffer)
             self._step_buffer.clear()
             self._active_step = global_step
-            self._commit_step(mean_val, device=device)
+            self._commit_step(sum_val, count, device=device)
         if math.isfinite(metric):
             self._step_buffer.append(float(metric))
         return self.damping
 
     def flush(self, *, device: torch.device | None = None) -> float:
         """Explicitly commit buffered microbatches of the current step (useful in unit tests)."""
-        if self._step_buffer:
-            mean_val = sum(self._step_buffer) / float(len(self._step_buffer))
-            self._step_buffer.clear()
-            self._commit_step(mean_val, device=device)
+        sum_val = sum(self._step_buffer)
+        count = len(self._step_buffer)
+        self._step_buffer.clear()
+        self._commit_step(sum_val, count, device=device)
         return self.damping
 
     def metrics(self) -> dict[str, float]:
