@@ -18,6 +18,11 @@ from halo.trainers.grpo.objective.confounder_advantages import (
 )
 from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights
 from scripts.ft_meta.audit_contamination import ContaminationAuditor
+from scripts.ft_meta.crawl_frontier_science import (
+    extract_fykos_problems,
+    extract_verifiable_items,
+    strip_project_euler_html,
+)
 from scripts.ft_meta.eval_glimmer_suite import certify_paired, math_equal
 from scripts.ft_meta.fisher_epistasis_merge import fisher_pareto_merge_lora, walsh_hadamard_epistasis
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
@@ -331,6 +336,29 @@ def test_invariant_7_and_8_math_equal_contamination_idempotence_and_holdout_budg
         guard.record_sealed_comparison(
             candidate_name="m3", baseline_name="base", benchmark_outcomes={"b": ([1, 1], [0, 0])}
         )
+
+    # Multi-source Firecrawl parser regression checks (FYKOS PDF, Rosalind unfenced, Project Euler clean vs file/img)
+    fykos_md = (
+        "## Problem 12 Orbital Resonance\n5 points\n\n"
+        "_Find the exact orbital period in seconds of a probe circling an asteroid of mass $M = 10^{12}\\,\\text{kg}$ "
+        "at orbital radius $R = 500\\,\\text{m}$ around its center._\n\n"
+        "Using Kepler's law we simplify the expression and obtain $T \\approx 4.86 \\cdot 10^4$ s."
+    )
+    fykos_items = extract_fykos_problems(fykos_md, domain="physics_brawl_2025", source_url="https://fykos.cz/2025.pdf")
+    assert len(fykos_items) == 1 and fykos_items[0]["answer"] == "4.86e4"
+
+    ros_md = (
+        "### Problem\n"
+        + ("Given a DNA string s of length at most 1000 nt, return four integers counting A C G T. " * 2)
+        + "\n### Sample Dataset\n    AGCTTTTCATTCTGACTGCAACGGGCAATATGTCTCTGTGTGGATTAAAAAAAGAGTGTCTGATAGCAGC\n"
+        + "### Sample Output\n    20 12 17 21\n### Extra Information\nignored"
+    )
+    ros_items = extract_verifiable_items(ros_md, domain="bio_comp", source_url="https://rosalind.info/problems/dna/")
+    assert len(ros_items) == 1 and ros_items[0]["answer"] == "20 12 17 21"
+
+    assert strip_project_euler_html("<p>Find the sum of all multiples of $3$ or $5$ below $1000$.</p>") is not None
+    assert strip_project_euler_html("<p>Using the text file p022_names.txt, compute the total name score.</p>") is None
+    assert strip_project_euler_html("<p>In the diagram shown below, <img src='x.png'/> find the area.</p>") is None
 
 
 if __name__ == "__main__":
