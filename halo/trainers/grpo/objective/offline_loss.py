@@ -27,6 +27,33 @@ def clamp_negative_advantage_logps(
     return torch.where((advantages < 0).unsqueeze(1), token_logps.clamp(min=min_log_prob), token_logps)
 
 
+@torch.no_grad()
+def fork_entropy_credit_weights(
+    entropies: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    quantile: float,
+    boost: float,
+) -> torch.Tensor:
+    """Detached per-token credit weights ``[B, T]`` boosting high-entropy decision forks (mean-1 normalized per row)."""
+    active = mask.to(torch.bool)
+    weights = active.to(torch.float32)
+    if boost <= 0.0:
+        return weights
+    ent = entropies.detach().float()
+    for row in range(active.size(0)):
+        row_active = active[row]
+        if int(row_active.sum()) < 2:
+            continue
+        row_h = ent[row, row_active]
+        thr = torch.quantile(row_h, quantile)
+        is_fork = row_active & ((ent[row] > thr) if thr <= row_h.min() else (ent[row] >= thr))
+        w_row = torch.where(is_fork, torch.full_like(weights[row], 1.0 + boost), weights[row])
+        mean_w = w_row[row_active].mean().clamp(min=1e-9)
+        weights[row] = torch.where(row_active, w_row / mean_w, torch.zeros_like(w_row))
+    return weights
+
+
 def offline_token_objective(
     token_logps: torch.Tensor,
     token_logps_unclamped: torch.Tensor,
@@ -36,13 +63,17 @@ def offline_token_objective(
     beta: float = 0.0,
     ref_logps: torch.Tensor | None = None,
     ref_logps_unclamped: torch.Tensor | None = None,
+    pg_token_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """``prob_weighted`` L = -(π·A) weights high-prob tokens more; ``reinforce`` L = -(log π·A) is uniform.
     ``clamp_ref_logps`` takes the detached policy log-probs, since a grad-carrying ceiling would zero the KL gradient
     on every clamped token."""
     weights = torch.exp(token_logps) if policy_gradient_formulation == "prob_weighted" else token_logps
-    per_token_loss = -(weights * advantages.unsqueeze(1))
-    sample_values = {"logps": token_logps, "logps_unclamped": token_logps_unclamped, "pg_objective": -per_token_loss}
+    pg_loss = -(weights * advantages.unsqueeze(1))
+    if pg_token_weights is not None:
+        pg_loss = pg_loss * pg_token_weights.to(pg_loss.dtype)
+    per_token_loss = pg_loss
+    sample_values = {"logps": token_logps, "logps_unclamped": token_logps_unclamped, "pg_objective": -pg_loss}
     if beta != 0.0:
         ref_logps, _ = clamp_ref_logps(ref_logps, token_logps.detach())
         per_token_kl = torch.exp(ref_logps - token_logps) - (ref_logps - token_logps) - 1

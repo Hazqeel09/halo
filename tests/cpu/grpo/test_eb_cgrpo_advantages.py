@@ -7,11 +7,15 @@ import types
 
 import numpy as np
 import pytest
+import torch
 from datasets import Dataset
+from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from halo.configs.grpo_offline import OfflineGRPOConfig
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.objective.confounder_advantages import (
     apply_teacher_tiebreak,
+    apply_token_mass_balance,
     compute_empirical_bayes_group_advantages,
     compute_james_stein_group_advantages,
     debias_group_rewards,
@@ -19,8 +23,12 @@ from halo.trainers.grpo.objective.confounder_advantages import (
     fit_chamberlain_confounder_weights,
     score_offline_groups,
 )
+from halo.trainers.grpo.objective.offline_loss import (
+    fork_entropy_credit_weights,
+    offline_token_objective,
+)
 from halo.trainers.grpo.offline.group_rows import _PRECOMPUTED_ADVANTAGES_COLUMN, tokenize_offline_splits
-from halo.trainers.grpo.offline.offline_rules import reject_missing_teacher_scores
+from halo.trainers.grpo.offline.offline_rules import reject_missing_teacher_scores, reject_presharded_pooled_advantages
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
@@ -377,6 +385,159 @@ def test_teacher_tiebreak_ranks_tied_groups_while_preserving_strict_outcome_domi
     # Direct tiebreak helper checks non-finite refusal.
     with pytest.raises(ValueError, match="Non-finite teacher_score"):
         apply_teacher_tiebreak([[1.0, 1.0]], [[0.5, float("nan")]], weight=0.1)
+
+
+def test_token_mass_balance_prevents_hard_regime_negative_unlearning():
+    """On a hard low-pass-rate split (33% pass, 112 all-fail vs 44 all-pass, long failures vs short passes — matching
+    live v2 hard math), token-mass conservation caps sum_{A<0} L_i |A_i| <= ratio * sum_{A>0} L_i A_i while
+    preserving positive advantages and strict within-group ordering."""
+    short_pass = "Concise derivation " + "x" * 200
+    long_fail = "Rambling wrong derivation " + "y" * 520
+    comps = [[short_pass] * 4 for _ in range(44)] + [[long_fail] * 4 for _ in range(112)]
+    comps += [[short_pass, short_pass, long_fail, long_fail] for _ in range(44)]
+    rewards = [[1.0] * 4 for _ in range(44)] + [[0.0] * 4 for _ in range(112)]
+    rewards += [[1.0, 1.0, 0.0, 0.0] for _ in range(44)]
+
+    adv_unbal, _ = score_offline_groups(
+        comps,
+        rewards,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        token_balance_neg_ratio=0.0,
+    )
+    adv_bal, diag_bal = score_offline_groups(
+        comps,
+        rewards,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        token_balance_neg_ratio=0.8,
+    )
+
+    def _masses(advs):
+        pos = sum(len(c) * a for cg, ag in zip(comps, advs, strict=True) for c, a in zip(cg, ag, strict=True) if a > 0)
+        neg = sum(
+            len(c) * (-a) for cg, ag in zip(comps, advs, strict=True) for c, a in zip(cg, ag, strict=True) if a < 0
+        )
+        return pos, neg
+
+    pos_u, neg_u = _masses(adv_unbal)
+    pos_b, neg_b = _masses(adv_bal)
+    assert neg_u > pos_u * 1.4  # Confirm severe net-negative imbalance before balancing!
+    assert 0.0 < diag_bal.token_balance_neg_scale < 0.7
+    assert pos_b == pytest.approx(pos_u, rel=1e-12)
+    assert neg_b == pytest.approx(0.8 * pos_b, rel=1e-9)
+
+    # All-negative split collapses negative scale safely to 0.0 (no pure unlearning).
+    bal_zero, sc_zero = apply_token_mass_balance([[-1.0, -0.5]], [["aaa", "bbb"]], max_neg_ratio=0.8)
+    assert sc_zero == 0.0
+    assert bal_zero == [[0.0, 0.0]]
+
+    # Config & presharded fail-loud guards for v3 fields.
+    with pytest.raises(ValueError, match="fork_entropy_quantile"):
+        OfflineGRPOConfig(output_dir="/tmp/t", fork_entropy_quantile=0.0, fork_entropy_boost=2.0)
+    with pytest.raises(ValueError, match="token_balance_neg_ratio"):
+        reject_presharded_pooled_advantages(
+            OfflineGRPOConfig(output_dir="/tmp/t", token_balance_neg_ratio=0.8), presharded=True
+        )
+
+
+def test_fork_entropy_credit_weights_and_negative_eos_protection_and_chunked_parity(tmp_path):
+    """Verify mean-1 fork-entropy weighting, negative-row EOS masking (keeping positive EOS and KL intact), and exact
+    forward + gradient parity between full-logits and chunked OfflineGRPOTrainer paths."""
+    ent = torch.tensor([[0.1, 0.2, 0.3, 0.4, 2.5], [1.0, 1.0, 1.0, 1.0, 1.0]])
+    mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 1, 0]])
+    w = fork_entropy_credit_weights(ent, mask, quantile=0.8, boost=2.0)
+    assert w[0, 4] > 2.5 * w[0, 0]
+    assert w[0].mean().item() == pytest.approx(1.0, abs=1e-6)
+    # Constant-entropy row stays uniform 1.0 on active positions, 0.0 on padding.
+    torch.testing.assert_close(w[1], torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0]))
+
+    # Negative EOS zeroing only drops PG on negative stop tokens while keeping KL anchor intact.
+    logps = torch.tensor([[-0.4, -0.5, -0.3], [-0.4, -0.5, -0.3]])
+    ref_logps = torch.tensor([[-0.2, -0.2, -0.2], [-0.2, -0.2, -0.2]])
+    adv = torch.tensor([1.0, -1.0])
+    pg_w = torch.tensor([[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]])
+    loss_t, vals = offline_token_objective(
+        logps,
+        logps,
+        adv,
+        policy_gradient_formulation="prob_weighted",
+        beta=0.1,
+        ref_logps=ref_logps,
+        pg_token_weights=pg_w,
+    )
+    assert vals["pg_objective"][1, 2].item() == pytest.approx(0.0)
+    assert vals["pg_objective"][0, 2].item() > 0.0
+    assert vals["kl"][1, 2].item() > 0.0
+    assert loss_t[1, 2].item() == pytest.approx(0.1 * vals["kl"][1, 2].item(), rel=1e-6)
+
+    # Full-logits vs chunked forward & gradient parity with fork entropy + negative EOS protection!
+    torch.manual_seed(7)
+    cfg = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    base_state = {k: v.clone() for k, v in Qwen2ForCausalLM(cfg).state_dict().items()}
+    batch = {
+        "prompt_input_ids": torch.tensor([[1, 4, 5], [1, 6, 7]]),
+        "prompt_attention_mask": torch.tensor([[1, 1, 1], [1, 1, 1]]),
+        "completion_input_ids": torch.tensor([[8, 9, 10, 11, 2], [12, 13, 14, 2, 0]]),
+        "completion_attention_mask": torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 1, 0]]),
+        "advantage": torch.tensor([0.8, -0.6]),
+        "group_size": torch.tensor([2, 2]),
+    }
+    ds = Dataset.from_dict({"prompt": ["p"], "completions": [["a", "b"]], "rewards": [[1.0, 0.0]]})
+
+    outputs = []
+    for chunked in (False, True):
+        model = Qwen2ForCausalLM(cfg).to(torch.float32)
+        model.load_state_dict(base_state)
+        args = OfflineGRPOConfig(
+            output_dir=str(tmp_path / f"run_{chunked}"),
+            per_device_train_batch_size=2,
+            max_prompt_length=16,
+            max_completion_length=16,
+            kl_beta=0.0,
+            use_chunked_grpo_logprobs=chunked,
+            negative_exclude_eos=True,
+            fork_entropy_quantile=0.75,
+            fork_entropy_boost=2.0,
+            min_log_prob=-1.5,
+            remove_unused_columns=False,
+        )
+        trainer = OfflineGRPOTrainer(
+            model=model,
+            args=args,
+            train_dataset=ds,
+            processing_class=_StubTokenizer(),
+            parallelism_config=ParallelismConfig(),
+        )
+        model.zero_grad(set_to_none=True)
+        loss = trainer._compute_loss_inner(model, batch)
+        loss.backward()
+        grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+        outputs.append((loss.detach(), grads))
+
+    (full_loss, full_grads), (chunk_loss, chunk_grads) = outputs
+    torch.testing.assert_close(chunk_loss, full_loss, rtol=1e-4, atol=1e-5)
+    for name, grad in full_grads.items():
+        torch.testing.assert_close(chunk_grads[name], grad, rtol=1e-4, atol=1e-4, msg=name)
 
 
 if __name__ == "__main__":

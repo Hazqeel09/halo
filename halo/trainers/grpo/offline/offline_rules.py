@@ -104,6 +104,11 @@ def reject_offline_pp_options(args, parallelism_config, peft_config, compute_met
         ),
     )
     reject_pp_peft(peft_config, explicit_param_trainer="OfflineGRPOTrainer")
+    if getattr(args, "fork_entropy_quantile", 0.0) > 0.0 or getattr(args, "negative_exclude_eos", False):
+        raise ValueError(
+            "fork_entropy_quantile and negative_exclude_eos are not supported under pipeline parallelism; "
+            "drop pipeline_parallel_size or leave both off."
+        )
     if not is_bounded_length(args.max_prompt_length) or not is_bounded_length(args.max_completion_length):
         raise ValueError(
             f"Pipeline parallelism requires bounded sequences (the P2P buffer shapes freeze on "
@@ -163,11 +168,12 @@ def reject_presharded_pooled_advantages(args, *, presharded: bool) -> None:
         getattr(args, "confounder_debias", False)
         or getattr(args, "james_stein_baseline", False)
         or getattr(args, "teacher_tiebreak_weight", 0.0) > 0.0
+        or getattr(args, "token_balance_neg_ratio", 0.0) > 0.0
     ):
         raise ValueError(
-            "confounder_debias, james_stein_baseline, and teacher_tiebreak_weight pool statistics across the whole "
-            "split, and a presharded dataset gives each rank a different shard. Load the raw dataset unsharded, or "
-            "disable split-level advantage options."
+            "confounder_debias, james_stein_baseline, teacher_tiebreak_weight, and token_balance_neg_ratio pool "
+            "statistics across the whole split, and a presharded dataset gives each rank a different shard. Load the "
+            "raw dataset unsharded, or disable split-level advantage options."
         )
 
 

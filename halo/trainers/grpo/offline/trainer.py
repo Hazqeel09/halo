@@ -44,12 +44,14 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPODataCollatorWithPadding,
     OfflineGRPOVLMDataCollatorWithPadding,
 )
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
@@ -63,6 +65,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     LOSS_TYPES,
     PG_FORMULATIONS,
     clamp_negative_advantage_logps,
+    fork_entropy_credit_weights,
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
@@ -158,6 +161,15 @@ class OfflineGRPOTrainer(
         reject_offline_cp_options(
             parallelism_config, ref_model, self._reference_mode(model, parallelism_config, peft_config)
         )
+        if (
+            parallelism_config is not None
+            and parallelism_config.is_cp_mode
+            and (getattr(args, "fork_entropy_quantile", 0.0) > 0.0 or getattr(args, "negative_exclude_eos", False))
+        ):
+            raise ValueError(
+                "fork_entropy_quantile and negative_exclude_eos are not supported under context parallelism; "
+                "drop context_parallel_size or leave both off."
+            )
         self._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
         self._configure_objective(args, require_tokenizer(processing_class))
@@ -277,6 +289,8 @@ class OfflineGRPOTrainer(
                 f"generation budget. A zero or negative constant divides the loss by zero or flips its sign."
             )
         self.beta = args.kl_beta
+        self._stop_token_ids: set[int] = set()
+        self._stop_ids_tensor: torch.Tensor | None = None
         if is_global_main_process():
             logger.info(f"Using loss type: {self.loss_type}")
             logger.info(f"Using PG formulation: {args.policy_gradient_formulation}")
@@ -309,6 +323,13 @@ class OfflineGRPOTrainer(
     def _finish_offline_init(self, train_dataset, eval_dataset) -> None:
         """Post-``Trainer`` setup, ending in the run-start reference sweep."""
         self.model.add_model_tags(self._tag_names)
+        tok = resolve_tokenizer(self.processing_class)
+        self._stop_token_ids = set(
+            resolve_eos_token_ids(
+                tok, getattr(self.model, "config", None), getattr(self.model, "generation_config", None)
+            )
+        )
+        self._stop_ids_tensor = None
         if self.ref_model is not None:
             place_and_freeze(self.ref_model, self.model)
             if not self._precompute_reference:
@@ -377,7 +398,14 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        need_entropy = float(getattr(self.args, "fork_entropy_quantile", 0.0)) > 0.0
+        if need_entropy:
+            logps, entropies = self._get_per_token_logps_and_entropies_offline(
+                model, input_ids, attention_mask, logits_to_keep, vision_inputs
+            )
+        else:
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+            entropies = None
 
         ref_logps = None
         if self.beta != 0.0:
@@ -390,8 +418,9 @@ class OfflineGRPOTrainer(
                     ref_logps = self._get_per_token_logps(
                         reference, input_ids, attention_mask, logits_to_keep, vision_inputs
                     )
+        pg_weights = self._pg_token_weights(inputs["completion_input_ids"], completion_mask, advantages, entropies)
         per_token_loss, sample_values = self._token_objective(
-            logps, advantages, ref_logps, self._live_min_log_prob
+            logps, advantages, ref_logps, self._live_min_log_prob, pg_token_weights=pg_weights
         )  # [B, T]
 
         loss = offline_loss(
@@ -474,6 +503,58 @@ class OfflineGRPOTrainer(
             )
         return selected_logps
 
+    def _get_per_token_logps_and_entropies_offline(
+        self, model, input_ids, attention_mask, logits_to_keep, vision_inputs
+    ):
+        if self._scores_full_logits:
+            logits = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                logits_to_keep=logits_to_keep + 1,
+                **vision_inputs,
+            ).logits
+            logits = logits[:, :-1, :]
+            target_ids = input_ids[:, -logits_to_keep:]
+            logits = logits[:, -logits_to_keep:]
+            selected_logps = selective_log_softmax(logits, target_ids)
+            with torch.no_grad():
+                lp_full = F.log_softmax(logits.detach().float(), dim=-1)
+                entropies = -(lp_full.exp() * lp_full).sum(dim=-1)
+            return selected_logps, entropies
+        return self._chunked_completion_logps(
+            model, input_ids, attention_mask, logits_to_keep, compute_entropy=True, vision_inputs=vision_inputs
+        )
+
+    def _pg_token_weights(
+        self,
+        completion_ids: torch.Tensor,
+        completion_mask: torch.Tensor,
+        advantages: torch.Tensor,
+        entropies: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        quantile = float(getattr(self.args, "fork_entropy_quantile", 0.0))
+        exclude_eos = bool(getattr(self.args, "negative_exclude_eos", False)) and bool(self._stop_token_ids)
+        if quantile <= 0.0 and not exclude_eos:
+            return None
+        if quantile > 0.0 and entropies is not None:
+            weights = fork_entropy_credit_weights(
+                entropies,
+                completion_mask,
+                quantile=quantile,
+                boost=float(getattr(self.args, "fork_entropy_boost", 1.0)),
+            )
+        else:
+            weights = completion_mask.to(torch.float32)
+        if exclude_eos:
+            if self._stop_ids_tensor is None or self._stop_ids_tensor.device != completion_ids.device:
+                self._stop_ids_tensor = torch.tensor(
+                    sorted(self._stop_token_ids), dtype=completion_ids.dtype, device=completion_ids.device
+                )
+            is_stop = torch.isin(completion_ids, self._stop_ids_tensor)
+            neg_stop = (advantages < 0).unsqueeze(1) & is_stop
+            weights = torch.where(neg_stop, torch.zeros_like(weights), weights)
+        return weights
+
     @property
     def _scores_full_logits(self) -> bool:
         """TRL's ``selective_log_softmax`` keeps the logits' compute dtype; the chunked kernel (always on under CP) and
@@ -486,7 +567,7 @@ class OfflineGRPOTrainer(
         wrapper ``compute_loss`` receives would pin step 0's value for the whole run."""
         return getattr(self.model, "min_log_prob", self.min_log_prob)
 
-    def _token_objective(self, logps, advantages, ref_logps, min_log_prob):
+    def _token_objective(self, logps, advantages, ref_logps, min_log_prob, *, pg_token_weights=None):
         return offline_token_objective(
             clamp_negative_advantage_logps(logps, advantages, min_log_prob),
             logps,
@@ -497,6 +578,7 @@ class OfflineGRPOTrainer(
             if ref_logps is None
             else clamp_negative_advantage_logps(ref_logps, advantages, min_log_prob),
             ref_logps_unclamped=ref_logps,
+            pg_token_weights=pg_token_weights,
         )
 
     def _record_sign_metrics(

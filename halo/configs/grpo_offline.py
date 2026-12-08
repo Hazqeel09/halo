@@ -160,6 +160,36 @@ class OfflineGRPOConfig(
             "all-fail groups without ever flipping passing rollouts below failing ones."
         },
     )
+    token_balance_neg_ratio: float = field(
+        default=0.0,
+        metadata={
+            "help": "Maximum ratio (> 0; 0 = off) of split-level negative to positive token-weighted advantage mass "
+            "(sum_{A<0} L_i |A_i| <= ratio * sum_{A>0} L_i A_i). Prevents runaway negative unlearning when hard "
+            "prompts have low pass rates and longer failing completions."
+        },
+    )
+    negative_exclude_eos: bool = field(
+        default=False,
+        metadata={
+            "help": "Zero the policy-gradient term on EOS/stop tokens for negative-advantage rows while keeping "
+            "positive-advantage updates and KL anchors intact (prevents no-stop length collapse)."
+        },
+    )
+    fork_entropy_quantile: float = field(
+        default=0.0,
+        metadata={
+            "help": "Per-completion entropy quantile in [0, 1) above which decision-fork tokens receive boosted "
+            "policy-gradient credit (mean-1 normalized per row; 0 = off)."
+        },
+    )
+    fork_entropy_boost: float = field(
+        default=1.0,
+        metadata={
+            "help": "Extra relative policy-gradient weight (>= 0) on tokens at or above fork_entropy_quantile "
+            "(e.g. 2.0 weights top-20% forks ~3x before row mean-1 normalization). Refused off its default when "
+            "fork_entropy_quantile is 0."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
@@ -204,6 +234,9 @@ class OfflineGRPOConfig(
         require_finite(owner, gt=0, confounder_ridge_alpha=self.confounder_ridge_alpha)
         require_finite(owner, ge=0, james_stein_prior_strength=self.james_stein_prior_strength)
         require_finite(owner, ge=0, le=0.20, teacher_tiebreak_weight=self.teacher_tiebreak_weight)
+        require_finite(owner, ge=0, token_balance_neg_ratio=self.token_balance_neg_ratio)
+        require_finite(owner, ge=0, lt=1, fork_entropy_quantile=self.fork_entropy_quantile)
+        require_finite(owner, ge=0, fork_entropy_boost=self.fork_entropy_boost)
         if not self.confounder_debias:
             reject_non_default_args(
                 "Offline GRPO with confounder_debias off",
@@ -216,4 +249,10 @@ class OfflineGRPOConfig(
                 "Offline GRPO with james_stein_baseline off",
                 self,
                 "james_stein_prior_strength",
+            )
+        if self.fork_entropy_quantile == 0.0:
+            reject_non_default_args(
+                "Offline GRPO with fork_entropy_quantile off",
+                self,
+                "fork_entropy_boost",
             )

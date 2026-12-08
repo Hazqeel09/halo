@@ -37,6 +37,7 @@ class DebiasDiagnostics:
     james_stein_shrinkage: float | None
     empirical_bayes_mode: str | None = None
     teacher_tiebreak_applied: bool = False
+    token_balance_neg_scale: float = 1.0
 
 
 def _completion_to_text_and_think(completion: Any) -> tuple[str, int]:
@@ -327,6 +328,53 @@ def compute_james_stein_group_advantages(
     return advs, shrinkage
 
 
+def apply_token_mass_balance(
+    advantages_by_group: Sequence[Sequence[float]],
+    completions_by_group: Sequence[Sequence[Any]],
+    *,
+    max_neg_ratio: float,
+    lengths_by_group: Sequence[Sequence[float]] | None = None,
+) -> tuple[list[list[float]], float]:
+    """Enforce split-level token-mass conservation ``sum_{A<0} L_i |A_i| <= max_neg_ratio * sum_{A>0} L_i A_i``.
+
+    Rescales negative advantages uniformly by a single global factor ``kappa in [0, 1]`` when long/frequent failing
+    completions outweigh positive token mass, preventing runaway negative unlearning while keeping ordering intact.
+    """
+    if max_neg_ratio <= 0.0:
+        return [list(map(float, g)) for g in advantages_by_group], 1.0
+    pos_mass = 0.0
+    neg_mass = 0.0
+    for g_idx, (advs, comps) in enumerate(zip(advantages_by_group, completions_by_group, strict=True)):
+        lens = lengths_by_group[g_idx] if lengths_by_group is not None else None
+        for i, (adv, comp) in enumerate(zip(advs, comps, strict=True)):
+            a = float(adv)
+            if abs(a) <= 1e-12:
+                continue
+            if lens is not None:
+                length = max(1.0, float(lens[i]))
+            else:
+                text, _ = _completion_to_text_and_think(comp)
+                length = max(1.0, float(len(text)))
+            if a > 0.0:
+                pos_mass += length * a
+            else:
+                neg_mass += length * (-a)
+
+    if neg_mass <= 1e-12:
+        scale = 1.0
+    elif pos_mass <= 1e-12:
+        scale = 0.0
+    elif neg_mass > max_neg_ratio * pos_mass:
+        scale = float((max_neg_ratio * pos_mass) / neg_mass)
+    else:
+        scale = 1.0
+
+    if scale == 1.0:
+        return [list(map(float, g)) for g in advantages_by_group], 1.0
+    balanced = [[float(a) * scale if float(a) < 0.0 else float(a) for a in g] for g in advantages_by_group]
+    return balanced, scale
+
+
 def score_offline_groups(
     completions_by_group: Sequence[Sequence[Any]],
     rewards_by_group: Sequence[Sequence[float]],
@@ -340,6 +388,7 @@ def score_offline_groups(
     james_stein_prior_strength: float = 0.0,
     teacher_scores_by_group: Sequence[Sequence[float]] | None = None,
     teacher_tiebreak_weight: float = 0.0,
+    token_balance_neg_ratio: float = 0.0,
 ) -> tuple[list[list[float]], DebiasDiagnostics]:
     """Compute split-level offline GRPO advantages with Chamberlain debiasing, teacher tie-breaking, and EB."""
     for idx, (comps, rews) in enumerate(zip(completions_by_group, rewards_by_group, strict=True)):
@@ -399,6 +448,12 @@ def score_offline_groups(
     else:
         advantages = [compute_group_advantages(g, advantage_method, best_completion_emphasis) for g in working_rewards]
 
+    neg_scale = 1.0
+    if token_balance_neg_ratio > 0.0:
+        advantages, neg_scale = apply_token_mass_balance(
+            advantages, completions_by_group, max_neg_ratio=token_balance_neg_ratio
+        )
+
     diagnostics = DebiasDiagnostics(
         n_groups=len(working_rewards),
         n_completions=sum(len(g) for g in working_rewards),
@@ -409,5 +464,6 @@ def score_offline_groups(
         james_stein_shrinkage=shrinkage,
         empirical_bayes_mode=eb_mode,
         teacher_tiebreak_applied=teacher_applied,
+        token_balance_neg_scale=neg_scale,
     )
     return advantages, diagnostics

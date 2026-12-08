@@ -381,6 +381,10 @@ Five knobs are implemented inside the mixin's own FSDP2 wrap, so `accelerate lau
 | `james_stein_baseline` | `bool` | `False` | Replaces unshrunk per-group reward means with positive-part James-Stein empirical-Bayes baselines pooled across the split, with a pooled within-group std floor. Refused with `dataset_presharded=True`. |
 | `james_stein_prior_strength` | `float` | `0.0` | Minimum empirical-Bayes prior pseudo-count `M >= 0` for group baseline shrinkage (`0` = normal James-Stein; `> 0` activates exact Beta-Binomial MoM on `[0, 1]` verifier rewards with shrinkage floor `G / (G + M)`). Refused off its default when `james_stein_baseline` is off. |
 | `teacher_tiebreak_weight` | `float` | `0.0` | Strictly outcome-dominant weight in `[0, 0.20]` for privileged-teacher process tie-breaking from column `teacher_scores` (`0` = off); ranks reasoning traces inside tied all-pass / all-fail groups without flipping outcome tiers. Refused when `teacher_scores` is absent or `dataset_presharded=True`. |
+| `token_balance_neg_ratio` | `float` | `0.0` | Split-level negative-to-positive token-weighted advantage mass cap (`sum_{A<0} L_i |A_i| <= ratio * sum_{A>0} L_i A_i`, `0` = off); prevents runaway negative unlearning on hard low-pass-rate splits with long failing completions. Refused with `dataset_presharded=True`. |
+| `negative_exclude_eos` | `bool` | `false` | Zero the policy-gradient term on EOS/stop tokens for negative-advantage rows while keeping positive-advantage updates and KL anchors intact. Refused under pipeline parallelism. |
+| `fork_entropy_quantile` | `float` | `0.0` | Per-completion entropy quantile in `[0, 1)` above which decision-fork tokens receive boosted policy-gradient credit (mean-1 normalized per row, `0` = off). Refused under CP and PP. |
+| `fork_entropy_boost` | `float` | `1.0` | Extra relative policy-gradient weight (`>= 0`) on tokens at or above `fork_entropy_quantile` before row mean-1 normalization. Refused off its default when `fork_entropy_quantile` is `0`. |
 
 ## SMPOConfig
 

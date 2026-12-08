@@ -259,10 +259,12 @@ def tokenize_offline_splits(
     def tokenize_split(dataset, split: str):
         num_groups_in = len(dataset)
         teacher_tiebreak_weight = float(getattr(args, "teacher_tiebreak_weight", 0.0))
+        token_balance_neg_ratio = float(getattr(args, "token_balance_neg_ratio", 0.0))
         use_split_scoring = (
             getattr(args, "confounder_debias", False)
             or getattr(args, "james_stein_baseline", False)
             or teacher_tiebreak_weight > 0.0
+            or token_balance_neg_ratio > 0.0
         )
         if use_split_scoring and num_groups_in > 0:
             raw_completions = dataset["completions"]
@@ -296,6 +298,7 @@ def tokenize_offline_splits(
                     james_stein_prior_strength=float(getattr(args, "james_stein_prior_strength", 0.0)),
                     teacher_scores_by_group=active_teacher,
                     teacher_tiebreak_weight=teacher_tiebreak_weight,
+                    token_balance_neg_ratio=token_balance_neg_ratio,
                 )
                 for idx, adv in zip(kept_indices, scored, strict=True):
                     advantages_by_group[idx] = adv
@@ -305,7 +308,7 @@ def tokenize_offline_splits(
                         f"within_dof={diag.within_dof}, var_removed={diag.variance_removed_fraction:.4f}, "
                         f"tier_gap={diag.outcome_tier_gap}, eb_mode={diag.empirical_bayes_mode}, "
                         f"js_shrinkage={diag.james_stein_shrinkage}, teacher_tiebreak={diag.teacher_tiebreak_applied}, "
-                        f"betas={diag.confounder_betas}"
+                        f"neg_tok_scale={diag.token_balance_neg_scale:.4f}, betas={diag.confounder_betas}"
                     )
             dataset = dataset.add_column(_PRECOMPUTED_ADVANTAGES_COLUMN, advantages_by_group)
         tokenized = coordinated_map(
