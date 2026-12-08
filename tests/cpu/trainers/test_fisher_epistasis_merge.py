@@ -20,6 +20,8 @@ from scripts.ft_meta.fisher_epistasis_merge import (
     fisher_pareto_merge_lora,
     walsh_hadamard_epistasis,
 )
+from scripts.ft_meta.fork_tree_rollouts import build_counterfactual_fork_group, select_peak_entropy_forks
+from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
 
 
 def test_walsh_hadamard_epistasis_recovers_exact_main_effects_and_synergy():
@@ -178,6 +180,68 @@ def test_frontier_science_crawler_parsers_extract_clean_verifiable_items():
     assert len(phys_items) == 1
     assert phys_items[0]["answer"] == "9.90"
     assert "9.90" not in phys_items[0]["problem"]
+
+
+def test_holdout_guard_enforces_query_budget_and_ebh_fdr_control(tmp_path):
+    """HoldoutGuard tracks sealed evaluations in an append-only ledger, applies e-BH at alpha / max_queries,
+    and refuses further queries once the sealed budget is exhausted."""
+    ebh = e_bh_discoveries({"math": 150.0, "code": 50.0, "mmlu": 1.1}, alpha=0.05)
+    assert set(ebh["discoveries"]) == {"math", "code"}
+    assert ebh["n_discoveries"] == 2
+
+    ledger = tmp_path / "sealed_ledger.jsonl"
+    guard = HoldoutGuard(ledger, max_sealed_queries=2, alpha=0.05)
+    base = [1] * 60 + [0] * 40
+    win = [1] * 59 + [0] * 1 + [1] * 22 + [0] * 18
+    e1 = guard.record_sealed_comparison(
+        candidate_name="forktree_v3", baseline_name="base", benchmark_outcomes={"math": (win, base)}
+    )
+    assert e1["query_index"] == 1
+    assert e1["query_alpha"] == pytest.approx(0.025)
+    assert "math" in e1["e_bh"]["discoveries"]
+    assert guard.queries_used == 1
+
+    guard.record_sealed_comparison(
+        candidate_name="forktree_v3", baseline_name="stock_grpo", benchmark_outcomes={"math": (win, base)}
+    )
+    assert guard.queries_used == 2
+    with pytest.raises(RuntimeError, match="HoldoutGuard budget exhausted"):
+        guard.record_sealed_comparison(
+            candidate_name="third_peek", baseline_name="base", benchmark_outcomes={"math": (win, base)}
+        )
+
+
+def test_causal_fork_vine_peak_selection_and_counterfactual_group_builder():
+    """Peak-entropy fork selector respects [min_frac, max_frac] and min_gap; counterfactual builder keeps mixed
+    branches directly, pairs all-pass rescues with original failures, and drops unrescued 0-pass forks."""
+    ents = [0.1] * 100
+    ents[2] = 9.9  # Too early (< 10%), must be ignored
+    ents[95] = 9.9  # Too late (> 80%), must be ignored
+    ents[30] = 3.5
+    ents[35] = 3.4  # Within min_gap=24 of 30, must be suppressed
+    ents[65] = 2.8
+    assert select_peak_entropy_forks(ents, max_forks=2, min_frac=0.10, max_frac=0.80, min_gap=24) == [30, 65]
+
+    msgs = [{"role": "assistant", "content": f"ans {k}"} for k in range(4)]
+    fails = [{"role": "assistant", "content": f"fail {k}"} for k in range(4)]
+
+    # 0/4 branches flipped -> None
+    assert (
+        build_counterfactual_fork_group(
+            "p", msgs, [0.0, 0.0, 0.0, 0.0], fails, domain="math", fork_index=30, fork_entropy=3.5
+        )
+        is None
+    )
+    # 2/4 mixed -> direct counterfactual contrast group
+    grp_mix = build_counterfactual_fork_group(
+        "p", msgs, [1.0, 0.0, 1.0, 0.0], fails, domain="math", fork_index=30, fork_entropy=3.5
+    )
+    assert grp_mix is not None and grp_mix["rewards"] == [1.0, 0.0, 1.0, 0.0] and grp_mix["fork_flip_rate"] == 0.5
+    # 4/4 all branches flipped -> paired 2 shortest passes + 2 original failures
+    grp_all = build_counterfactual_fork_group(
+        "p", msgs, [1.0, 1.0, 1.0, 1.0], fails, domain="math", fork_index=30, fork_entropy=3.5
+    )
+    assert grp_all is not None and grp_all["rewards"] == [1.0, 1.0, 0.0, 0.0]
 
 
 if __name__ == "__main__":

@@ -1,0 +1,114 @@
+#!/usr/bin/env python
+"""Error-budgeted HoldoutGuard and e-BH multi-benchmark certification ledger (inspired by arah.eval.evalues).
+
+Tracks every sealed evaluation query against a fixed family-wise/FDR alpha budget using anytime-valid predictable
+GRAPA e-values, exact two-sided McNemar tests, and 10,000-resample paired bootstrap 95% confidence intervals."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from scripts.ft_meta.eval_glimmer_suite import certify_paired
+
+
+def e_bh_discoveries(e_values: Mapping[str, float], *, alpha: float = 0.05) -> dict[str, Any]:
+    """Benjamini-Hochberg for e-values (Wang & Ramdas, 2022): valid under arbitrary dependence across benchmarks.
+
+    Sorts ``K`` e-values descending ``e_(1) >= ... >= e_(K)`` and finds the largest ``k`` with
+    ``e_(k) >= K / (alpha * k)``. Returns rejected benchmark names and threshold diagnostics.
+    """
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
+    if not e_values:
+        return {"alpha": alpha, "n_tests": 0, "discoveries": [], "thresholds": {}}
+    ordered = sorted(((k, float(v)) for k, v in e_values.items()), key=lambda kv: kv[1], reverse=True)
+    m = len(ordered)
+    k_star = 0
+    thresholds: dict[str, float] = {}
+    for rank, (name, val) in enumerate(ordered, start=1):
+        thr = float(m) / (alpha * float(rank))
+        thresholds[name] = round(thr, 4)
+        if val >= thr:
+            k_star = rank
+    discoveries = [name for name, _ in ordered[:k_star]]
+    return {
+        "alpha": alpha,
+        "n_tests": m,
+        "n_discoveries": k_star,
+        "discoveries": discoveries,
+        "thresholds": thresholds,
+    }
+
+
+class HoldoutGuard:
+    """Append-only sealed evaluation ledger enforcing a strict maximum query budget and e-BH FDR control."""
+
+    def __init__(self, ledger_path: str | Path, *, max_sealed_queries: int = 4, alpha: float = 0.05) -> None:
+        if max_sealed_queries < 1:
+            raise ValueError(f"max_sealed_queries must be >= 1, got {max_sealed_queries}")
+        self.ledger_path = Path(ledger_path)
+        self.max_sealed_queries = int(max_sealed_queries)
+        self.alpha = float(alpha)
+
+    def _read_entries(self) -> list[dict[str, Any]]:
+        if not self.ledger_path.exists():
+            return []
+        return [json.loads(ln) for ln in self.ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    @property
+    def queries_used(self) -> int:
+        return len(self._read_entries())
+
+    def record_sealed_comparison(
+        self,
+        *,
+        candidate_name: str,
+        baseline_name: str,
+        benchmark_outcomes: Mapping[str, tuple[Sequence[int], Sequence[int]]],
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Certify ``candidate_name`` vs ``baseline_name`` across sealed benchmarks and append to the ledger.
+
+        Raises ``RuntimeError`` if the sealed query budget has already been exhausted (prevents silent p-hacking).
+        """
+        prior = self._read_entries()
+        if len(prior) >= self.max_sealed_queries:
+            raise RuntimeError(
+                f"HoldoutGuard budget exhausted ({len(prior)}/{self.max_sealed_queries} sealed queries used at "
+                f"{self.ledger_path}). Refusing further sealed peeking."
+            )
+        per_bench: dict[str, dict[str, Any]] = {}
+        e_vals: dict[str, float] = {}
+        pooled_a: list[int] = []
+        pooled_b: list[int] = []
+        for bench, (out_a, out_b) in sorted(benchmark_outcomes.items()):
+            cert = certify_paired(list(out_a), list(out_b), seed=seed)
+            per_bench[bench] = cert
+            e_vals[bench] = float(cert["grapa_e_value"])
+            pooled_a.extend(int(x) for x in out_a)
+            pooled_b.extend(int(x) for x in out_b)
+
+        # Spend Bonferroni share alpha / max_sealed_queries so family-wise/FDR control holds across all sealed queries.
+        query_alpha = self.alpha / float(self.max_sealed_queries)
+        ebh = e_bh_discoveries(e_vals, alpha=query_alpha)
+        pooled = certify_paired(pooled_a, pooled_b, seed=seed) if pooled_a else None
+
+        entry = {
+            "query_index": len(prior) + 1,
+            "max_sealed_queries": self.max_sealed_queries,
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "candidate": candidate_name,
+            "baseline": baseline_name,
+            "query_alpha": query_alpha,
+            "per_benchmark": per_bench,
+            "pooled_all": pooled,
+            "e_bh": ebh,
+        }
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.ledger_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return entry
