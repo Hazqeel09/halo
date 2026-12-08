@@ -1,6 +1,6 @@
-# Offline EB-CGRPO (LoRA) — Muse Glimmer 30B with pooled within-prompt Chamberlain confounder debiasing, strict
-# outcome dominance on discrete verifier tiers, and positive-part James-Stein empirical-Bayes baselines.
-# Fits on one GPU with room for 60 GB of bf16 weights (RTX PRO 6000 96 GB / B200 / B300).
+# Offline ForkTree-EB-GRPO (LoRA) — Muse Glimmer 30B with split-level Chamberlain confounder debiasing,
+# Beta-Binomial Empirical Bayes baselines, token-mass conservation, negative EOS protection, 80/20 fork-token
+# entropy credit assignment, and zero-VRAM PEFT KL anchor. Fits on one GPU (RTX PRO 6000 96 GB / B200 / B300).
 # On SM120 (RTX PRO 6000), pass --attn_implementation=sdpa.
 # Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py <this config>
 
@@ -11,8 +11,9 @@ use_liger_kernel: false               # the family's Liger spec fuses only the l
 
 # --- Dataset ---
 dataset:
-- path/to/gsm8k_muse_glimmer_offline_grpo.jsonl
-test_size: 0.05
+- path/to/fork_tree_offline_grpo.jsonl
+reasoning_effort_field: reasoning_effort
+test_size: 0.04
 
 # --- LoRA ---
 use_peft: true
@@ -20,12 +21,19 @@ lora_r: 32
 lora_alpha: 64
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
-# --- Offline EB-CGRPO Hyperparameters ---
+# --- Offline ForkTree-EB-GRPO Hyperparameters ---
 loss_type: dapo
 initial_min_log_prob: -0.5
+min_log_prob: -1.5
+kl_beta: 0.02
 use_chunked_grpo_logprobs: true
 confounder_debias: true
 james_stein_baseline: true
+james_stein_prior_strength: 1.0
+token_balance_neg_ratio: 0.8
+negative_exclude_eos: true
+fork_entropy_quantile: 0.8
+fork_entropy_boost: 2.0
 
 # --- Training ---
 per_device_train_batch_size: 1
@@ -35,14 +43,14 @@ gradient_accumulation_steps: 8
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
-learning_rate: 5.0e-05
+learning_rate: 3.0e-05
 weight_decay: 0.01
 lr_scheduler_type: cosine
 warmup_steps: 10
 
 # --- Sequence Lengths ---
-max_prompt_length: 512
-max_completion_length: 2048
+max_prompt_length: 768
+max_completion_length: 1024
 
 # --- Output ---
 output_dir: checkpoints/offline-grpo-muse-glimmer-30b-eb-cgrpo-lora

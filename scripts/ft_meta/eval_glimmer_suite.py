@@ -7,11 +7,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -163,6 +165,69 @@ def distinct_n(token_lists: list[list[int]], n: int = 4) -> float:
     return float(len(uniq) / total) if total > 0 else 0.0
 
 
+def select_mmlu_nonstem(rows: list[dict[str, Any]], limit: int = 128) -> list[dict[str, Any]]:
+    """Deterministic round-robin stratified sample across all non-STEM MMLU-Pro categories."""
+    excluded = {"math", "physics", "biology", "chemistry", "computer science"}
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        cat = str(row.get("category", "")).strip().lower()
+        if cat not in excluded:
+            by_cat.setdefault(cat, []).append(row)
+    cats = sorted(by_cat)
+    selected: list[dict[str, Any]] = []
+    idx = 0
+    while len(selected) < limit and cats:
+        progressed = False
+        for cat in cats:
+            bucket = by_cat[cat]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
+
+
+def _vllm_complete_batch(
+    vllm_url: str,
+    model_name: str,
+    prompts: list[str],
+    *,
+    max_new: int,
+    do_sample: bool,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    seed: int = 42,
+    stop_ids: list[int] | None = None,
+) -> list[str]:
+    """Query an OpenAI-compatible vLLM ``/v1/completions`` endpoint using pure stdlib HTTP."""
+    endpoint = vllm_url.rstrip("/") + "/v1/completions"
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "prompt": prompts,
+        "max_tokens": max_new,
+        "temperature": temperature if do_sample else 0.0,
+        "top_p": top_p if do_sample else 1.0,
+        "seed": seed,
+        "skip_special_tokens": False,
+    }
+    if stop_ids:
+        payload["stop_token_ids"] = stop_ids
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    choices = sorted(data["choices"], key=lambda c: int(c.get("index", 0)))
+    return [str(c.get("text", "")) for c in choices]
+
+
 def certify_paired(outcomes_a: list[int], outcomes_b: list[int], *, seed: int = 42) -> dict[str, Any]:
     """Exact paired certification of candidate A vs baseline B: exact two-sided McNemar p-value,
     10,000-resample paired bootstrap 95% CI, and anytime-valid predictable GRAPA e-value."""
@@ -234,7 +299,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mmlu_limit", type=int, default=128)
     p.add_argument("--pass_k", type=int, default=4)
     p.add_argument("--multi_math_limit", type=int, default=100)
+    p.add_argument("--seed", type=int, default=None, help="Optional single seed (overrides --seeds).")
     p.add_argument("--seeds", default="42,137,2026")
+    p.add_argument("--vllm_url", default=os.environ.get("VLLM_SERVER_URL"), help="Optional vLLM base URL.")
+    p.add_argument("--vllm_model", default=None, help="Served model/LoRA name when using --vllm_url.")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--output_json", default=None)
     p.add_argument("--compare_baseline", default=None, help="Baseline JSON report for paired certification.")
@@ -308,24 +376,77 @@ def main(argv: list[str] | None = None) -> int:
             reasoning_effort=effort,
         )
 
-    model = AutoModelForImageTextToText.from_pretrained(
-        args.model_name_or_path,
-        revision=args.model_revision,
-        dtype=torch.bfloat16,
-        attn_implementation=args.attn_implementation,
-        device_map="cuda:0",
-    ).eval()
-    if args.adapter_path:
-        model = PeftModel.from_pretrained(model, args.adapter_path).eval()
+    vllm_url = args.vllm_url
+    vllm_model = args.vllm_model or args.adapter_path or args.model_name_or_path
+    model = None
+    if not vllm_url:
+        model = AutoModelForImageTextToText.from_pretrained(
+            args.model_name_or_path,
+            revision=args.model_revision,
+            dtype=torch.bfloat16,
+            attn_implementation=args.attn_implementation,
+            device_map="cuda:0",
+        ).eval()
+        if args.adapter_path:
+            model = PeftModel.from_pretrained(model, args.adapter_path).eval()
 
     benchmarks = {b.strip() for b in args.benchmarks.split(",") if b.strip()}
-    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    seeds = (
+        (int(args.seed),)
+        if args.seed is not None
+        else tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    )
     report: dict[str, Any] = {
         "model": args.model_name_or_path,
         "revision": args.model_revision,
         "adapter_path": args.adapter_path,
+        "vllm_url": vllm_url,
         "seeds": list(seeds),
     }
+
+    def _generate_batch(
+        batch_txt: list[str],
+        *,
+        max_length: int,
+        max_new: int,
+        do_sample: bool,
+        seed: int = 42,
+    ) -> tuple[list[str], list[list[int]]]:
+        if vllm_url:
+            texts = _vllm_complete_batch(
+                vllm_url,
+                vllm_model,
+                batch_txt,
+                max_new=max_new,
+                do_sample=do_sample,
+                seed=seed,
+                stop_ids=stop_ids,
+            )
+            tok_lists = [tokenizer.encode(t, add_special_tokens=False) for t in texts]
+            return texts, tok_lists
+        assert model is not None
+        enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=max_length).to(
+            "cuda:0"
+        )
+        in_len = enc["input_ids"].shape[1]
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": max_new,
+            "do_sample": do_sample,
+            "eos_token_id": stop_ids,
+            "pad_token_id": tokenizer.pad_token_id,
+        }
+        if do_sample:
+            gen_kwargs["temperature"] = 0.7
+            gen_kwargs["top_p"] = 0.95
+        with torch.inference_mode():
+            gen = model.generate(**enc, **gen_kwargs)
+        texts = []
+        tok_lists = []
+        for j in range(len(batch_txt)):
+            out_ids = _trim(gen[j, in_len:])
+            tok_lists.append(out_ids.tolist())
+            texts.append(tokenizer.decode(out_ids, skip_special_tokens=False))
+        return texts, tok_lists
 
     def _eval_math_greedy(items: list[dict[str, Any]], *, effort: str, max_new: int) -> dict[str, Any]:
         prompts = [
@@ -340,20 +461,9 @@ def main(argv: list[str] | None = None) -> int:
         tok_lens: list[int] = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=768).to("cuda:0")
-            in_len = enc["input_ids"].shape[1]
-            with torch.inference_mode():
-                gen = model.generate(
-                    **enc,
-                    max_new_tokens=max_new,
-                    do_sample=False,
-                    eos_token_id=stop_ids,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-            for j in range(len(batch_txt)):
-                out_ids = _trim(gen[j, in_len:])
-                tok_lens.append(int(out_ids.numel()))
-                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+            raws, tids = _generate_batch(batch_txt, max_length=768, max_new=max_new, do_sample=False)
+            for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
+                tok_lens.append(len(out_toks))
                 reasoning, content = parse_muse_generation(raw_sp)
                 pred = extract_boxed(content) or extract_boxed(reasoning)
                 outcomes.append(1 if math_equal(pred, items[start + j]["answer"]) else 0)
@@ -386,25 +496,10 @@ def main(argv: list[str] | None = None) -> int:
             hits = [[0] * args.pass_k for _ in range(len(items))]
             for start in range(0, len(flat_txt), args.batch_size):
                 batch_txt = flat_txt[start : start + args.batch_size]
-                enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=768).to(
-                    "cuda:0"
-                )
-                in_len = enc["input_ids"].shape[1]
-                with torch.inference_mode():
-                    gen = model.generate(
-                        **enc,
-                        max_new_tokens=max_new,
-                        do_sample=True,
-                        temperature=0.7,
-                        top_p=0.95,
-                        eos_token_id=stop_ids,
-                        pad_token_id=tokenizer.pad_token_id,
-                    )
-                for j in range(len(batch_txt)):
-                    out_ids = _trim(gen[j, in_len:])
+                raws, tids = _generate_batch(batch_txt, max_length=768, max_new=max_new, do_sample=True, seed=seed)
+                for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
                     if s_idx == 0:
-                        all_tok_lists.append(out_ids.tolist())
-                    raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+                        all_tok_lists.append(out_toks)
                     reasoning, content = parse_muse_generation(raw_sp)
                     pred = extract_boxed(content) or extract_boxed(reasoning)
                     gidx = start + j
@@ -461,21 +556,8 @@ def main(argv: list[str] | None = None) -> int:
         outcomes = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(
-                "cuda:0"
-            )
-            in_len = enc["input_ids"].shape[1]
-            with torch.inference_mode():
-                gen = model.generate(
-                    **enc,
-                    max_new_tokens=1024,
-                    do_sample=False,
-                    eos_token_id=stop_ids,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-            for j in range(len(batch_txt)):
-                out_ids = _trim(gen[j, in_len:])
-                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+            raws, _tids = _generate_batch(batch_txt, max_length=2048, max_new=1024, do_sample=False)
+            for j, raw_sp in enumerate(raws):
                 reasoning, content = parse_muse_generation(raw_sp)
                 pred = extract_mcq_letter(content, reasoning)
                 outcomes.append(1 if pred == str(items[start + j]["answer"]).strip().upper() else 0)
@@ -501,19 +583,8 @@ def main(argv: list[str] | None = None) -> int:
         outcomes: list[int] = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=640).to("cuda:0")
-            in_len = enc["input_ids"].shape[1]
-            with torch.inference_mode():
-                gen = model.generate(
-                    **enc,
-                    max_new_tokens=512,
-                    do_sample=False,
-                    eos_token_id=stop_ids,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-            for j in range(len(batch_txt)):
-                out_ids = _trim(gen[j, in_len:])
-                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+            raws, _tids = _generate_batch(batch_txt, max_length=640, max_new=512, do_sample=False)
+            for j, raw_sp in enumerate(raws):
                 _r, content = parse_muse_generation(raw_sp)
                 code = extract_python_code(content)
                 row = items[start + j]
@@ -530,8 +601,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if "mmlu_pro" in benchmarks:
         ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
-        excluded = {"math", "physics", "biology", "chemistry", "computer science"}
-        items = [row for row in ds if str(row.get("category", "")).lower() not in excluded][: args.mmlu_limit]
+        items = select_mmlu_nonstem(list(ds), limit=args.mmlu_limit)
         letters = "ABCDEFGHIJ"
         prompts = [
             _render(
@@ -546,19 +616,8 @@ def main(argv: list[str] | None = None) -> int:
         outcomes = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=768).to("cuda:0")
-            in_len = enc["input_ids"].shape[1]
-            with torch.inference_mode():
-                gen = model.generate(
-                    **enc,
-                    max_new_tokens=512,
-                    do_sample=False,
-                    eos_token_id=stop_ids,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-            for j in range(len(batch_txt)):
-                out_ids = _trim(gen[j, in_len:])
-                raw_sp = tokenizer.decode(out_ids, skip_special_tokens=False)
+            raws, _tids = _generate_batch(batch_txt, max_length=1024, max_new=512, do_sample=False)
+            for j, raw_sp in enumerate(raws):
                 reasoning, content = parse_muse_generation(raw_sp)
                 pred = extract_mcq_letter(content, reasoning)
                 outcomes.append(1 if pred == str(items[start + j]["answer"]).strip().upper() else 0)
