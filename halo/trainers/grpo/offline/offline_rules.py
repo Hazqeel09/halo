@@ -190,12 +190,13 @@ def reject_presharded_pooled_advantages(args, *, presharded: bool) -> None:
         getattr(args, "confounder_debias", False)
         or getattr(args, "james_stein_baseline", False)
         or getattr(args, "teacher_tiebreak_weight", 0.0) > 0.0
+        or getattr(args, "concise_pass_weight", 0.0) > 0.0
         or getattr(args, "token_balance_neg_ratio", 0.0) > 0.0
     ):
         raise ValueError(
-            "confounder_debias, james_stein_baseline, teacher_tiebreak_weight, and token_balance_neg_ratio pool "
-            "statistics across the whole split, and a presharded dataset gives each rank a different shard. Load the "
-            "raw dataset unsharded, or disable split-level advantage options."
+            "confounder_debias, james_stein_baseline, teacher_tiebreak_weight, concise_pass_weight, and "
+            "token_balance_neg_ratio pool statistics across the whole split, and a presharded dataset gives each "
+            "rank a different shard. Load the raw dataset unsharded, or disable split-level advantage options."
         )
 
 

@@ -1,0 +1,71 @@
+# Concise-EB-CGRPO (v6.0) — Muse-Glimmer-30B pure on-policy multi-effort multi-domain RLVR LoRA on 1x B200.
+# Zero off-policy SFT: preserves Meta's native low/medium reasoning calibration while combining non-negative
+# Chamberlain confounder debiasing, outcome-dominant difficulty-adaptive conciseness credit, Beta-Binomial
+# empirical-Bayes baselines, exact post-tokenization mass balancing, EOS protection, and fork-entropy credit.
+# Build prompts: python scripts/ft_meta/build_v5_rlvr_prompts.py
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+
+# --- Dataset ---
+dataset:
+- /mnt/halo/v6/rlvr_data/v6_onpolicy_curated_clean.jsonl
+reasoning_effort_field: reasoning_effort
+test_size: 0.04
+
+# --- Concise-EB-CGRPO Objective ---
+advantage_method: z_norm
+policy_gradient_formulation: reinforce
+min_log_prob: -4.0
+kl_beta: 0.04
+confounder_debias: true
+concise_pass_weight: 0.15
+james_stein_baseline: true
+james_stein_prior_strength: 1.0
+token_balance_neg_ratio: 0.65
+negative_exclude_eos: true
+fork_entropy_quantile: 0.80
+fork_entropy_boost: 1.5
+use_chunked_grpo_logprobs: true
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: .*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))
+
+# --- Training (1.0 Single Epoch, Trust-Region Anchored) ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+num_train_epochs: 1.0
+max_prompt_length: 1024
+max_completion_length: 1536
+
+# --- Output & Logging ---
+output_dir: checkpoints/v6-concise-eb-cgrpo-muse-glimmer-30b
+save_strategy: epoch
+eval_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- Chat Template ---
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true

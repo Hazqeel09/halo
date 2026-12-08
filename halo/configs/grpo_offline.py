@@ -160,6 +160,14 @@ class OfflineGRPOConfig(
             "all-fail groups without ever flipping passing rollouts below failing ones."
         },
     )
+    concise_pass_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Strictly outcome-dominant difficulty-adaptive conciseness weight in [0, 0.20] (0 = off). "
+            "Within each prompt's passing completions (>= 2 passes), prefers shorter correct traces without "
+            "ever penalizing single-pass breakthroughs, rewarding short failures, or flipping pass below fail."
+        },
+    )
     token_balance_neg_ratio: float = field(
         default=0.0,
         metadata={
@@ -234,6 +242,13 @@ class OfflineGRPOConfig(
         require_finite(owner, gt=0, confounder_ridge_alpha=self.confounder_ridge_alpha)
         require_finite(owner, ge=0, james_stein_prior_strength=self.james_stein_prior_strength)
         require_finite(owner, ge=0, le=0.20, teacher_tiebreak_weight=self.teacher_tiebreak_weight)
+        require_finite(owner, ge=0, le=0.20, concise_pass_weight=self.concise_pass_weight)
+        if self.teacher_tiebreak_weight + self.concise_pass_weight > 0.20 + 1e-12:
+            raise ValueError(
+                f"teacher_tiebreak_weight ({self.teacher_tiebreak_weight}) + concise_pass_weight "
+                f"({self.concise_pass_weight}) exceeds 0.20: combined non-outcome tie-break adjustments must stay "
+                f"within 0.20 * tier_gap to guarantee strict outcome dominance alongside Chamberlain debiasing."
+            )
         require_finite(owner, ge=0, token_balance_neg_ratio=self.token_balance_neg_ratio)
         require_finite(owner, ge=0, lt=1, fork_entropy_quantile=self.fork_entropy_quantile)
         require_finite(owner, ge=0, fork_entropy_boost=self.fork_entropy_boost)

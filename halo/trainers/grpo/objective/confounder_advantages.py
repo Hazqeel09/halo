@@ -37,6 +37,7 @@ class DebiasDiagnostics:
     james_stein_shrinkage: float | None
     empirical_bayes_mode: str | None = None
     teacher_tiebreak_applied: bool = False
+    concise_pass_applied: bool = False
     token_balance_neg_scale: float = 1.0
 
 
@@ -167,6 +168,9 @@ def debias_group_rewards(
     )
     tier_gap = _detect_outcome_tier_gap(rewards_by_group) if outcome_dominant else None
     bound = (_OUTCOME_DOMINANCE_FRACTION * tier_gap) if tier_gap is not None else None
+    # On discrete/tiered verifiable RLVR, truncation & overthinking make failing rollouts longer (beta < 0).
+    # Subtracting negative beta would add +|beta| * z and perversely reward verbosity/repetition; clamp to >= 0.
+    effective_beta = np.maximum(beta, 0.0) if (outcome_dominant and tier_gap is not None) else beta
 
     cleaned: list[list[float]] = []
     for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
@@ -175,13 +179,73 @@ def debias_group_rewards(
             cleaned.append(r_arr.tolist())
             continue
         z_tilde = z_mat - np.mean(z_mat, axis=0, keepdims=True)
-        delta = -(z_tilde @ beta)
+        delta = -(z_tilde @ effective_beta)
         if bound is not None and bound > 0.0:
             # Smoothly bound per-completion adjustment strictly inside (-0.25*gap, +0.25*gap) so a higher-tier
             # (passing) rollout can never fall below a lower-tier (failing) rollout.
             delta = bound * np.tanh(delta / bound)
         cleaned.append((r_arr + delta).tolist())
     return cleaned, beta, within_dof, var_removed, tier_gap
+
+
+def apply_concise_pass_preference(
+    rewards_by_group: Sequence[Sequence[float]],
+    completions_by_group: Sequence[Sequence[Any]],
+    raw_rewards_by_group: Sequence[Sequence[float]],
+    *,
+    weight: float,
+    outcome_dominant: bool = True,
+    tier_gap: float | None = None,
+) -> list[list[float]]:
+    """Add strictly outcome-dominant, difficulty-adaptive conciseness credit strictly inside each prompt's passing tier.
+
+    Standardizes log completion length solely across the passing completions of each prompt (requiring >= 2 passes),
+    so hard prompts with 1 passing breakthrough keep full credit, failing rollouts never receive a shortness bonus,
+    and passing completions strictly dominate failing ones."""
+    if weight <= 0.0:
+        return [list(map(float, g)) for g in rewards_by_group]
+    flat_raw = [float(r) for g in raw_rewards_by_group for r in g]
+    if not flat_raw:
+        return [list(map(float, g)) for g in rewards_by_group]
+    global_max = max(flat_raw)
+    global_min = min(flat_raw)
+    if global_max <= global_min + 1e-9:
+        return [list(map(float, g)) for g in rewards_by_group]
+    effective_gap = (
+        tier_gap
+        if tier_gap is not None
+        else (_detect_outcome_tier_gap(raw_rewards_by_group) if outcome_dominant else None)
+    )
+    if effective_gap is not None:
+        scale = float(weight) * effective_gap
+        pass_threshold = global_max - 0.5 * effective_gap
+    else:
+        variances = [float(np.var(g, ddof=1)) for g in raw_rewards_by_group if len(g) >= 2]
+        pooled_std = math.sqrt(max(float(np.mean(variances)), 0.0)) if variances else 1.0
+        scale = float(weight) * max(pooled_std, 1e-3)
+        pass_threshold = global_max - 1e-6
+
+    out: list[list[float]] = []
+    for rewards, comps, raw_g in zip(rewards_by_group, completions_by_group, raw_rewards_by_group, strict=True):
+        r_arr = np.asarray(rewards, dtype=np.float64)
+        pass_idx = [i for i, rv in enumerate(raw_g) if float(rv) >= pass_threshold]
+        if len(pass_idx) < 2:
+            out.append(r_arr.tolist())
+            continue
+        log_lens = np.asarray(
+            [math.log1p(len(_completion_to_text_and_think(comps[i])[0])) for i in pass_idx], dtype=np.float64
+        )
+        std_l = float(np.std(log_lens))
+        if std_l <= 1e-9:
+            out.append(r_arr.tolist())
+            continue
+        u = (log_lens - float(np.mean(log_lens))) / std_l
+        delta = -scale * np.tanh(u)
+        updated = r_arr.copy()
+        for pos, i in enumerate(pass_idx):
+            updated[i] += float(delta[pos])
+        out.append(updated.tolist())
+    return out
 
 
 def apply_teacher_tiebreak(
@@ -388,6 +452,7 @@ def score_offline_groups(
     james_stein_prior_strength: float = 0.0,
     teacher_scores_by_group: Sequence[Sequence[float]] | None = None,
     teacher_tiebreak_weight: float = 0.0,
+    concise_pass_weight: float = 0.0,
     token_balance_neg_ratio: float = 0.0,
 ) -> tuple[list[list[float]], DebiasDiagnostics]:
     """Compute split-level offline GRPO advantages with Chamberlain debiasing, teacher tie-breaking, and EB."""
@@ -436,6 +501,20 @@ def score_offline_groups(
             tier_gap = raw_tier_gap
         teacher_applied = True
 
+    concise_applied = False
+    if concise_pass_weight > 0.0:
+        working_rewards = apply_concise_pass_preference(
+            working_rewards,
+            completions_by_group,
+            raw_rewards,
+            weight=concise_pass_weight,
+            outcome_dominant=confounder_outcome_dominant,
+            tier_gap=raw_tier_gap,
+        )
+        if tier_gap is None:
+            tier_gap = raw_tier_gap
+        concise_applied = True
+
     shrinkage: float | None = None
     eb_mode: str | None = None
     if james_stein_baseline:
@@ -464,6 +543,7 @@ def score_offline_groups(
         james_stein_shrinkage=shrinkage,
         empirical_bayes_mode=eb_mode,
         teacher_tiebreak_applied=teacher_applied,
+        concise_pass_applied=concise_applied,
         token_balance_neg_scale=neg_scale,
     )
     return advantages, diagnostics

@@ -10,10 +10,14 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
 from halo.trainers.grpo.objective.confounder_advantages import (
+    apply_concise_pass_preference,
     apply_token_mass_balance,
     compute_empirical_bayes_group_advantages,
+    debias_group_rewards,
+    extract_completion_confounders,
     score_offline_groups,
 )
 from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights
@@ -446,6 +450,70 @@ def test_math_equal_physics_and_neginf_entropy_regressions() -> None:
     assert row["reasoning_effort"] == "low"
     assert row["messages"][1]["reasoning_content"] == "2+2=4"
     assert row["messages"][1]["content"] == "\\boxed{4}"
+
+
+def test_invariant_10_rlvr_truncation_never_rewards_bloat_and_concise_pass_dominates():
+    """Property I10 (regression for v5 negative-beta Chamberlain inversion): when failing RLVR rollouts truncate and
+    are longer than passing rollouts (beta_log_len < 0), outcome-dominant debiasing MUST NOT reward longer passes,
+    and concise_pass_weight strictly prefers concise passes inside mixed & all-pass groups without flipping outcomes."""
+    # Real-world RLVR truncation regime: failing rollouts are 500 words (truncated), passes are 20 or 120 words
+    comps: list[list[str]] = []
+    rews: list[list[float]] = []
+    for g in range(20):
+        concise_pass = f"Clean {g} " + " ".join(f"p{i}" for i in range(20))
+        bloated_pass = f"Ramble {g} " + " ".join(f"r{i}" for i in range(140))
+        long_fail_1 = f"TruncA {g} " + " ".join(f"f{i}" for i in range(420))
+        long_fail_2 = f"TruncB {g} " + " ".join(f"q{i}" for i in range(520))
+        comps.append([concise_pass, bloated_pass, long_fail_1, long_fail_2])
+        rews.append([1.0, 1.0, 0.0, 0.0])
+    # Also include an all-pass group and an all-fail group
+    comps.append(["short ok " + "a " * 15, "medium ok " + "b " * 60, "long ok " + "c " * 200, "huge ok " + "d " * 350])
+    rews.append([1.0, 1.0, 1.0, 1.0])
+    comps.append(["short bad", "long bad " + "x " * 300, "med bad " + "y " * 80, "huge bad " + "z " * 400])
+    rews.append([0.0, 0.0, 0.0, 0.0])
+
+    z_by_g = extract_completion_confounders(comps)
+    cleaned, raw_beta, _, _, tier_gap = debias_group_rewards(rews, z_by_g, ridge_alpha=1.0, outcome_dominant=True)
+    assert tier_gap == pytest.approx(1.0)
+    assert raw_beta[0] < -0.1  # Confirmed negative empirical length correlation!
+    # Regression guard: bloated_pass MUST NOT beat concise_pass when beta_log_len < 0!
+    for g in range(20):
+        assert cleaned[g][0] >= cleaned[g][1] - 1e-12
+        assert min(cleaned[g][0], cleaned[g][1]) > max(cleaned[g][2], cleaned[g][3]) + 0.45
+
+    # Now enable concise_pass_weight=0.15 alongside full EB-CGRPO
+    advs, diag = score_offline_groups(
+        comps,
+        rews,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        concise_pass_weight=0.15,
+        token_balance_neg_ratio=0.65,
+    )
+    assert diag.concise_pass_applied is True
+    for g in range(20):
+        assert advs[g][0] > advs[g][1], f"Concise pass must strictly beat bloated pass in group {g}: {advs[g]}"
+        assert min(advs[g][0], advs[g][1]) > max(advs[g][2], advs[g][3])
+    # All-pass group: strictly decreasing advantage with length
+    assert advs[20][0] > advs[20][1] > advs[20][2] > advs[20][3]
+    # All-fail group: apply_concise_pass_preference leaves failing rewards bit-for-bit untouched (zero short-fail bonus!)
+    concise_only = apply_concise_pass_preference(
+        cleaned, comps, rews, weight=0.15, outcome_dominant=True, tier_gap=1.0
+    )
+    assert max(advs[21]) < 0.0
+    assert concise_only[21] == cleaned[21]
+    assert concise_only[20][0] > concise_only[20][1] > concise_only[20][2] > concise_only[20][3]
+
+    # Config validation: combined teacher + concise weight > 0.20 must be refused
+    with pytest.raises(ValueError, match="exceeds 0.20"):
+        OfflineGRPOConfig(output_dir="/tmp/t", teacher_tiebreak_weight=0.15, concise_pass_weight=0.10)
+    with pytest.raises(ValueError, match="concise_pass_weight"):
+        OfflineGRPOConfig(output_dir="/tmp/t", concise_pass_weight=0.25)
 
 
 if __name__ == "__main__":
