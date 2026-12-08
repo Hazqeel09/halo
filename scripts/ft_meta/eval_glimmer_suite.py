@@ -169,9 +169,12 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
             if rel_tol > 1e-6:
                 val_p = complex(sp.N(_to_expr(cp)))
                 val_g = complex(sp.N(_to_expr(cg)))
-                if abs(val_p.imag) < 1e-9 and abs(val_g.imag) < 1e-9:
-                    if abs(val_p.real - val_g.real) <= rel_tol * max(1.0, abs(val_g.real)):
-                        return True
+                if (
+                    abs(val_p.imag) < 1e-9
+                    and abs(val_g.imag) < 1e-9
+                    and abs(val_p.real - val_g.real) <= rel_tol * max(1.0, abs(val_g.real))
+                ):
+                    return True
         except Exception:
             pass
     return False

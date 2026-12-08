@@ -414,7 +414,9 @@ def test_math_equal_physics_and_neginf_entropy_regressions() -> None:
     assert not math_equal("x = 2, y = 3", "3")
 
     # Safe Shannon entropy on -inf-masked logits (e.g. top_p=0.95) never produces NaN
-    logits = torch.tensor([[2.0, 1.0, float("-inf"), float("-inf")], [0.0, float("-inf"), float("-inf"), float("-inf")]])
+    logits = torch.tensor(
+        [[2.0, 1.0, float("-inf"), float("-inf")], [0.0, float("-inf"), float("-inf"), float("-inf")]]
+    )
     lp = torch.log_softmax(logits, dim=-1)
     p = lp.exp()
     ent = -torch.where(p > 0, p * lp, torch.zeros_like(lp)).sum(dim=-1)
