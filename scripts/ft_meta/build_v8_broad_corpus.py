@@ -1060,6 +1060,271 @@ def generate_ifeval_longform_stress_tasks(
     return rows
 
 
+def generate_ifeval_diverse_longform_train_tasks(
+    n_items: int,
+    *,
+    topics: list[str] | None = None,
+    seed: int = 2026149,
+) -> list[dict[str, Any]]:
+    """Generate diverse, naturally phrased long-form & bidirectional instruction-following training tasks with
+    varied personas/genres so zero 5-gram boilerplate overlaps with eval stress sets or google/IFEval."""
+    rng = random.Random(seed)
+    topic_pool = list(topics) if topics else list(_DEFAULT_TOPICS)
+    genres = (
+        "monograph chapter",
+        "field practitioner memo",
+        "graduate seminar lecture note",
+        "peer-review commentary",
+        "operations whitepaper",
+        "historical case chronicle",
+        "policy briefing dossier",
+        "research lab handbook entry",
+        "system architecture postmortem",
+        "onboarding tutorial article",
+    )
+    audiences = (
+        "new doctoral fellows",
+        "municipal infrastructure planners",
+        "reliability engineers",
+        "interdisciplinary committee reviewers",
+        "senior systems architects",
+        "regulatory auditors",
+    )
+    closers = (
+        "Review logged for archival signoff.",
+        "Assessment ready for committee circulation.",
+        "Field dossier closed.",
+        "Findings recorded for quarterly audit.",
+    )
+    keywords_pool = (
+        "framework",
+        "bottleneck",
+        "governance",
+        "scalability",
+        "telemetry",
+        "durability",
+        "precision",
+        "methodology",
+        "workflow",
+        "verification",
+        "mitigation",
+        "adaptation",
+    )
+    forb_pool = ("really", "totally", "literally", "clearly", "certainly", "easy", "simple", "huge")
+    letters_pool = ("a", "d", "e", "h", "i", "o", "u", "g")
+    rows: list[dict[str, Any]] = []
+    for i in range(n_items):
+        topic = topic_pool[i % len(topic_pool)]
+        genre = genres[(i + rng.randint(0, 3)) % len(genres)]
+        aud = audiences[(i + rng.randint(0, 2)) % len(audiences)]
+        variant = i % 12
+        if variant == 0:
+            min_w = rng.choice([280, 340, 410, 470, 530])
+            forb = [forb_pool[i % len(forb_pool)], forb_pool[(i + 2) % len(forb_pool)]]
+            ids = ["length_constraints:number_words", "detectable_format:title", "keywords:forbidden_words"]
+            kws = [{"num_words": min_w, "relation": "at least"}, {}, {"forbidden_words": forb}]
+            prompt = (
+                f"Prepare a {genre} aimed at {aud} examining {topic}. "
+                f"Open with a heading enclosed inside <<...>>, expand your discussion to {min_w} or more words, "
+                f"and completely omit '{forb[0]}' and '{forb[1]}'."
+            )
+        elif variant == 1:
+            min_s = rng.choice([15, 19, 23, 27])
+            min_h = rng.choice([4, 5, 6, 7])
+            ids = ["length_constraints:number_sentences", "detectable_format:number_highlighted_sections"]
+            kws = [{"num_sentences": min_s, "relation": "at least"}, {"num_highlights": min_h}]
+            prompt = (
+                f"Compose a {genre} for {aud} unpacking {topic}. "
+                f"Make sure your writeup reaches {min_s} sentences minimum while emphasizing {min_h} or more "
+                f"important phrases wrapped in *italics* or **bold**."
+            )
+        elif variant == 2:
+            min_w = rng.choice([270, 330, 390, 450])
+            ch = letters_pool[i % len(letters_pool)]
+            min_ch = rng.choice([24, 30, 38, 45])
+            ids = ["length_constraints:number_words", "keywords:letter_frequency", "punctuation:no_comma"]
+            kws = [
+                {"num_words": min_w, "relation": "at least"},
+                {"letter": ch, "let_frequency": min_ch, "let_relation": "at least"},
+                {},
+            ]
+            prompt = (
+                f"Author a {genre} for {aud} covering {topic} without placing even one comma anywhere. "
+                f"Ensure the total word count hits {min_w} words minimum and the character '{ch}' occurs "
+                f"{min_ch} or more times."
+            )
+        elif variant == 3:
+            kw = keywords_pool[i % len(keywords_pool)]
+            freq = rng.choice([4, 5, 6, 7])
+            min_w = rng.choice([290, 350, 430, 490])
+            ids = ["keywords:frequency", "length_constraints:number_words", "detectable_content:postscript"]
+            kws = [
+                {"keyword": kw, "frequency": freq, "relation": "at least"},
+                {"num_words": min_w, "relation": "at least"},
+                {"postscript_marker": "P.S."},
+            ]
+            prompt = (
+                f"As a {genre} addressed to {aud}, evaluate {topic} in depth ({min_w}+ words). "
+                f"Weave the term '{kw}' in {freq} or more times, and append a closing P.S. remark at the bottom."
+            )
+        elif variant == 4:
+            n_sec = rng.choice([3, 4, 5])
+            min_s = rng.choice([16, 20, 24])
+            min_h = rng.choice([5, 6, 8])
+            ids = [
+                "detectable_format:multiple_sections",
+                "length_constraints:number_sentences",
+                "detectable_format:number_highlighted_sections",
+            ]
+            kws = [
+                {"section_spliter": "SECTION", "num_sections": n_sec},
+                {"num_sentences": min_s, "relation": "at least"},
+                {"num_highlights": min_h},
+            ]
+            prompt = (
+                f"Structure a {genre} for {aud} investigating {topic} using headers SECTION 1 up to SECTION {n_sec}. "
+                f"Deliver {min_s} sentences minimum across the text and call out {min_h}+ key expressions in *stars*."
+            )
+        elif variant == 5:
+            n_par = rng.choice([3, 4, 5])
+            min_w = rng.choice([310, 370, 440, 510])
+            closer = closers[i % len(closers)]
+            ids = [
+                "length_constraints:number_paragraphs",
+                "length_constraints:number_words",
+                "startend:end_checker",
+            ]
+            kws = [
+                {"num_paragraphs": n_par},
+                {"num_words": min_w, "relation": "at least"},
+                {"end_phrase": closer},
+            ]
+            prompt = (
+                f"Draft a {genre} for {aud} on {topic} divided into precisely {n_par} blocks delimited by '***'. "
+                f"Expand to {min_w} words or more, terminating verbatim with: {closer}"
+            )
+        elif variant == 6:
+            n_bul = rng.choice([5, 6, 7, 8])
+            min_w = rng.choice([250, 310, 370])
+            kw1 = keywords_pool[i % len(keywords_pool)]
+            kw2 = keywords_pool[(i + 4) % len(keywords_pool)]
+            ids = [
+                "detectable_format:number_bullet_lists",
+                "length_constraints:number_words",
+                "keywords:existence",
+            ]
+            kws = [
+                {"num_bullets": n_bul},
+                {"num_words": min_w, "relation": "at least"},
+                {"keywords": [kw1, kw2]},
+            ]
+            prompt = (
+                f"Compile a {genre} for {aud} regarding {topic} formatted strictly as {n_bul} itemized '- ' bullets. "
+                f"Your list must span {min_w} or more words altogether and mention both '{kw1}' and '{kw2}'."
+            )
+        elif variant == 7:
+            ch = letters_pool[(i + 3) % len(letters_pool)]
+            min_ch = rng.choice([25, 34, 42])
+            n_ph = rng.choice([4, 5, 6])
+            min_s = rng.choice([14, 18, 22])
+            ids = [
+                "keywords:letter_frequency",
+                "detectable_content:number_placeholders",
+                "length_constraints:number_sentences",
+            ]
+            kws = [
+                {"letter": ch, "let_frequency": min_ch, "let_relation": "at least"},
+                {"num_placeholders": n_ph},
+                {"num_sentences": min_s, "relation": "at least"},
+            ]
+            prompt = (
+                f"Create a fill-in {genre} for {aud} addressing {topic}. "
+                f"Embed {n_ph} or more square-bracketed slots like [lead_name] or [site_id], "
+                f"provide {min_s}+ complete sentences, and use the letter '{ch}' no fewer than {min_ch} times."
+            )
+        elif variant == 8:
+            min_cap = rng.choice([12, 16, 20, 24])
+            min_w = rng.choice([240, 300, 370])
+            ids = [
+                "change_case:capital_word_frequency",
+                "length_constraints:number_words",
+                "detectable_format:title",
+            ]
+            kws = [
+                {"capital_frequency": min_cap, "capital_relation": "at least"},
+                {"num_words": min_w, "relation": "at least"},
+                {},
+            ]
+            prompt = (
+                f"Issue a {genre} to {aud} evaluating {topic}. Start with a <<headline>>, "
+                f"reach {min_w}+ words total, and capitalize {min_cap} or more full words in ALL CAPS for emphasis."
+            )
+        elif variant == 9:
+            n_par = rng.choice([3, 4])
+            nth = rng.choice([2, n_par])
+            lead = keywords_pool[i % len(keywords_pool)].capitalize()
+            min_w = rng.choice([260, 330, 410])
+            ids = ["length_constraints:nth_paragraph_first_word", "length_constraints:number_words"]
+            kws = [
+                {"num_paragraphs": n_par, "nth_paragraph": nth, "first_word": lead},
+                {"num_words": min_w, "relation": "at least"},
+            ]
+            prompt = (
+                f"Compose a {genre} for {aud} exploring {topic} across exactly {n_par} blank-line-separated paragraphs "
+                f"totaling {min_w}+ words, beginning paragraph #{nth} with the word '{lead}'."
+            )
+        elif variant == 10:
+            min_w = rng.choice([300, 360, 430])
+            kw = keywords_pool[(i + 2) % len(keywords_pool)]
+            freq = rng.choice([3, 4, 5])
+            ids = ["combination:two_responses", "length_constraints:number_words", "keywords:frequency"]
+            kws = [
+                {},
+                {"num_words": min_w, "relation": "at least"},
+                {"keyword": kw, "frequency": freq, "relation": "at least"},
+            ]
+            prompt = (
+                f"Contrast two competing viewpoints in a {genre} for {aud} about {topic}, split by '******'. "
+                f"Together both halves must surpass {min_w} words and feature '{kw}' {freq} or more times."
+            )
+        else:
+            max_w = rng.choice([80, 95, 115, 135])
+            min_s = rng.choice([5, 6, 7])
+            forb = [forb_pool[i % len(forb_pool)]]
+            ids = [
+                "length_constraints:number_words",
+                "length_constraints:number_sentences",
+                "keywords:forbidden_words",
+            ]
+            kws = [
+                {"num_words": max_w, "relation": "less than"},
+                {"num_sentences": min_s, "relation": "at least"},
+                {"forbidden_words": forb},
+            ]
+            prompt = (
+                f"Deliver a crisp {genre} for {aud} on {topic} staying strictly under {max_w} words "
+                f"yet spanning {min_s} or more sentences, completely avoiding '{forb[0]}'."
+            )
+
+        unknown = [iid for iid in ids if iid not in SUPPORTED_IFEVAL_IDS]
+        if unknown:
+            raise AssertionError(f"Generated unsupported IFEval instruction IDs: {unknown}")
+        rows.append(
+            {
+                "id": f"ifeval_div_{seed}_{i}",
+                "domain": "v14_ifeval_longform",
+                "split_group": f"ifeval_div_topic:{i % len(topic_pool)}",
+                "effort": "medium",
+                "verifier": "ifeval_official",
+                "problem": prompt,
+                "answer": json.dumps({"instruction_id_list": ids, "kwargs": kws}, sort_keys=True),
+                "source": "v14_stream_a_diverse_longform",
+                "published_date": "2026-12-10",
+            }
+        )
+    return rows
+
+
 def verify_ifeval_with_diagnostic(content: str, spec_json: str) -> tuple[float, str]:
     """Verify official Google IFEval constraints + zero boxed/ATEM leak, returning violated IDs for Fork-SDPO."""
     if not content or not content.strip():
