@@ -807,7 +807,7 @@ def generate_full_ifeval_25_tasks(
     return rows
 
 
-# Backward-compatible alias for earlier scripts/tests.
+# Backward-compatible alias for earlier scripts and tests.
 generate_full_ifeval_21_tasks = generate_full_ifeval_25_tasks
 
 
