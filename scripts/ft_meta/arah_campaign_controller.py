@@ -7,13 +7,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-DEFAULT_ARAH_SRC = Path("/home/hazq/Documents/arah/src")
+
+def _discover_default_arah_src() -> Path:
+    if os.environ.get("ARAH_SRC"):
+        return Path(os.environ["ARAH_SRC"])
+    here = Path(__file__).resolve()
+    for depth in (3, 4):
+        if depth < len(here.parents):
+            cand = here.parents[depth] / "arah/src"
+            if cand.exists():
+                return cand
+    return here.parents[2].parent / "arah/src"
+
+
+DEFAULT_ARAH_SRC = _discover_default_arah_src()
 
 
 def ensure_arah_importable(arah_src: Path = DEFAULT_ARAH_SRC) -> Any:

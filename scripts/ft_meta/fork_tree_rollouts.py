@@ -193,7 +193,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model_revision", default=DEFAULT_MODEL_REV)
     p.add_argument("--chat_template", default=DEFAULT_TEMPLATE)
     p.add_argument("--attn_implementation", default="sdpa")
-    p.add_argument("--output_dir", default="/mnt/halo/v3/fork_tree_data")
+    p.add_argument("--output_dir", default="data/v3_fork_tree_data")
     p.add_argument("--crawled_jsonl", default=None)
     p.add_argument("--n_openr1_math", type=int, default=320)
     p.add_argument("--n_theoremqa", type=int, default=160)

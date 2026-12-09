@@ -76,8 +76,8 @@ def make_glimmer_row(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Build zero-contamination Effort-Calibrated RFT dataset for Muse-Glimmer.")
-    p.add_argument("--crawled_jsonl", default="/mnt/halo/v3/crawled/frontier_science_1528_clean.jsonl")
-    p.add_argument("--output_dir", default="/mnt/halo/v4/rft_data")
+    p.add_argument("--crawled_jsonl", default="data/frontier_science_1528_clean.jsonl")
+    p.add_argument("--output_dir", default="data/v4_rft_data")
     p.add_argument("--n_science_med", type=int, default=1100)
     p.add_argument("--n_science_low", type=int, default=300)
     p.add_argument("--n_math_low", type=int, default=750)

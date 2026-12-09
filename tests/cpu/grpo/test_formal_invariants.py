@@ -75,6 +75,7 @@ from scripts.ft_meta.eval_frontier_2026_vllm import (
 )
 from scripts.ft_meta.eval_frontier_2026_vllm import (
     match_theoremqa_bool,
+    prepend_missing_prompt_imports,
     stratified_round_robin,
 )
 from scripts.ft_meta.eval_glimmer_suite import (
@@ -2697,6 +2698,25 @@ def test_invariant_41_clean_checkout_eval_and_reproduce_contracts(tmp_path):
         stage_configs=[tmp_path / "s1_grpo.yaml", tmp_path / "s2_sdpo.yaml"],
     )
     assert len(plan) == 3 and plan[0]["dataset"] == "Hazqeel09/stage1" and plan[1]["kind"] == "self_distill"
+
+
+def test_invariant_42_prompt_import_preservation_and_portable_scripts():
+    """Property I42 (regression for HumanEval+/BigCodeBench missing header imports & hardcoded local paths):
+    prepend_missing_prompt_imports preserves prompt-supplied typing/stdlib imports without redefining the model's
+    entry_point, and scripts/ft_meta/ contains zero hardcoded machine-local user or cloud-volume paths."""
+    prompt_hdr = "from typing import List\nimport itertools\n\ndef has_close(xs: List[float]) -> bool:\n    pass\n"
+    model_code = "def has_close(xs: List[float]) -> bool:\n    return len(list(itertools.combinations(xs, 2))) > 0\n"
+    merged = prepend_missing_prompt_imports(model_code, prompt_hdr, "has_close")
+    assert "from typing import List" in merged and "import itertools" in merged
+    assert merged.count("def has_close") == 1
+    # Body-only completion still receives full prompt_hdr
+    body_only = "    return True\n"
+    assert prepend_missing_prompt_imports(body_only, prompt_hdr, "has_close").startswith("from typing import List")
+    # Zero hardcoded machine/volume paths anywhere under scripts/ft_meta/
+    ft_dir = Path(__file__).resolve().parents[3] / "scripts/ft_meta"
+    for py_f in sorted(ft_dir.glob("*.py")):
+        txt = py_f.read_text(encoding="utf-8")
+        assert "/mnt/halo" not in txt and "/home/hazq" not in txt, f"Hardcoded local path in {py_f.name}"
 
 
 if __name__ == "__main__":

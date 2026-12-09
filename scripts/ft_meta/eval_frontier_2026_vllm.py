@@ -149,6 +149,20 @@ def match_theoremqa_bool(pred: str | None, gold: str) -> bool:
     return p == g
 
 
+def prepend_missing_prompt_imports(code: str, prompt_prefix: str, entry_point: str) -> str:
+    """Preserve prompt-provided imports/header without overwriting a model's own ``def <entry_point>`` definition."""
+    if not prompt_prefix:
+        return code
+    if entry_point and f"def {entry_point}" not in code:
+        return prompt_prefix + "\n" + code
+    import_lines: list[str] = []
+    for ln in prompt_prefix.splitlines():
+        stripped = ln.strip()
+        if stripped.startswith(("import ", "from ")) and stripped not in code:
+            import_lines.append(ln)
+    return ("\n".join(import_lines) + "\n" + code) if import_lines else code
+
+
 def _score_hep(args: tuple[str, str, str, str]) -> int:
     content, prompt_prefix, test_block, entry_point = args
     if not content.strip():
@@ -156,8 +170,7 @@ def _score_hep(args: tuple[str, str, str, str]) -> int:
     code = extract_python_code(content)
     if not code.strip():
         return 0
-    if entry_point and f"def {entry_point}" not in code and prompt_prefix:
-        code = prompt_prefix + "\n" + code
+    code = prepend_missing_prompt_imports(code, prompt_prefix, entry_point)
     return 1 if run_python_script(f"{code}\n\n{test_block}\n\ncheck({entry_point})\n", timeout_sec=5.0) else 0
 
 
@@ -179,8 +192,7 @@ def _score_bcb(args: tuple[str, str, str, str]) -> int:
     code = extract_python_code(content)
     if not code.strip():
         return 0
-    if entry_point and f"def {entry_point}" not in code and code_prompt:
-        code = code_prompt + "\n" + code
+    code = prepend_missing_prompt_imports(code, code_prompt, entry_point)
     script = f"{code}\n\n{test_block}\n\nif __name__ == '__main__':\n    unittest.main(verbosity=0)\n"
     return 1 if run_python_script(script, timeout_sec=10.0) else 0
 
