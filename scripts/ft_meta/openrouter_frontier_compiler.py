@@ -208,30 +208,49 @@ def chat_complete_cached(
     max_tokens: int = 512,
     temperature: float = 0.0,
     estimated_cost_usd: float = 0.005,
+    reasoning_enabled: bool = False,
+    response_format: dict[str, Any] | None = None,
 ) -> str:
     """Execute one budget-gated, SHA-256 disk-cached OpenRouter chat completion."""
     req_sig = hashlib.sha256(
         json.dumps(
-            {"model": model, "messages": messages, "max_tokens": max_tokens, "t": temperature}, sort_keys=True
+            {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "t": temperature,
+                "reasoning": bool(reasoning_enabled),
+                "rf": response_format,
+            },
+            sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()[:28]
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         cp = cache_dir / f"{req_sig}.json"
         if cp.exists():
-            cached = json.loads(cp.read_text(encoding="utf-8"))
-            ledger.record(task=task, model=model, cost_usd=0.0, cached=True)
-            return str(cached.get("content") or "")
+            try:
+                cached = json.loads(cp.read_text(encoding="utf-8"))
+                cached_content = str(cached.get("content") or "")
+            except (OSError, json.JSONDecodeError):
+                cached_content = ""
+            # Never serve a poisoned empty cache entry; treat as a miss and refetch cleanly.
+            if cached_content.strip():
+                ledger.record(task=task, model=model, cost_usd=0.0, cached=True)
+                return cached_content
     if not ledger.can_spend(estimated_cost_usd):
         raise RuntimeError(
             f"OpenRouter budget cap reached ({ledger.spent_usd:.4f}/{ledger.max_usd:.4f} USD); refusing further spend."
         )
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "max_tokens": int(max_tokens),
         "temperature": float(temperature),
+        "reasoning": {"enabled": bool(reasoning_enabled)},
     }
+    if response_format is not None:
+        body["response_format"] = response_format
     resp = _http_json(f"{OPENROUTER_API_BASE}/chat/completions", api_key=api_key, payload=body)
     content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     usage = resp.get("usage") or {}
@@ -239,11 +258,13 @@ def chat_complete_cached(
     c_tok = int(usage.get("completion_tokens") or 0)
     cost = float(usage.get("cost") or ((p_tok * 0.5 + c_tok * 2.0) / 1e6))
     ledger.record(task=task, model=model, cost_usd=cost, prompt_tokens=p_tok, completion_tokens=c_tok, cached=False)
-    if cache_dir is not None:
+    if cache_dir is not None and content.strip():
         cp = cache_dir / f"{req_sig}.json"
-        cp.write_text(
+        tmp = cp.with_suffix(f".{threading.get_ident()}.tmp")
+        tmp.write_text(
             json.dumps({"model": model, "task": task, "content": content}, ensure_ascii=False), encoding="utf-8"
         )
+        os.replace(tmp, cp)
     return content
 
 
@@ -268,14 +289,20 @@ def validate_compiled_verifier_item(
     if verifier == "python_exec":
         ref_code = str(item.get("reference_code") or "").strip()
         tests = list(item.get("tests") or [])
-        if not ref_code or len(tests) < 2:
-            return False, "rejected: python_exec requires reference_code and >= 2 tests"
+        if not ref_code or len(tests) < 3:
+            return False, "rejected: python_exec requires reference_code and >= 3 tests"
+        fn_match = re.search(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", ref_code, flags=re.MULTILINE)
+        if fn_match is None or fn_match.group(1) not in problem:
+            return False, "rejected: python_exec problem must explicitly specify the tested function name"
         if not run_python_script(f"{ref_code}\n\n" + "\n".join(str(t) for t in tests) + "\n", timeout_sec=3.0):
             return False, "rejected: reference_code failed its own unit tests"
     elif verifier == "math_symbolic":
         ans = str(item.get("answer") or "").strip()
-        if not ans or len(ans) > 64 or "=" in ans or len(ans.split()) > 4:
+        if not ans or len(ans) > 64 or "=" in ans or len(ans.split()) > 3:
             return False, f"rejected: non-canonical verbose/equation math answer {ans[:40]!r}"
+        # Reject trailing unit strings (e.g. '4.27 kJ/s', '2.5 m/s^2') that cause math_equal false negatives!
+        if re.search(r"[\d\)\]]\s+[A-Za-z%/µ°Ω]+", ans):
+            return False, f"rejected: math answer contains trailing units ({ans[:40]!r}); units belong in problem text"
     else:
         return False, f"rejected: unsupported compiled verifier {verifier!r}"
     return True, "ok"
@@ -304,9 +331,10 @@ def compile_textbook_rl_item(
                 "quantitative or Python algorithmic problem grounded strictly in the provided source excerpt. "
                 "Return ONLY JSON with keys: problem (str), verifier ('math_symbolic'|'python_exec'), answer (str), "
                 "reference_code (str, for python_exec else ''), tests (list[str] of >=3 adversarial assert statements "
-                "for python_exec else []). For math_symbolic, ask for ONE scalar numerical or closed-form expression "
-                "(e.g. magnitude, ratio, count, energy) and set answer strictly to the bare scalar/expression only "
-                "(e.g. '2.236 N', '3/4', '42') — never an equation with '=' or prose. Never include chain-of-thought."
+                "for python_exec else []). For math_symbolic, specify any required units explicitly in the problem text "
+                "(e.g. 'in kJ/s') and set answer strictly to the UNIT-FREE bare scalar or symbolic expression only "
+                "(e.g. '4.27', '3/4', 'pi^2/6', '42') — never include units, '=' or prose. For python_exec, state the "
+                "exact Python function signature `def <name>(...)` in problem so tests match it. Never output CoT."
             ),
         },
         {"role": "user", "content": f"Source URL: {source_url}\nExcerpt:\n{raw_markdown[:6000]}"},
@@ -318,8 +346,10 @@ def compile_textbook_rl_item(
         ledger=ledger,
         task="compile_textbook_rl",
         cache_dir=cache_dir,
-        max_tokens=768,
+        max_tokens=1024,
         temperature=0.0,
+        reasoning_enabled=False,
+        response_format={"type": "json_object"},
     )
     parsed = _extract_json_object(raw)
     if parsed is None:
@@ -436,8 +466,11 @@ def compile_multi_items_from_doc(
                 'grounded strictly in the provided excerpt. Return ONLY JSON: {"items": [ ... ]}, where each item '
                 "has keys: problem (str), verifier ('math_symbolic'|'python_exec'), answer (str), reference_code (str, "
                 "for python_exec else ''), tests (list[str] of >=3 adversarial assert statements for python_exec else "
-                "[]). For math_symbolic, ask for ONE scalar numerical or closed-form expression and set answer strictly "
-                "to the bare scalar/expression only (e.g. '2.236 N', '3/4', '42') — never '=' or prose. Never output CoT."
+                "[]). For math_symbolic, state any required units explicitly in the problem text (e.g. 'in kJ/s', "
+                "'in percent') and set answer strictly to the UNIT-FREE bare scalar or exact symbolic expression ONLY "
+                "(e.g. '4.27', '3/4', 'pi^2/6', '42') — NEVER include units, '=' or prose in answer. For python_exec, "
+                "state the exact Python function signature `def <name>(...)` verbatim in problem so tests call it. "
+                "Never reference 'problem 1' or external figures. Never output CoT."
             ),
         },
         {"role": "user", "content": f"Source URL: {source_url}\nExcerpt:\n{raw_markdown[:8000]}"},
@@ -449,8 +482,10 @@ def compile_multi_items_from_doc(
         ledger=ledger,
         task="compile_multi_rl",
         cache_dir=cache_dir,
-        max_tokens=1536,
+        max_tokens=2048,
         temperature=0.0,
+        reasoning_enabled=False,
+        response_format={"type": "json_object"},
     )
     return parse_multi_compiled_items(
         raw,
@@ -478,7 +513,7 @@ def parse_compiled_atem_tool_dag(
         return None
     prob = str(obj.get("problem") or "").strip()
     calls = obj.get("expected_calls")
-    if not prob or not isinstance(calls, list) or not (1 <= len(calls) <= 5):
+    if not prob or not isinstance(calls, list) or not (2 <= len(calls) <= 4):
         return None
     if not is_text_self_contained(prob):
         return None
@@ -488,10 +523,22 @@ def parse_compiled_atem_tool_dag(
     for c in calls:
         if not isinstance(c, dict) or not str(c.get("name") or "").strip():
             return None
+        cname = str(c["name"]).strip()
+        if cname not in prob:
+            return None
         req = c.get("required")
         if not isinstance(req, dict) or not req:
             return None
-        norm_calls.append({"name": str(c["name"]).strip(), "required": dict(req)})
+        clean_req: dict[str, Any] = {}
+        for rk, rv in req.items():
+            # Reject long query blobs / multi-line strings / nested JSON objects that cause exact-match false negatives
+            if isinstance(rv, (dict, list)) or rv is None:
+                return None
+            sv = str(rv)
+            if not sv.strip() or len(sv) > 48 or "\n" in sv or "{" in sv or "}" in sv:
+                return None
+            clean_req[str(rk).strip()] = rv
+        norm_calls.append({"name": cname, "required": clean_req})
     item = {
         "domain": domain,
         "effort": "medium" if len(norm_calls) >= 2 else "low",
@@ -532,10 +579,12 @@ def compile_atem_tool_dag_from_doc(
                 "You compile real API / MCP documentation into ONE challenging, deterministic 2-to-4-step tool-calling "
                 "task using Muse <atem:function_calls> XML format with an explicit recoverable error scenario (HTTP 429 "
                 "Retry-After backoff, cursor pagination, idempotency 409 conflict, or ETag 412 precondition failure). "
-                "CRITICAL: Do NOT dictate the exact tool names or parameter key-value pairs verbatim in the user request; "
-                "provide the API schema reference + realistic user objective + prior error response so the model must "
-                "DEDUCE the exact sequence of 2-4 tool calls and parameter values from the spec and context. Return ONLY "
-                'JSON: {"problem": str, "expected_calls": [{"name": str, "required": {param: expected_scalar}}, ...]}. '
+                "CRITICAL: In `problem`, provide the concise Available Tools schema (exact tool names + parameter names "
+                "and types) + a realistic user objective + prior HTTP/API error payload so the model must DEDUCE the "
+                "exact sequence of 2-4 calls and parameter values without being told which calls to run verbatim. Every "
+                "value in `required` MUST be a short atomic scalar (ID, cursor, enum, number, or bool, <= 40 chars, NO "
+                "GraphQL/SQL query strings or nested JSON objects). Return ONLY JSON: "
+                '{"problem": str, "expected_calls": [{"name": str, "required": {param: atomic_scalar}}, ...]}. '
                 "Never output chain-of-thought."
             ),
         },
@@ -548,8 +597,10 @@ def compile_atem_tool_dag_from_doc(
         ledger=ledger,
         task="compile_atem_dag",
         cache_dir=cache_dir,
-        max_tokens=1024,
+        max_tokens=1280,
         temperature=0.0,
+        reasoning_enabled=False,
+        response_format={"type": "json_object"},
     )
     return parse_compiled_atem_tool_dag(
         raw,
@@ -595,8 +646,9 @@ def mine_atomic_sdpo_hint(
         ledger=ledger,
         task="mine_sdpo_hint",
         cache_dir=cache_dir,
-        max_tokens=96,
+        max_tokens=128,
         temperature=0.0,
+        reasoning_enabled=False,
     )
     return sanitize_atomic_sdpo_hint(raw, max_words=MAX_SDPO_HINT_WORDS)
 
@@ -632,8 +684,10 @@ def layer5_semantic_paraphrase_audit(
         ledger=ledger,
         task="layer5_semantic_audit",
         cache_dir=cache_dir,
-        max_tokens=128,
+        max_tokens=160,
         temperature=0.0,
+        reasoning_enabled=False,
+        response_format={"type": "json_object"},
     )
     parsed = _extract_json_object(raw) or {
         "same_problem": True,

@@ -11,6 +11,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+import scripts.ft_meta.openrouter_frontier_compiler as ofc
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.trainers.distillation.divergences import fork_shield_weights
 from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
@@ -1299,20 +1300,28 @@ def test_invariant_19_openrouter_budget_compiler_and_whitecircle_policy_gate_the
     aud = ContaminationAuditor([("HumanEval:test", "def has_close_elements(numbers: list[float], threshold: float):")])
     ok_code, _ = validate_compiled_verifier_item(
         {
-            "problem": "Write a pure Python function returning the greatest common divisor of two positive integers.",
+            "problem": "Write a pure Python function `def my_gcd(a, b)` returning the greatest common divisor of two positive integers.",
             "verifier": "python_exec",
             "reference_code": "def my_gcd(a, b):\n    while b: a, b = b, a % b\n    return a",
-            "tests": ["assert my_gcd(12, 18) == 6", "assert my_gcd(7, 13) == 1"],
+            "tests": [
+                "assert my_gcd(12, 18) == 6",
+                "assert my_gcd(7, 13) == 1",
+                "assert my_gcd(100, 25) == 25",
+            ],
         },
         auditor=aud,
     )
     assert ok_code is True
     bad_code, reason_bad = validate_compiled_verifier_item(
         {
-            "problem": "Write a pure Python function returning the greatest common divisor of two positive integers.",
+            "problem": "Write a pure Python function `def my_gcd(a, b)` returning the greatest common divisor of two positive integers.",
             "verifier": "python_exec",
             "reference_code": "def my_gcd(a, b): return 999",
-            "tests": ["assert my_gcd(12, 18) == 6", "assert my_gcd(7, 13) == 1"],
+            "tests": [
+                "assert my_gcd(12, 18) == 6",
+                "assert my_gcd(7, 13) == 1",
+                "assert my_gcd(100, 25) == 25",
+            ],
         },
         auditor=aud,
     )
@@ -1328,9 +1337,9 @@ def test_invariant_19_openrouter_budget_compiler_and_whitecircle_policy_gate_the
     assert bad_eq is False and "non-canonical" in reason_eq
     ok_scalar, _ = validate_compiled_verifier_item(
         {
-            "problem": "Find the magnitude of the electromagnetic force on a 1 C charge moving at 1 m/s in a 2 T field.",
+            "problem": "Find the magnitude in Newtons (N) of the electromagnetic force on a 1 C charge moving at 1 m/s in a 2 T field.",
             "verifier": "math_symbolic",
-            "answer": "2.236 N",
+            "answer": "2.236",
         },
         auditor=aud,
     )
@@ -2271,6 +2280,131 @@ def test_invariant_33_homogeneous_eb_collapse_guard_and_2doc_nope_deepsearch():
         assert len(sp["required_docs"]) == 2 and len(set(sp["required_docs"])) == 2
         assert len(sp["required_facts"]) == 2
         assert run_minimill_gate(r).passed is True
+
+
+def test_invariant_34_openrouter_reasoning_disabled_and_non_empty_cache_self_heal(tmp_path, monkeypatch):
+    """Property I34 (regression for reasoning models draining max_tokens into message.reasoning and poisoning
+    disk cache with empty content): chat_complete_cached defaults to reasoning={'enabled': False}, includes
+    reasoning & response_format in cache signature, NEVER caches empty responses, and self-heals stale empty
+    cache files by refetching cleanly."""
+    seen_payloads: list[dict[str, object]] = []
+    call_count = 0
+
+    def _fake_http(url, *, api_key, payload=None, timeout=60.0, max_retries=4):
+        nonlocal call_count
+        call_count += 1
+        seen_payloads.append(dict(payload or {}))
+        # First call returns empty content (simulating truncated reasoning); second call returns valid JSON!
+        content = "" if call_count == 1 else '{"ok": true}'
+        return {
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.0001},
+        }
+
+    monkeypatch.setattr(ofc, "_http_json", _fake_http)
+    ledger = ofc.OpenRouterBudgetLedger(max_usd=1.0)
+    msgs = [{"role": "user", "content": "test"}]
+
+    # Call 1 returns empty -> MUST NOT write poisoned cache file!
+    out1 = ofc.chat_complete_cached(
+        api_key="test-key",
+        model=ofc.DEFAULT_COMPILER_MODEL,
+        messages=msgs,
+        ledger=ledger,
+        task="t",
+        cache_dir=tmp_path,
+        response_format={"type": "json_object"},
+    )
+    assert out1 == ""
+    assert seen_payloads[0]["reasoning"] == {"enabled": False}
+    assert seen_payloads[0]["response_format"] == {"type": "json_object"}
+    assert list(tmp_path.glob("*.json")) == [], "Empty OpenRouter response must NEVER be cached!"
+
+    # Call 2 refetches and caches valid non-empty JSON!
+    out2 = ofc.chat_complete_cached(
+        api_key="test-key",
+        model=ofc.DEFAULT_COMPILER_MODEL,
+        messages=msgs,
+        ledger=ledger,
+        task="t",
+        cache_dir=tmp_path,
+        response_format={"type": "json_object"},
+    )
+    assert out2 == '{"ok": true}'
+    cached_files = list(tmp_path.glob("*.json"))
+    assert len(cached_files) == 1
+
+    # Call 3 hits cache with zero extra API calls!
+    out3 = ofc.chat_complete_cached(
+        api_key="test-key",
+        model=ofc.DEFAULT_COMPILER_MODEL,
+        messages=msgs,
+        ledger=ledger,
+        task="t",
+        cache_dir=tmp_path,
+        response_format={"type": "json_object"},
+    )
+    assert out3 == '{"ok": true}' and call_count == 2 and ledger.cache_hits == 1
+
+    # Poison cache file with empty content -> Call 4 MUST self-heal and refetch!
+    cached_files[0].write_text(json.dumps({"content": "   "}), encoding="utf-8")
+    out4 = ofc.chat_complete_cached(
+        api_key="test-key",
+        model=ofc.DEFAULT_COMPILER_MODEL,
+        messages=msgs,
+        ledger=ledger,
+        task="t",
+        cache_dir=tmp_path,
+        response_format={"type": "json_object"},
+    )
+    assert out4 == '{"ok": true}' and call_count == 3
+
+    # Also verify compiler false-negative guards: trailing units, missing Python fn name, & ATEM blob/1-step traps!
+    ok_unit, _ = ofc.validate_compiled_verifier_item(
+        {
+            "problem": "Compute heat transfer in kJ/s for air at 20C.",
+            "verifier": "math_symbolic",
+            "answer": "4.27 kJ/s",
+        }
+    )
+    assert ok_unit is False
+    ok_clean, _ = ofc.validate_compiled_verifier_item(
+        {"problem": "Compute heat transfer in kJ/s for air at 20C.", "verifier": "math_symbolic", "answer": "4.27"}
+    )
+    assert ok_clean is True
+    ok_py_missing_name, _ = ofc.validate_compiled_verifier_item(
+        {
+            "problem": "Compute the 4-point DFT of sequence x and return a list of complex values.",
+            "verifier": "python_exec",
+            "answer": "",
+            "reference_code": "def secret_dft_fn(x):\n    return list(x)\n",
+            "tests": [
+                "assert secret_dft_fn([1]) == [1]",
+                "assert secret_dft_fn([]) == []",
+                "assert secret_dft_fn([2, 3]) == [2, 3]",
+            ],
+        }
+    )
+    assert ok_py_missing_name is False
+    bad_atem_blob = json.dumps(
+        {
+            "problem": "Available tools: graphql_query(query), retry_fetch(cursor). Fetch next page.",
+            "expected_calls": [
+                {"name": "graphql_query", "required": {"query": "query { allStarships(first: 2) { edges { id } } }"}},
+                {"name": "retry_fetch", "required": {"cursor": "c2"}},
+            ],
+        }
+    )
+    assert (
+        ofc.parse_compiled_atem_tool_dag(
+            bad_atem_blob,
+            source_url="https://api.example.com",
+            domain="mega_atem_tool_schemas",
+            published_date="2026-05-01",
+            model="m",
+        )
+        is None
+    )
 
 
 if __name__ == "__main__":

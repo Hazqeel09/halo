@@ -1121,29 +1121,32 @@ def run_massive_local_harvest(
             uncached_queries.append(pair)
     active_queries = cached_queries + uncached_queries[: max(0, max_tavily_credits // 2)]
 
+    def _atomic_write_text(path: Path, text: str) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
     def _flush_checkpoint() -> None:
-        docs_path.write_text(
+        _atomic_write_text(
+            docs_path,
             "\n".join(json.dumps(r, ensure_ascii=False) for r in raw_docs) + ("\n" if raw_docs else ""),
-            encoding="utf-8",
         )
-        items_path.write_text(
+        _atomic_write_text(
+            items_path,
             "\n".join(json.dumps(r, ensure_ascii=False) for r in extracted_items) + ("\n" if extracted_items else ""),
-            encoding="utf-8",
         )
-        ds_docs_path.write_text(
+        _atomic_write_text(
+            ds_docs_path,
             "\n".join(json.dumps(r, ensure_ascii=False) for r in deepsearch_docs) + ("\n" if deepsearch_docs else ""),
-            encoding="utf-8",
         )
-        topics_path.write_text(
-            "\n".join(dict.fromkeys(clean_topics)) + ("\n" if clean_topics else ""), encoding="utf-8"
-        )
-        (output_dir / "pdf_fallback_queue.jsonl").write_text(
+        _atomic_write_text(topics_path, "\n".join(dict.fromkeys(clean_topics)) + ("\n" if clean_topics else ""))
+        _atomic_write_text(
+            output_dir / "pdf_fallback_queue.jsonl",
             "\n".join(
                 json.dumps({"stream": s, "url": u, "title": t[:200], "published_date": pd}, ensure_ascii=False)
                 for s, u, t, pd in pdf_fallback_urls
             )
             + ("\n" if pdf_fallback_urls else ""),
-            encoding="utf-8",
         )
 
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 24))) as pool:
@@ -1322,20 +1325,20 @@ def run_massive_local_harvest(
                         item["split_group"] = f"web_url:{hashlib.sha256(rec['url'].encode()).hexdigest()[:16]}"
                         extracted_items.append(item)
 
-    # Persist deduplicated outputs cleanly to disk
-    docs_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in raw_docs) + ("\n" if raw_docs else ""), encoding="utf-8"
+    # Persist deduplicated outputs atomically cleanly to disk
+    _atomic_write_text(
+        docs_path, "\n".join(json.dumps(r, ensure_ascii=False) for r in raw_docs) + ("\n" if raw_docs else "")
     )
-    items_path.write_text(
+    _atomic_write_text(
+        items_path,
         "\n".join(json.dumps(r, ensure_ascii=False) for r in extracted_items) + ("\n" if extracted_items else ""),
-        encoding="utf-8",
     )
-    ds_docs_path.write_text(
+    _atomic_write_text(
+        ds_docs_path,
         "\n".join(json.dumps(r, ensure_ascii=False) for r in deepsearch_docs) + ("\n" if deepsearch_docs else ""),
-        encoding="utf-8",
     )
     uniq_topics = list(dict.fromkeys(clean_topics))
-    topics_path.write_text("\n".join(uniq_topics) + ("\n" if uniq_topics else ""), encoding="utf-8")
+    _atomic_write_text(topics_path, "\n".join(uniq_topics) + ("\n" if uniq_topics else ""))
 
     manifest = {
         "query_bank_total": len(query_bank),
