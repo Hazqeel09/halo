@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Four-layer contamination firewall (exact SHA-256, 13-word span, 5-gram containment, and anti-paraphrase
-numeric/code-signature skeleton) auditing training JSONL datasets against all 16 sealed evaluation splits."""
+"""Four-and-a-half-layer contamination firewall (exact SHA-256, 13-word span, 5-gram containment, anti-paraphrase
+numeric/code-signature skeleton, plus GPU/CPU hashed-TFIDF semantic shortlister) auditing against 24 sealed splits."""
 
 from __future__ import annotations
 
@@ -10,6 +10,13 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
 try:
     from datasets import load_dataset
@@ -39,6 +46,13 @@ EXTENDED_SEALED_SPLITS: tuple[tuple[str, str | None, str, str], ...] = (
     ("gorilla-llm/Berkeley-Function-Calling-Leaderboard", None, "train", "question"),
     ("basicv8vc/SimpleQA", None, "test", "problem"),
     ("MMMU/MMMU", "Math", "validation", "question"),
+    ("MMMU/MMMU", "Physics", "validation", "question"),
+    ("MMMU/MMMU", "Chemistry", "validation", "question"),
+    ("MMMU/MMMU", "Computer_Science", "validation", "question"),
+    ("MMMU/MMMU", "Economics", "validation", "question"),
+    ("MMMU/MMMU", "Biology", "validation", "question"),
+    ("MMMU/MMMU", "Mechanical_Engineering", "validation", "question"),
+    ("MMMU/MMMU", "Electronics", "validation", "question"),
     ("AI4Math/MathVista", None, "testmini", "question"),
 )
 
@@ -137,6 +151,7 @@ class ContaminationAuditor:
         splits_skipped: list[dict[str, str]] | None = None,
     ) -> None:
         self.sealed_meta: list[tuple[str, str]] = []
+        self.sealed_norm_texts: list[str] = []
         self.exact_hashes: dict[str, int] = {}
         self.span13_index: dict[str, int] = {}
         self.gram5_index: dict[str, set[int]] = {}
@@ -152,6 +167,7 @@ class ContaminationAuditor:
                 continue
             idx = len(self.sealed_meta)
             self.sealed_meta.append((split_name, norm[:180]))
+            self.sealed_norm_texts.append(norm)
             self.exact_hashes[hashlib.sha256(norm.encode("utf-8")).hexdigest()] = idx
             toks = re.findall(r"[a-z0-9]+", norm)
             for sp13 in ngrams(toks, 13):
@@ -193,6 +209,107 @@ class ContaminationAuditor:
                     raise RuntimeError(f"Failed to load mandatory core sealed split {label}: {exc}") from exc
                 skipped.append({"split": label, "reason": str(exc)[:180]})
         return cls(items, splits_loaded=loaded, splits_skipped=skipped)
+
+    def save_sealed_cache(self, cache_path: Path) -> None:
+        """Persist indexed sealed texts to a local JSONL cache for <1s offline audits without re-fetching HF."""
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with cache_path.open("w", encoding="utf-8") as f:
+            for (split_name, _preview), norm in zip(self.sealed_meta, self.sealed_norm_texts, strict=True):
+                f.write(json.dumps({"split": split_name, "text": norm}, ensure_ascii=False) + "\n")
+
+    @classmethod
+    def from_sealed_cache(cls, cache_path: Path) -> ContaminationAuditor:
+        """Load a previously persisted sealed-split JSONL cache completely offline."""
+        items: list[tuple[str, str]] = []
+        counts: dict[str, int] = {}
+        for line in cache_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            sp = str(rec.get("split") or "cached")
+            txt = str(rec.get("text") or "")
+            if txt:
+                items.append((sp, txt))
+                counts[sp] = counts.get(sp, 0) + 1
+        loaded = [f"{k} ({v})" for k, v in sorted(counts.items())]
+        return cls(items, splits_loaded=loaded, splits_skipped=[])
+
+    @staticmethod
+    def _hashed_embed(texts: list[str], *, dim: int = 2048) -> np.ndarray:
+        """Deterministic blake2b-hashed word-unigram/bigram + char-4gram L2-normalized embedding matrix ``[N, dim]``."""
+        mat = np.zeros((len(texts), dim), dtype=np.float32)
+        for row_i, raw in enumerate(texts):
+            norm = normalize_for_audit(raw)
+            toks = re.findall(r"[a-z0-9]+", norm)
+            feats: list[str] = list(toks)
+            feats.extend(f"bi:{toks[j]}_{toks[j + 1]}" for j in range(len(toks) - 1))
+            compact = norm[:600]
+            feats.extend(f"c4:{compact[j : j + 4]}" for j in range(max(0, len(compact) - 3)))
+            if not feats:
+                continue
+            for feat in feats:
+                digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=4).digest()
+                val = int.from_bytes(digest, "little")
+                bucket = val % dim
+                sign = 1.0 if (val & 1) == 0 else -1.0
+                mat[row_i, bucket] += sign
+            nrm = float(np.linalg.norm(mat[row_i]))
+            if nrm > 1e-12:
+                mat[row_i] /= nrm
+        return mat
+
+    def shortlist_semantic_paraphrases(
+        self,
+        train_texts: list[str],
+        *,
+        cosine_threshold: float = 0.42,
+        top_k: int = 200,
+        dim: int = 2048,
+        use_cuda: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Layer-4.5 fast GPU/CPU semantic paraphrase shortlister feeding borderline pairs to Layer-5 LLM audit."""
+        if not train_texts or not self.sealed_norm_texts:
+            return []
+        q_mat = self._hashed_embed(train_texts, dim=dim)
+        s_mat = self._hashed_embed(self.sealed_norm_texts, dim=dim)
+        # Apply sublinear IDF-like column scaling based on sealed corpus document frequency.
+        df = np.count_nonzero(s_mat, axis=0).astype(np.float32)
+        idf = np.log((1.0 + len(self.sealed_norm_texts)) / (1.0 + df)) + 1.0
+        q_mat = q_mat * idf
+        s_mat = s_mat * idf
+        q_mat /= np.maximum(np.linalg.norm(q_mat, axis=1, keepdims=True), 1e-12)
+        s_mat /= np.maximum(np.linalg.norm(s_mat, axis=1, keepdims=True), 1e-12)
+
+        if use_cuda and torch is not None and torch.cuda.is_available():
+            qt = torch.from_numpy(q_mat).to("cuda")
+            st = torch.from_numpy(s_mat).to("cuda")
+            best_scores = np.empty(len(train_texts), dtype=np.float32)
+            best_idx = np.empty(len(train_texts), dtype=np.int64)
+            chunk = 1024
+            for i0 in range(0, len(train_texts), chunk):
+                sims = qt[i0 : i0 + chunk] @ st.T
+                vals, idxs = sims.max(dim=1)
+                best_scores[i0 : i0 + chunk] = vals.cpu().numpy()
+                best_idx[i0 : i0 + chunk] = idxs.cpu().numpy()
+        else:
+            sims = q_mat @ s_mat.T
+            best_idx = np.argmax(sims, axis=1)
+            best_scores = sims[np.arange(len(train_texts)), best_idx]
+
+        hits: list[dict[str, Any]] = []
+        for i, (sc, s_i) in enumerate(zip(best_scores.tolist(), best_idx.tolist(), strict=True)):
+            if sc >= cosine_threshold:
+                hits.append(
+                    {
+                        "row_index": i,
+                        "semantic_cosine": round(float(sc), 4),
+                        "train_text": train_texts[i],
+                        "sealed_split": self.sealed_meta[s_i][0],
+                        "sealed_text": self.sealed_norm_texts[s_i],
+                    }
+                )
+        hits.sort(key=lambda r: r["semantic_cosine"], reverse=True)
+        return hits[: max(0, int(top_k))]
 
     def check_text(self, text: str, *, gram5_threshold: float = 0.35) -> dict[str, Any]:
         norm = normalize_for_audit(text)
@@ -329,10 +446,14 @@ class ContaminationAuditor:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Four-layer contamination firewall against all 16 sealed eval splits.")
+    p = argparse.ArgumentParser(description="4.5-layer contamination firewall against all 24 sealed eval splits.")
     p.add_argument("--input_jsonl", required=True)
     p.add_argument("--output_report", default=None)
     p.add_argument("--scrub_output", default=None)
+    p.add_argument("--sealed_cache", default=None, help="Optional offline JSONL cache of sealed benchmark splits.")
+    p.add_argument(
+        "--write_sealed_cache", default=None, help="Save loaded HF sealed splits to this local JSONL cache."
+    )
     p.add_argument("--gram5_threshold", type=float, default=0.35)
     p.add_argument("--core_only", action="store_true", help="Index only the 9 core splits.")
     return p
@@ -340,7 +461,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    auditor = ContaminationAuditor.from_sealed_benchmarks(include_extended=not args.core_only)
+    if args.sealed_cache and Path(args.sealed_cache).exists():
+        auditor = ContaminationAuditor.from_sealed_cache(Path(args.sealed_cache))
+    else:
+        auditor = ContaminationAuditor.from_sealed_benchmarks(include_extended=not args.core_only)
+        if args.write_sealed_cache:
+            auditor.save_sealed_cache(Path(args.write_sealed_cache))
     report = auditor.audit_jsonl(
         Path(args.input_jsonl),
         gram5_threshold=args.gram5_threshold,

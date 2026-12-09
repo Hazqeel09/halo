@@ -13,9 +13,16 @@ from typing import Any
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+
+try:
+    from safetensors.torch import load_file, save_file
+except ImportError:
+    load_file = None  # type: ignore[assignment]
+    save_file = None  # type: ignore[assignment]
 
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
+# Verified meta-models/Muse-Glimmer-30B-assistant DFlash config.json target_layer_ids (5/52 layers, disjoint from NoPE!).
+MUSE_DFLASH_TAP_LAYERS: frozenset[int] = frozenset({1, 13, 25, 37, 49})
 
 
 def is_muse_nope_layer(module_key: str, *, num_layers: int = 52) -> bool:
@@ -25,6 +32,32 @@ def is_muse_nope_layer(module_key: str, *, num_layers: int = 52) -> bool:
         return False
     layer_idx = int(m.group(1))
     return 0 <= layer_idx < num_layers and ((num_layers - 1 - layer_idx) % 4 == 0)
+
+
+def is_muse_dflash_tap_layer(module_key: str, *, num_layers: int = 52) -> bool:
+    """Exact Muse-Glimmer-30B-assistant DFlash block-diffusion tap layers: {1, 13, 25, 37, 49} of 52 (disjoint from NoPE)."""
+    m = _LAYER_INDEX_RE.search(module_key)
+    if m is None:
+        return False
+    layer_idx = int(m.group(1))
+    return 0 <= layer_idx < num_layers and layer_idx in MUSE_DFLASH_TAP_LAYERS
+
+
+def classify_muse_layer_family(module_key: str, *, num_layers: int = 52) -> str:
+    """Partition Muse-Glimmer-30B decoder modules into three strictly disjoint functional families:
+    ``nope`` (13 global attention layers), ``dflash_tap`` (5 DFlash speculative tap SWA layers), ``swa_free`` (34 local
+    SWA layers), or ``other`` (non-layer modules)."""
+    m = _LAYER_INDEX_RE.search(module_key)
+    if m is None:
+        return "other"
+    layer_idx = int(m.group(1))
+    if not (0 <= layer_idx < num_layers):
+        return "other"
+    if (num_layers - 1 - layer_idx) % 4 == 0:
+        return "nope"
+    if layer_idx in MUSE_DFLASH_TAP_LAYERS:
+        return "dflash_tap"
+    return "swa_free"
 
 
 def project_lora_nullspace(
@@ -220,10 +253,14 @@ def fisher_pareto_merge_lora(
     protected_fisher_path: str | Path | None = None,
     nullspace_damping: float = 0.0,
     nope_layer_boost: float = 1.0,
+    dflash_tap_scale: float = 1.0,
+    swa_free_scale: float = 1.0,
     num_layers: int = 52,
 ) -> dict[str, Any]:
-    """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting, NoPE-layer boost, VLM/reasoning
-    protected Fisher null-space damping, and exact thin-SVD compression (100% stock PEFT / vLLM servable)."""
+    """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting, 3-subspace iRoPE-Split
+    (NoPE / DFlash-tap / SWA-free) scaling, VLM/reasoning protected Fisher null-space damping, and exact thin-SVD."""
+    if load_file is None or save_file is None:
+        raise RuntimeError("safetensors is required to load/save PEFT adapter_model.safetensors files.")
     if len(adapter_dirs) != len(weights) or not adapter_dirs:
         raise ValueError("adapter_dirs and weights must be non-empty sequences of equal length.")
     if not (0.0 <= fisher_floor <= 1.0):
@@ -234,8 +271,13 @@ def fisher_pareto_merge_lora(
         raise ValueError(f"target_rank must be >= 1 when specified, got {target_rank}")
     if not math.isfinite(nullspace_damping) or nullspace_damping < 0.0:
         raise ValueError(f"nullspace_damping must be finite and >= 0, got {nullspace_damping}")
-    if not math.isfinite(nope_layer_boost) or nope_layer_boost <= 0.0:
-        raise ValueError(f"nope_layer_boost must be finite and > 0, got {nope_layer_boost}")
+    for name, val in (
+        ("nope_layer_boost", nope_layer_boost),
+        ("dflash_tap_scale", dflash_tap_scale),
+        ("swa_free_scale", swa_free_scale),
+    ):
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"{name} must be finite and > 0, got {val}")
     if nullspace_damping > 0.0 and protected_fisher_path is None:
         raise ValueError("nullspace_damping > 0 requires protected_fisher_path.")
 
@@ -278,6 +320,7 @@ def fisher_pareto_merge_lora(
     n_fisher_weighted = 0
     n_nullspace_protected = 0
     n_nope_boosted = 0
+    n_dflash_scaled = 0
 
     for a_key in a_keys:
         b_key = a_key[: -len(".lora_A.weight")] + ".lora_B.weight"
@@ -286,11 +329,19 @@ def fisher_pareto_merge_lora(
 
         a_list = [st[a_key] for st in states]
         b_list = [st[b_key] for st in states]
-        layer_mult = (
-            nope_layer_boost if (nope_layer_boost != 1.0 and is_muse_nope_layer(a_key, num_layers=num_layers)) else 1.0
-        )
-        if layer_mult != 1.0:
-            n_nope_boosted += 1
+        family = classify_muse_layer_family(a_key, num_layers=num_layers)
+        if family == "nope":
+            layer_mult = nope_layer_boost
+            if layer_mult != 1.0:
+                n_nope_boosted += 1
+        elif family == "dflash_tap":
+            layer_mult = dflash_tap_scale
+            if layer_mult != 1.0:
+                n_dflash_scaled += 1
+        elif family == "swa_free":
+            layer_mult = swa_free_scale
+        else:
+            layer_mult = 1.0
         scales = [
             float(w) * layer_mult * _adapter_scale(cfg, int(cfg["r"])) / out_scale
             for w, cfg in zip(weights, configs, strict=True)
@@ -364,4 +415,5 @@ def fisher_pareto_merge_lora(
         "n_fisher_weighted_modules": n_fisher_weighted,
         "n_nullspace_protected_modules": n_nullspace_protected,
         "n_nope_boosted_modules": n_nope_boosted,
+        "n_dflash_scaled_modules": n_dflash_scaled,
     }

@@ -1,0 +1,68 @@
+# v9.0 Utmost-ROI — Zero-Hindsight Counterfactual Rich-Feedback Fork-SDPO (CF-Fork-SDPO) on Muse-Glimmer-30B.
+# Feeds strictly atomic <=48-word verifier & White Circle PolicyError diagnostics (NEVER full gold CoT traces)
+# as privileged self-teacher context, shielded on top-20% decision forks, mode-covering forward KL on failed
+# rollouts (sdpg_fork_wrong_loss: forward_kl), and governed by our Ville-valid Post-Warmup Mid-Rank Conformal
+# Martingale (sdpg_martingale_alpha: 0.05). Fits 1x H200 (141 GB, HF Jobs / NVIDIA Brev) with chunked logits.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/distillation/self_distill.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+
+# --- Dataset ---
+dataset: path/to/v9_cf_fork_sdpo_clean.jsonl
+conversation_field: messages
+test_size: 0.02
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Zero-Hindsight Counterfactual Fork-SDPO + Ville-Valid Martingale Governor ---
+sdpg_hint_template: "\n\n[Verifier Diagnostic — fix this specific failure without skipping steps]: {answer}"
+sdpg_loss: reverse_kl
+sdpg_fork_wrong_loss: forward_kl
+sdpg_beta_base: 0.5
+sdpg_beta_warmup_steps: 10
+sdpg_beta_decay_steps: 20
+sdpg_fork_shield_quantile: 0.80
+sdpg_fork_shield_min_drop: 0.05
+sdpg_fork_shield_floor: 0.0
+sdpg_martingale_alpha: 0.05
+sdpg_martingale_warmup_steps: 4
+use_chunked_distillation_loss: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.5e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+num_train_epochs: 1.0
+max_grad_norm: 1.0
+max_length: 8192
+
+# --- Output ---
+output_dir: checkpoints/v9-cf-fork-sdpo-muse-glimmer-30b
+eval_strategy: "no"
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Tokens & chat template ---
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+assistant_message_template: "<|start|>assistant"

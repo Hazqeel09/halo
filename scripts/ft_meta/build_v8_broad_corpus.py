@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Red-teamed 8-stream Tavily + Firecrawl broad corpus builder, atomic Rich-Feedback Fork-SDPO verifiers (STEM,
-systems code, native Muse ATEM tool DAGs, post-cutoff DeepSearch citations, formal logic, full 21-family IFEval,
-Probe-SD calibration), and air-gapped Train / Dev-Val splitter with 4-layer 16-split contamination certification."""
+"""Red-teamed 8-stream Tavily + Firecrawl + OpenRouter broad corpus builder, atomic Rich-Feedback Fork-SDPO verifiers
+(STEM, systems code, native Muse ATEM tool DAGs, post-cutoff DeepSearch citations, formal logic, full 25-family IFEval,
+Probe-SD calibration), and air-gapped Train / Dev-Val splitter with 4.5-layer 24-split contamination certification."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import math
 import os
 import random
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from scripts.ft_meta.crawl_frontier_science import (
     tavily_search,
 )
 from scripts.ft_meta.eval_glimmer_suite import (
+    SUPPORTED_IFEVAL_IDS,
     extract_boxed,
     extract_python_code,
     math_equal,
@@ -39,41 +42,75 @@ from scripts.ft_meta.eval_glimmer_suite import (
     verify_ifeval_instruction,
 )
 
-# 6:1 Tavily discovery queries spanning post-cutoff STEM, non-STEM, API schemas, and 2026+ technical DeepSearch docs.
+# 6:1 Tavily discovery queries spanning post-cutoff STEM, code, API schemas, 2026+ DeepSearch, non-STEM, IF & factual QA.
 V8_TAVILY_STREAMS: dict[str, tuple[str, ...]] = {
     "stem_olympiad_2026": (
         "Physics Brawl Online FYKOS 2026 OR 2025 solutions pdf",
         "Online Physics Olympiad OPhO 2025 OR 2026 problems solutions pdf",
         "Physics Cup 2025 OR 2026 problem solution pdf",
+        "IPhO 2025 OR 2026 theoretical problem official solution",
+        "USAPhO 2025 OR 2026 exam solutions numeric answers",
         "OpenStax University Physics quantitative exercises answers",
+        "OpenStax Chemistry 2e thermodynamics equilibrium quantitative exercises answers",
         "LibreTexts Physical Chemistry quantitative problems solutions",
         "IChO OR USNCO 2025 quantitative stoichiometry thermodynamics solution",
+        "MIT OpenCourseWare 8.01 OR 8.02 problem set solutions numerical",
+        "MIT OpenCourseWare 18.06 linear algebra OR 18.05 probability problem set solutions",
+        "Rosalind bioinformatics algorithmic problems exact output examples",
     ),
     "systems_code_2026": (
-        "Python edge cases algorithms dynamic programming benchmark 2026",
-        "SQLite window functions complex query exercises with expected output",
-        "POSIX regex parsing edge cases test suite documentation",
+        "Python 3.13 OR 3.14 algorithms dynamic programming edge cases benchmark 2026",
+        "SQLite window functions CTE complex query exercises expected output",
+        "POSIX regex parsing backtracking edge cases specification test suite",
+        "Python asyncio concurrency deadlock race condition debugging examples 2026",
+        "graph algorithms shortest path network flow implementation edge cases Python",
+        "IEEE 754 floating point numerical stability Python test cases",
+        "parser combinators recursive descent AST evaluator Python exercises",
+        "bit manipulation prefix sum Fenwick tree Python algorithmic tasks",
     ),
     "atem_tool_schemas": (
         "OpenAPI 3.1 JSON schema specification examples parameters error codes",
-        "Model Context Protocol MCP tool schema JSON examples parameters",
-        "REST API pagination rate limit 429 retry specification examples",
+        "Model Context Protocol MCP tool schema JSON examples parameters 2026",
+        "REST API pagination cursor rate limit 429 retry-after specification examples",
+        "Kubernetes API deployment scaling quota 429 error response JSON schema",
+        "Stripe OR GitHub REST API idempotency key pagination error handling schema",
+        "GraphQL vs JSON-RPC 2.0 structured error codes retry specification",
     ),
     "deepsearch_post_cutoff": (
         "arXiv 2026 post-training reinforcement learning reasoning technical summary",
+        "arXiv 2026 speculative decoding diffusion language model benchmarks",
+        "arXiv 2026 multimodal vision language grounding calibration ECE",
         "IETF RFC 2026 published specification protocol requirements",
         "Python 3.14 OR PyTorch 2026 release notes breaking changes benchmarks",
+        "vLLM OR SGLang 2026 release notes throughput quantization benchmarks",
         "Federal Reserve OR ECB 2026 economic report quantitative statistics",
+        "Nature OR Science 2026 climate energy battery efficiency quantitative findings",
+        "W3C OR WHATWG 2026 specification updates browser API changes",
+        "NIST 2026 post-quantum cryptography standard quantitative parameters",
     ),
     "nonstem_analytical": (
         "OpenStax Principles of Macroeconomics quantitative GDP inflation exercises answers",
+        "OpenStax Principles of Microeconomics elasticity deadweight loss exercises answers",
         "CFA quantitative methods time value money bond duration worked problems",
         "MIT OpenCourseWare game theory Nash equilibrium mixed strategy problem set solutions",
+        "Stanford Encyclopedia of Philosophy modal logic decision theory formal paradoxes",
+        "actuarial probability Bayesian inference expected value worked exercises",
+        "accounting financial statement ratio reconciliation worked numerical examples",
+        "constitutional administrative law comparative statutory interpretation case studies",
     ),
     "ifeval_topic_seeds": (
         "emerging engineering breakthroughs 2026 energy grids materials acoustics",
         "comparative constitutional law environmental treaties urban planning 2026",
         "computational linguistics historical cartography oceanography conservation 2026",
+        "industrial fermentation biomanufacturing desalination membrane architecture 2026",
+        "rail signaling air traffic control maritime logistics optimization 2026",
+        "archaeological radiocarbon dating museum conservation textile chemistry 2026",
+    ),
+    "calibration_post_cutoff_2026": (
+        "2026 major scientific prize laureates discoveries quantitative metrics",
+        "2026 space mission launches orbital milestones dates parameters",
+        "2026 open-weight AI model release specifications parameter counts context length",
+        "2026 global renewable energy capacity statistics official report",
     ),
 }
 
@@ -123,7 +160,7 @@ _DEFAULT_TOPICS: tuple[str, ...] = (
 
 @dataclass
 class CreditBudgetLedger:
-    """Hard credit cap ledger preventing runaway Tavily or Firecrawl API spend across adaptive rounds."""
+    """Thread-safe hard credit cap ledger preventing runaway Tavily or Firecrawl API spend across concurrent rounds."""
 
     max_tavily_credits: int = 10000
     max_firecrawl_credits: int = 1500
@@ -132,35 +169,68 @@ class CreditBudgetLedger:
     cache_hits: int = 0
     urls_rejected_pre_scrape: int = 0
     events: list[dict[str, Any]] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def can_spend_tavily(self, cost: int = 2) -> bool:
-        return self.tavily_used + cost <= self.max_tavily_credits
+        with self._lock:
+            return self.tavily_used + cost <= self.max_tavily_credits
 
     def can_spend_firecrawl(self, cost: int = 1) -> bool:
-        return self.firecrawl_used + cost <= self.max_firecrawl_credits
+        with self._lock:
+            return self.firecrawl_used + cost <= self.max_firecrawl_credits
 
-    def record_tavily(self, query: str, n_results: int, *, cost: int = 2) -> None:
-        self.tavily_used += cost
-        self.events.append({"api": "tavily", "cost": cost, "query": query[:120], "n_results": n_results})
+    def try_reserve_tavily(self, cost: int = 2) -> bool:
+        with self._lock:
+            if self.tavily_used + cost > self.max_tavily_credits:
+                return False
+            self.tavily_used += cost
+            return True
 
-    def record_firecrawl(self, url: str, *, cached: bool, cost: int = 1) -> None:
-        if cached:
-            self.cache_hits += 1
-        else:
+    def try_reserve_firecrawl(self, cost: int = 1) -> bool:
+        with self._lock:
+            if self.firecrawl_used + cost > self.max_firecrawl_credits:
+                return False
             self.firecrawl_used += cost
-        self.events.append({"api": "firecrawl", "cost": 0 if cached else cost, "cached": cached, "url": url[:160]})
+            return True
+
+    def refund_firecrawl(self, cost: int = 1, *, cached: bool = False) -> None:
+        with self._lock:
+            self.firecrawl_used = max(0, self.firecrawl_used - cost)
+            if cached:
+                self.cache_hits += 1
+
+    def record_tavily(self, query: str, n_results: int, *, cost: int = 2, already_reserved: bool = False) -> None:
+        with self._lock:
+            if not already_reserved:
+                self.tavily_used += cost
+            self.events.append({"api": "tavily", "cost": cost, "query": query[:120], "n_results": n_results})
+
+    def record_firecrawl(self, url: str, *, cached: bool, cost: int = 1, already_reserved: bool = False) -> None:
+        with self._lock:
+            if cached:
+                self.cache_hits += 1
+                if already_reserved:
+                    self.firecrawl_used = max(0, self.firecrawl_used - cost)
+            elif not already_reserved:
+                self.firecrawl_used += cost
+            self.events.append({"api": "firecrawl", "cost": 0 if cached else cost, "cached": cached, "url": url[:160]})
+
+    def record_pre_scrape_rejection(self) -> None:
+        with self._lock:
+            self.urls_rejected_pre_scrape += 1
 
     def summary(self) -> dict[str, Any]:
-        return {
-            "max_tavily_credits": self.max_tavily_credits,
-            "tavily_used": self.tavily_used,
-            "tavily_remaining": self.max_tavily_credits - self.tavily_used,
-            "max_firecrawl_credits": self.max_firecrawl_credits,
-            "firecrawl_used": self.firecrawl_used,
-            "firecrawl_remaining": self.max_firecrawl_credits - self.firecrawl_used,
-            "cache_hits": self.cache_hits,
-            "urls_rejected_pre_scrape": self.urls_rejected_pre_scrape,
-        }
+        with self._lock:
+            return {
+                "max_tavily_credits": self.max_tavily_credits,
+                "tavily_used": self.tavily_used,
+                "tavily_remaining": self.max_tavily_credits - self.tavily_used,
+                "max_firecrawl_credits": self.max_firecrawl_credits,
+                "firecrawl_used": self.firecrawl_used,
+                "firecrawl_remaining": self.max_firecrawl_credits - self.firecrawl_used,
+                "cache_hits": self.cache_hits,
+                "urls_rejected_pre_scrape": self.urls_rejected_pre_scrape,
+            }
 
 
 def is_text_self_contained(text: str) -> bool:
@@ -418,6 +488,11 @@ def verify_deepsearch_with_diagnostic(content: str, spec_json: str) -> tuple[flo
     if _BOXED_OR_ATEM_LEAK_RE.search(content):
         return 0.0, "LeakError: forbidden \\boxed{} or <atem: tag in DeepSearch synthesis."
     spec = json.loads(spec_json)
+    cited = {f"doc_{m}" for m in _CITATION_RE.findall(content)}
+    valid_docs = set(spec.get("valid_docs", spec.get("required_docs", [])))
+    bogus_docs = sorted(cited - valid_docs)
+    if bogus_docs:
+        return 0.0, f"HallucinatedCitation: cited nonexistent source(s) {bogus_docs[:2]}."
     if spec.get("unanswerable"):
         if _ABSTAIN_RE.search(content):
             return 1.0, "OK"
@@ -426,16 +501,41 @@ def verify_deepsearch_with_diagnostic(content: str, spec_json: str) -> tuple[flo
     missing_facts = [f for f in spec.get("required_facts", []) if str(f).lower() not in low]
     if missing_facts:
         return 0.0, f"FactError: missing grounded fact(s) {missing_facts[:2]}."
-    cited = {f"doc_{m}" for m in _CITATION_RE.findall(content)}
     req_docs = set(spec.get("required_docs", []))
     missing_docs = sorted(req_docs - cited)
     if missing_docs:
         return 0.0, f"CitationError: missing required citation(s) {missing_docs[:2]}."
-    valid_docs = set(spec.get("valid_docs", req_docs))
-    bogus_docs = sorted(cited - valid_docs)
-    if bogus_docs:
-        return 0.0, f"HallucinatedCitation: cited nonexistent source(s) {bogus_docs[:2]}."
     return 1.0, "OK"
+
+
+_QUANT_FACT_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:%|MW|GW|kW|GB|GiB|TB|ms|us|ns|MHz|GHz|km|kg|eV|MeV|GeV|K|tokens|tok/s|TFLOP/s)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_doc_snippet_from_markdown(
+    *, url: str, title: str, markdown: str, published_date: str | None
+) -> dict[str, str] | None:
+    """Turn a scraped Firecrawl 2026+ page into a grounded DeepSearch document card with an exact extractive fact."""
+    cleaned = re.sub(r"\s+", " ", markdown or "").strip()
+    if len(cleaned) < 200 or not is_text_self_contained(cleaned[:2000]):
+        return None
+    excerpt = cleaned[:1800]
+    m = _QUANT_FACT_RE.search(excerpt)
+    if not m:
+        return None
+    host = re.sub(r"^https?://", "", url).split("/")[0].lower() or "web"
+    cluster_hash = hashlib.sha256(host.encode("utf-8")).hexdigest()[:10]
+    return {
+        "cluster": f"web_ds_{cluster_hash}",
+        "title": (title or host)[:140],
+        "fact_key": "quantitative_figure",
+        "fact_val": m.group(0).strip(),
+        "body": excerpt,
+        "published_date": published_date or "2026-06-15",
+        "source_url": url,
+    }
 
 
 def generate_deepsearch_grounding_tasks(
@@ -448,28 +548,31 @@ def generate_deepsearch_grounding_tasks(
     zero document paragraphs ever cross between Train and Dev-Val."""
     rng = random.Random(seed)
     n_clusters = 8
-    base_docs = (
-        list(doc_snippets)
-        if len(doc_snippets) >= 32
-        else [
-            {
-                "cluster": f"ds_cluster_{k // 4}",
-                "title": f"Sector-{k // 4} Report #{k}",
-                "fact_key": f"metric_{k}",
-                "fact_val": f"{100 + 17 * k}.{k % 9} MW",
-                "body": (
-                    f"In Q{1 + (k % 4)} 2026, station {chr(65 + (k % 26))}-{k} logged {100 + 17 * k}.{k % 9} MW "
-                    f"studying {_DEFAULT_TOPICS[k % len(_DEFAULT_TOPICS)]} at site code {300 + 13 * k}."
-                ),
-                "published_date": "2026-06-15",
-            }
-            for k in range(n_clusters * 4)
-        ]
-    )
+    synth_docs = [
+        {
+            "cluster": f"ds_cluster_{k // 4}",
+            "title": f"Sector-{k // 4} Report #{k}",
+            "fact_key": f"metric_{k}",
+            "fact_val": f"{100 + 17 * k}.{k % 9} MW",
+            "body": (
+                f"In Q{1 + (k % 4)} 2026, station {chr(65 + (k % 26))}-{k} logged {100 + 17 * k}.{k % 9} MW "
+                f"studying {_DEFAULT_TOPICS[k % len(_DEFAULT_TOPICS)]} at site code {300 + 13 * k}."
+            ),
+            "published_date": "2026-06-15",
+        }
+        for k in range(n_clusters * 4)
+    ]
+    base_docs = list(doc_snippets) if len(doc_snippets) >= 8 else (list(doc_snippets) + synth_docs)
     by_cluster: dict[str, list[dict[str, str]]] = {}
     for idx_d, doc in enumerate(base_docs):
         cl = str(doc.get("cluster") or f"ds_cluster_{idx_d // 4}")
         by_cluster.setdefault(cl, []).append(doc)
+    # Group singleton web clusters into disjoint 4-doc synthetic-free packs while keeping source hosts isolated per pack.
+    singletons = [docs[0] for _c, docs in sorted(by_cluster.items()) if len(docs) == 1]
+    for p_idx in range(0, len(singletons) - 1, 4):
+        chunk = singletons[p_idx : p_idx + 4]
+        if len(chunk) >= 2:
+            by_cluster[f"web_pack_{p_idx // 4}"] = chunk
     clusters = sorted(c for c, docs in by_cluster.items() if len(docs) >= 2)
     rows: list[dict[str, Any]] = []
     for i in range(n_items):
@@ -492,9 +595,9 @@ def generate_deepsearch_grounding_tasks(
             t_idx = rng.randrange(len(pack))
             target = pack[t_idx]
             prompt = (
-                f"Answer strictly from the 2026 documents below, citing `[doc_{t_idx + 1}]` and exact metric.\n\n"
+                "Answer strictly from the 2026 documents below, citing the supporting `[doc_k]` tag and exact metric.\n\n"
                 f"{rendered_docs}\n\n"
-                f"Question: What logged output is reported in {target['title']}?"
+                f"Question: What exact quantitative figure is reported in '{target['title']}'?"
             )
             spec = {
                 "unanswerable": False,
@@ -511,32 +614,40 @@ def generate_deepsearch_grounding_tasks(
                 "verifier": "deepsearch_grounded",
                 "problem": prompt,
                 "answer": json.dumps(spec, sort_keys=True),
-                "source": "deepsearch_synthesis_v8",
-                "published_date": "2026-06-15",
+                "source": "deepsearch_web_v8" if cl.startswith("web_") else "deepsearch_synthesis_v8",
+                "published_date": pack[0].get("published_date", "2026-06-15"),
             }
         )
     return rows
 
 
-# --------------------------------------------------------------------------- Stream 6: Full 21-Family Official IFEval
+# --------------------------------------------------------------------------- Stream 6: Full 25-Family Official IFEval
 
 
-def generate_full_ifeval_21_tasks(
+def generate_full_ifeval_25_tasks(
     n_items: int,
     *,
     topics: list[str] | None = None,
     seed: int = 2026,
 ) -> list[dict[str, Any]]:
-    """Generate multi-constraint IF prompts spanning official Google IFEval families with zero template monotony."""
+    """Generate multi-constraint IF prompts spanning ALL 25/25 official Google IFEval families with zero monotony."""
     rng = random.Random(seed)
     topic_pool = list(topics) if topics else list(_DEFAULT_TOPICS)
     closers = ("Verification complete.", "End of engineering brief.", "All checks confirmed.")
     keywords_pool = ("resilience", "calibration", "stability", "efficiency", "throughput", "latency")
     forb_pool = ("very", "simply", "actually", "basically", "obviously")
+    lang_specs = (
+        ("es", "Spanish"),
+        ("fr", "French"),
+        ("de", "German"),
+        ("it", "Italian"),
+        ("ja", "Japanese"),
+        ("zh", "Chinese"),
+    )
     rows: list[dict[str, Any]] = []
     for i in range(n_items):
         topic = topic_pool[i % len(topic_pool)]
-        variant = i % 7
+        variant = i % 12
         if variant == 0:
             kw = keywords_pool[i % len(keywords_pool)]
             ids = ["punctuation:no_comma", "keywords:existence", "length_constraints:number_words"]
@@ -571,7 +682,7 @@ def generate_full_ifeval_21_tasks(
                 f"Your JSON must contain the words 'risk' and 'mitigation'."
             )
         elif variant == 4:
-            ids = ["detectable_format:number_paragraphs", "detectable_content:postscript"]
+            ids = ["length_constraints:number_paragraphs", "detectable_content:postscript"]
             kws = [{"num_paragraphs": 2}, {"postscript_marker": "P.S."}]
             prompt = (
                 f"Explain {topic} in EXACTLY 2 paragraphs separated by '***' on its own line. "
@@ -584,27 +695,84 @@ def generate_full_ifeval_21_tasks(
                 f"Outline {topic} with at least 2 sections labeled 'SECTION 1' and 'SECTION 2', "
                 f"and highlight at least 2 key terms using *single asterisks*."
             )
-        else:
+        elif variant == 6:
             ids = ["startend:quotation", "change_case:english_lowercase", "punctuation:no_comma"]
             kws = [{}, {}, {}]
             prompt = (
                 f"Write a single brief summary of {topic} wrapped completely in double quotation marks, "
                 f"using strictly lowercase English letters and zero commas."
             )
+        elif variant == 7:
+            kw = keywords_pool[i % len(keywords_pool)]
+            ids = ["keywords:frequency", "keywords:letter_frequency", "detectable_content:number_placeholders"]
+            kws = [
+                {"keyword": kw, "frequency": 2, "relation": "at least"},
+                {"letter": "e", "let_frequency": 5, "let_relation": "at least"},
+                {"num_placeholders": 2},
+            ]
+            prompt = (
+                f"Draft an engineering checklist for {topic}. Use the word '{kw}' at least 2 times, "
+                f"include at least 5 occurrences of the letter 'e', and insert at least 2 bracketed placeholders "
+                f"like [operator_name] and [date]."
+            )
+        elif variant == 8:
+            ids = ["change_case:english_uppercase", "change_case:capital_word_frequency"]
+            kws = [{}, {"capital_frequency": 8, "capital_relation": "at least"}]
+            prompt = (
+                f"Write an urgent alert notice about {topic} using ONLY ALL-CAPITAL ENGLISH LETTERS "
+                f"with at least 8 all-capital words."
+            )
+        elif variant == 9:
+            lead = keywords_pool[i % len(keywords_pool)].capitalize()
+            ids = ["length_constraints:nth_paragraph_first_word", "combination:repeat_prompt"]
+            req_prefix = f"Reviewing {topic}:"
+            kws = [
+                {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": lead},
+                {"prompt_to_repeat": req_prefix},
+            ]
+            prompt = (
+                f"First repeat the exact prefix '{req_prefix}' verbatim at the start of your reply. "
+                f"Write EXACTLY 2 paragraphs separated by a blank line about {topic}, "
+                f"and start paragraph 2 with the exact word '{lead}'."
+            )
+        elif variant == 10:
+            ids = ["combination:two_responses", "detectable_format:constrained_response"]
+            kws = [{}, {}]
+            prompt = (
+                f"Assess whether {topic} is viable at utility scale. Provide TWO distinct responses separated by "
+                f"'******', and include one of the exact phrases 'My answer is yes.', 'My answer is no.', or "
+                f"'My answer is maybe.'."
+            )
+        else:
+            lang_code, lang_name = lang_specs[i % len(lang_specs)]
+            ids = ["language:response_language", "length_constraints:number_sentences"]
+            kws = [{"language": lang_code}, {"num_sentences": 2, "relation": "at least"}]
+            prompt = (
+                f"Respond strictly in {lang_name} ({lang_code}) with at least 2 sentences explaining {topic}. "
+                f"Do not switch to any other language."
+            )
+
+        unknown = [iid for iid in ids if iid not in SUPPORTED_IFEVAL_IDS]
+        if unknown:
+            raise AssertionError(f"Generated unsupported IFEval instruction IDs: {unknown}")
         rows.append(
             {
-                "id": f"ifeval21_{seed}_{i}",
-                "domain": "ifeval_multi_21",
+                "id": f"ifeval25_{seed}_{i}",
+                "domain": "ifeval_multi_25",
                 "split_group": f"ifeval_topic:{i % len(topic_pool)}",
                 "effort": "low",
                 "verifier": "ifeval_official",
                 "problem": prompt,
                 "answer": json.dumps({"instruction_id_list": ids, "kwargs": kws}, sort_keys=True),
-                "source": "synthetic_ifeval21_v8",
+                "source": "synthetic_ifeval25_v8",
                 "published_date": "2026-12-09",
             }
         )
     return rows
+
+
+# Backward-compatible alias for earlier scripts/tests.
+generate_full_ifeval_21_tasks = generate_full_ifeval_25_tasks
 
 
 def verify_ifeval_with_diagnostic(content: str, spec_json: str) -> tuple[float, str]:
@@ -763,21 +931,27 @@ def harvest_web_streams(
     firecrawl_key: str | None,
     cache_dir: Path,
     ledger: CreditBudgetLedger,
-    max_urls_per_query: int = 4,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Run the 6:1 Tavily discovery -> pre-filter -> Firecrawl deep extraction funnel with hard credit caps."""
+    max_urls_per_query: int = 6,
+    max_workers: int = 4,
+    scraped_pages_jsonl: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]], list[dict[str, Any]]]:
+    """Run the concurrent 6:1 Tavily discovery -> pre-filter -> Firecrawl deep extraction funnel with thread-safe
+    hard credit caps, returning ``(extracted_items, topic_seeds, deepsearch_docs, raw_pages)``."""
     harvested: list[dict[str, Any]] = []
     topic_seeds: list[str] = []
+    deepsearch_docs: list[dict[str, str]] = []
+    raw_pages: list[dict[str, Any]] = []
     if not tavily_key:
-        return harvested, topic_seeds
+        return harvested, topic_seeds, deepsearch_docs, raw_pages
 
+    candidate_urls: list[tuple[str, str, str, str | None]] = []
     seen_urls: set[str] = set()
     for stream, queries in V8_TAVILY_STREAMS.items():
         for query in queries:
-            if not ledger.can_spend_tavily(2):
+            if not ledger.try_reserve_tavily(2):
                 break
             results = tavily_search(query, api_key=tavily_key, max_results=max_urls_per_query)
-            ledger.record_tavily(query, len(results), cost=2)
+            ledger.record_tavily(query, len(results), cost=2, already_reserved=True)
             for res in results:
                 url = str(res.get("url") or "").strip()
                 title = str(res.get("title") or "").strip()
@@ -790,30 +964,63 @@ def harvest_web_streams(
                     continue
                 seen_urls.add(url)
                 if not is_text_self_contained(snippet):
-                    ledger.urls_rejected_pre_scrape += 1
+                    ledger.record_pre_scrape_rejection()
                     continue
-                if not firecrawl_key or not ledger.can_spend_firecrawl(1):
-                    continue
-                try:
-                    page = firecrawl_scrape(url, api_key=firecrawl_key, cache_dir=cache_dir, delay_sec=0.25)
-                except Exception:
-                    continue
-                ledger.record_firecrawl(url, cached=bool(page.get("_cached")), cost=1)
-                md = str(page.get("markdown") or "")
-                if not md:
-                    continue
-                extracted = (
-                    extract_fykos_problems(md, domain=stream, source_url=url)
-                    if "fykos" in url.lower() or "physicsbrawl" in url.lower()
-                    else extract_verifiable_items(md, domain=stream, source_url=url)
-                )
-                for item in extracted:
-                    if is_text_self_contained(item.get("problem", "")):
-                        item["published_date"] = pub_date
-                        item["post_cutoff_verified"] = is_post_cutoff_date(pub_date)
-                        item["split_group"] = f"web_url:{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}"
-                        harvested.append(item)
-    return harvested, topic_seeds
+                candidate_urls.append((stream, url, title, pub_date))
+
+    if not firecrawl_key or not candidate_urls:
+        return harvested, topic_seeds, deepsearch_docs, raw_pages
+
+    def _scrape_one(entry: tuple[str, str, str, str | None]) -> dict[str, Any] | None:
+        stream, url, title, pub_date = entry
+        if not ledger.try_reserve_firecrawl(1):
+            return None
+        try:
+            page = firecrawl_scrape(url, api_key=firecrawl_key, cache_dir=cache_dir, delay_sec=0.15)
+        except Exception:
+            ledger.refund_firecrawl(1, cached=False)
+            return None
+        ledger.record_firecrawl(url, cached=bool(page.get("_cached")), cost=1, already_reserved=True)
+        md = str(page.get("markdown") or "")
+        if not md:
+            return None
+        return {"stream": stream, "url": url, "title": title, "published_date": pub_date, "markdown": md}
+
+    workers = max(1, min(int(max_workers), 8))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_scrape_one, entry) for entry in candidate_urls]
+        for fut in as_completed(futs):
+            rec = fut.result()
+            if rec is None:
+                continue
+            raw_pages.append(rec)
+            stream = rec["stream"]
+            url = rec["url"]
+            title = rec["title"]
+            pub_date = rec["published_date"]
+            md = rec["markdown"]
+            if stream in ("deepsearch_post_cutoff", "calibration_post_cutoff_2026"):
+                ds_doc = _extract_doc_snippet_from_markdown(url=url, title=title, markdown=md, published_date=pub_date)
+                if ds_doc is not None:
+                    deepsearch_docs.append(ds_doc)
+            extracted = (
+                extract_fykos_problems(md, domain=stream, source_url=url)
+                if "fykos" in url.lower() or "physicsbrawl" in url.lower()
+                else extract_verifiable_items(md, domain=stream, source_url=url)
+            )
+            for item in extracted:
+                if is_text_self_contained(item.get("problem", "")):
+                    item["published_date"] = pub_date
+                    item["post_cutoff_verified"] = is_post_cutoff_date(pub_date)
+                    item["split_group"] = f"web_url:{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}"
+                    harvested.append(item)
+
+    if scraped_pages_jsonl is not None and raw_pages:
+        scraped_pages_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with scraped_pages_jsonl.open("w", encoding="utf-8") as f:
+            for rec in raw_pages:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return harvested, topic_seeds, deepsearch_docs, raw_pages
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -822,12 +1029,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n_atem", type=int, default=120)
     p.add_argument("--n_logic", type=int, default=120)
     p.add_argument("--n_deepsearch", type=int, default=120)
-    p.add_argument("--n_ifeval", type=int, default=210)
+    p.add_argument("--n_ifeval", type=int, default=240)
     p.add_argument("--dev_val_fraction", type=float, default=0.15)
     p.add_argument("--max_tavily_credits", type=int, default=10000)
     p.add_argument("--max_firecrawl_credits", type=int, default=1500)
+    p.add_argument("--max_urls_per_query", type=int, default=6)
+    p.add_argument("--max_workers", type=int, default=4)
     p.add_argument("--enable_web_harvest", action="store_true")
+    p.add_argument("--compile_with_openrouter", action="store_true")
+    p.add_argument("--openrouter_max_usd", type=float, default=5.0)
     p.add_argument("--audit_sealed", action="store_true")
+    p.add_argument(
+        "--sealed_cache", default=None, help="Optional local offline JSONL cache of sealed benchmark splits."
+    )
     p.add_argument("--seed", type=int, default=2026)
     return p
 
@@ -842,31 +1056,74 @@ def main(argv: list[str] | None = None) -> int:
     )
     web_rows: list[dict[str, Any]] = []
     topic_seeds: list[str] = []
+    deepsearch_docs: list[dict[str, str]] = []
+    raw_pages: list[dict[str, Any]] = []
     if args.enable_web_harvest:
-        web_rows, topic_seeds = harvest_web_streams(
+        web_rows, topic_seeds, deepsearch_docs, raw_pages = harvest_web_streams(
             tavily_key=os.environ.get("TAVILY_API_KEY"),
             firecrawl_key=os.environ.get("FIRECRAWL_API_KEY"),
             cache_dir=out_dir / "firecrawl_cache",
             ledger=ledger,
+            max_urls_per_query=args.max_urls_per_query,
+            max_workers=args.max_workers,
+            scraped_pages_jsonl=out_dir / "scraped_pages.jsonl",
         )
+
+    compiled_rows: list[dict[str, Any]] = []
+    openrouter_summary: dict[str, Any] = {"skipped": True}
+    if args.compile_with_openrouter and raw_pages and os.environ.get("OPENROUTER_API_KEY"):
+        from scripts.ft_meta.openrouter_frontier_compiler import (  # noqa: PLC0415
+            OpenRouterBudgetLedger,
+            compile_firecrawl_markdown_to_items,
+        )
+
+        or_ledger = OpenRouterBudgetLedger(max_usd=args.openrouter_max_usd)
+        or_key = os.environ["OPENROUTER_API_KEY"]
+        for page in raw_pages:
+            if not or_ledger.can_spend(0.01):
+                break
+            compiled_rows.extend(
+                compile_firecrawl_markdown_to_items(
+                    page["markdown"],
+                    source_url=page["url"],
+                    domain=page["stream"],
+                    published_date=page.get("published_date"),
+                    api_key=or_key,
+                    cache_dir=out_dir / "openrouter_cache",
+                    ledger=or_ledger,
+                )
+            )
+        openrouter_summary = or_ledger.summary()
 
     all_rows = (
         web_rows
+        + compiled_rows
         + generate_atem_tool_dag_tasks(args.n_atem, seed=args.seed)
         + generate_formal_logic_sat_tasks(args.n_logic, seed=args.seed + 1)
-        + generate_deepsearch_grounding_tasks([], args.n_deepsearch, seed=args.seed + 2)
-        + generate_full_ifeval_21_tasks(args.n_ifeval, topics=topic_seeds or None, seed=args.seed + 3)
+        + generate_deepsearch_grounding_tasks(deepsearch_docs, args.n_deepsearch, seed=args.seed + 2)
+        + generate_full_ifeval_25_tasks(args.n_ifeval, topics=topic_seeds or None, seed=args.seed + 3)
     )
     raw_path = out_dir / "v8_broad_raw.jsonl"
     raw_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in all_rows) + "\n", encoding="utf-8")
 
-    if args.audit_sealed:
-        auditor = ContaminationAuditor.from_sealed_benchmarks(include_extended=True)
+    shortlist_count = 0
+    if args.audit_sealed or (args.sealed_cache and Path(args.sealed_cache).exists()):
+        auditor = (
+            ContaminationAuditor.from_sealed_cache(Path(args.sealed_cache))
+            if (args.sealed_cache and Path(args.sealed_cache).exists())
+            else ContaminationAuditor.from_sealed_benchmarks(include_extended=True)
+        )
         clean_path = out_dir / "v8_broad_clean.jsonl"
         audit_rep = auditor.audit_jsonl(raw_path, gram5_threshold=0.30, scrub_output=clean_path)
         clean_rows = [json.loads(ln) for ln in clean_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        shortlist = auditor.shortlist_semantic_paraphrases(
+            [extract_row_text(r) for r in clean_rows], cosine_threshold=0.42, top_k=200
+        )
+        shortlist_count = len(shortlist)
+        if shortlist:
+            (out_dir / "layer45_semantic_shortlist.json").write_text(json.dumps(shortlist, indent=2), encoding="utf-8")
     else:
-        audit_rep = {"skipped": True, "note": "Run with --audit_sealed when HF datasets are available."}
+        audit_rep = {"skipped": True, "note": "Pass --audit_sealed or --sealed_cache for 4.5-layer firewall."}
         clean_rows = all_rows
 
     train_rows, dev_rows = split_disjoint_train_dev_val(
@@ -884,12 +1141,17 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "knowledge_cutoff": MUSE_GLIMMER_KNOWLEDGE_CUTOFF,
+        "web_raw_pages": len(raw_pages),
+        "web_deepsearch_docs": len(deepsearch_docs),
+        "openrouter_compiled_rows": len(compiled_rows),
         "total_clean_rows": len(clean_rows),
         "deduplicated_rows": len(train_rows) + len(dev_rows),
         "train_rows": len(train_rows),
         "dev_val_rows": len(dev_rows),
+        "layer45_shortlist_pairs": shortlist_count,
         "split_isolation": isolation,
         "credit_ledger": ledger.summary(),
+        "openrouter_ledger": openrouter_summary,
         "audit": audit_rep,
     }
     (out_dir / "v8_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

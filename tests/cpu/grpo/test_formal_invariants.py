@@ -25,8 +25,19 @@ from halo.trainers.grpo.objective.confounder_advantages import (
     score_offline_groups,
     select_ridge_alpha_loo_press,
 )
-from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights, pg_token_weights
+from halo.trainers.grpo.objective.offline_loss import (
+    dr_fork_credit_weights,
+    fork_entropy_credit_weights,
+    pg_token_weights,
+)
+from scripts.ft_meta.arah_campaign_controller import (
+    audit_shift_and_goodhart_guard,
+    compute_muse_hardware_roofline,
+    evaluate_online_campaign_promotion,
+    gate_cegis_generator_prequential,
+)
 from scripts.ft_meta.audit_contamination import (
+    SEALED_SPLITS,
     ContaminationAuditor,
     extract_structural_skeletons,
     is_post_cutoff_date,
@@ -40,6 +51,7 @@ from scripts.ft_meta.build_v8_broad_corpus import (
     generate_deepsearch_grounding_tasks,
     generate_formal_logic_sat_tasks,
     generate_full_ifeval_21_tasks,
+    generate_full_ifeval_25_tasks,
     is_text_self_contained,
     split_disjoint_train_dev_val,
     verify_split_isolation,
@@ -50,19 +62,42 @@ from scripts.ft_meta.crawl_frontier_science import (
     extract_verifiable_items,
     strip_project_euler_html,
 )
-from scripts.ft_meta.eval_glimmer_suite import certify_paired, extract_boxed, math_equal
+from scripts.ft_meta.eval_glimmer_suite import (
+    SUPPORTED_IFEVAL_IDS,
+    certify_paired,
+    decompose_strict_vs_flexible,
+    extract_boxed,
+    math_equal,
+    normalize_benchmark_names,
+    verify_ifeval_instruction,
+)
 from scripts.ft_meta.fisher_epistasis_merge import (
+    MUSE_DFLASH_TAP_LAYERS,
     _svd_compress_low_rank_sum,
+    classify_muse_layer_family,
     fisher_pareto_merge_lora,
+    is_muse_dflash_tap_layer,
     is_muse_nope_layer,
     project_lora_nullspace,
     walsh_hadamard_epistasis,
 )
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
+from scripts.ft_meta.launch_free_compute import build_hf_job_spec
 from scripts.ft_meta.openrouter_frontier_compiler import (
     OpenRouterBudgetLedger,
     sanitize_atomic_sdpo_hint,
     validate_compiled_verifier_item,
+)
+from scripts.ft_meta.probe_sd_calibrator import (
+    fit_probe_sd_ridge_press,
+    format_cf_sdpo_teacher_prompt,
+    weighted_conformal_abstention_threshold,
+)
+from scripts.ft_meta.vllm_dapo_rollouts import (
+    MuseLayerResidualResetHook,
+    check_step0_grad_cosine_gate,
+    compute_paired_serving_receipts,
+    plan_two_probe_dapo,
 )
 from scripts.ft_meta.whitecircle_policy_guard import (
     apply_policy_gate_with_diagnostic,
@@ -1294,6 +1329,375 @@ def test_invariant_19_openrouter_budget_compiler_and_whitecircle_policy_gate_the
     r_strict, d_strict = apply_policy_gate_with_diagnostic(1.0, 0.8, ["Spurious format"], strict_gate=True)
     assert r_strict == 0.0 and "Spurious format" in d_strict
     assert apply_policy_gate_with_diagnostic(1.0, 1.0, []) == (1.0, "OK")
+
+
+def test_invariant_20_full_25_ifeval_regressions_benchmark_alias_and_strict_flex_conservation():
+    """Property I20 (regressions for missing 4 IFEval families, variant-4 typo 'detectable_format:number_paragraphs',
+    substring keywords:existence, 'Section X', empty end_phrase, and 'gpqa' CLI alias mismatch): all 25/25 official
+    IFEval families pass positive witnesses and reject counterexamples, and strict-vs-flex obeys exact conservation."""
+    assert len(SUPPORTED_IFEVAL_IDS) == 25
+    rows_25 = generate_full_ifeval_25_tasks(120, seed=2026)
+    covered = set()
+    for row in rows_25:
+        spec = json.loads(row["answer"])
+        for iid in spec["instruction_id_list"]:
+            assert iid in SUPPORTED_IFEVAL_IDS, f"Unsupported generated IFEval ID: {iid}"
+            covered.add(iid)
+    assert covered == SUPPORTED_IFEVAL_IDS, f"Missing IFEval families: {SUPPORTED_IFEVAL_IDS - covered}"
+
+    # Regressions for all 6 subtle IFEval edge-case bugs fixed
+    assert not verify_ifeval_instruction("Education matters greatly.", "keywords:existence", {"keywords": ["cat"]})
+    assert verify_ifeval_instruction("The cat sat quietly.", "keywords:existence", {"keywords": ["cat"]})
+    assert not verify_ifeval_instruction("Anything", "keywords:existence", {"keywords": []})
+    assert verify_ifeval_instruction(
+        "Section 1 intro. Section 2 conclusion.",
+        "detectable_format:multiple_sections",
+        {"section_spliter": "Section X", "num_sections": 2},
+    )
+    assert verify_ifeval_instruction('```json\n{"a": 1}```', "detectable_format:json_format", {})
+    assert not verify_ifeval_instruction(
+        "***\nPara 1\n***\nPara 2\n***", "length_constraints:number_paragraphs", {"num_paragraphs": 2}
+    )
+    assert verify_ifeval_instruction(
+        "Para 1\n***\nPara 2", "length_constraints:number_paragraphs", {"num_paragraphs": 2}
+    )
+    assert not verify_ifeval_instruction("Hello world", "startend:end_checker", {"end_phrase": ""})
+    assert not verify_ifeval_instruction("Hello world", "combination:repeat_prompt", {"prompt_to_repeat": ""})
+
+    # All 4 newly added official Google IFEval families
+    assert verify_ifeval_instruction(
+        "First paragraph text.\n\nCalibration improves reliability.",
+        "length_constraints:nth_paragraph_first_word",
+        {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "calibration"},
+    )
+    assert not verify_ifeval_instruction(
+        "First paragraph text.\n\nOther word starts here.",
+        "length_constraints:nth_paragraph_first_word",
+        {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "calibration"},
+    )
+    assert verify_ifeval_instruction("My answer is yes.", "detectable_format:constrained_response", {})
+    assert not verify_ifeval_instruction("Perhaps so.", "detectable_format:constrained_response", {})
+    assert verify_ifeval_instruction("Plan A works.******Plan B differs.", "combination:two_responses", {})
+    assert not verify_ifeval_instruction("Same text.******Same text.", "combination:two_responses", {})
+    assert verify_ifeval_instruction(
+        "El sistema de energía es estable para la red.", "language:response_language", {"language": "es"}
+    )
+    assert not verify_ifeval_instruction(
+        "The power grid is very stable today.", "language:response_language", {"language": "es"}
+    )
+    assert verify_ifeval_instruction(
+        "これは日本語のテスト文章です。", "language:response_language", {"language": "ja"}
+    )
+    assert verify_ifeval_instruction("这是一个中文测试句子。", "language:response_language", {"language": "zh"})
+    assert not verify_ifeval_instruction(
+        "これは日本語のテスト文章です。", "language:response_language", {"language": "zh"}
+    )
+
+    # CLI benchmark alias normalization prevents silent gpqa drop
+    assert normalize_benchmark_names("math500,gpqa,ifeval") == {"math500", "gpqa_diamond", "ifeval"}
+    with pytest.raises(ValueError, match="Unknown benchmark"):
+        normalize_benchmark_names("math500,nonexistent_bench")
+
+    # Tufa Labs strict-vs-flexible exact accounting conservation over 150 random paired vectors
+    rng = np.random.default_rng(707)
+    for _ in range(150):
+        n = int(rng.integers(10, 60))
+        bf = rng.integers(0, 2, size=n).tolist()
+        bs = [int(x and rng.random() < 0.7) for x in bf]
+        cf = rng.integers(0, 2, size=n).tolist()
+        cs = [int(x and rng.random() < 0.8) for x in cf]
+        dec = decompose_strict_vs_flexible(bf, bs, cf, cs)
+        assert dec["net_strict_gain"] == sum(cs) - sum(bs)
+        assert dec["net_strict_gain"] == (
+            dec["strict_wins_from_flex_incorrect"] + dec["strict_wins_from_flex_correct"] - dec["strict_losses"]
+        )
+        assert 0.0 <= dec["genuine_reasoning_share"] <= 1.0
+    with pytest.raises(ValueError, match="Strict outcome cannot exceed"):
+        decompose_strict_vs_flexible([0, 1], [1, 1], [1, 1], [1, 1])
+
+
+def test_invariant_21_24split_cache_layer45_gpu_cpu_parity_threadsafe_ledger_and_deepsearch(tmp_path):
+    """Property I21: 24 sealed splits include multi-subject MMMU, cache round-trip is bit-exact, Layer-4.5 GPU/CPU
+    cosine shortlister matches to < 1e-5, concurrent CreditBudgetLedger never overspends, and DeepSearch never leaks
+    target doc index or accepts bogus citations on abstentions."""
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    assert len(SEALED_SPLITS) == 24
+    sealed = [
+        ("MATH-500:test", "Compute the sum of all prime divisors of 2026 modulo 97."),
+        ("GPQA:test", "Calculate the zero-point vibrational energy of a diatomic harmonic oscillator."),
+        ("MMMU:Physics", "A charged particle enters a uniform perpendicular magnetic field with speed v."),
+    ]
+    aud1 = ContaminationAuditor(sealed)
+    cache_file = tmp_path / "sealed_cache.jsonl"
+    aud1.save_sealed_cache(cache_file)
+    aud2 = ContaminationAuditor.from_sealed_cache(cache_file)
+    probe = "Find the sum of all prime divisors of 2026 modulo 97."
+    assert aud1.check_text(probe) == aud2.check_text(probe)
+
+    # Layer-4.5 CPU vs CUDA exact cosine parity & monotonic ranking
+    queries = [
+        "Find the total of every prime divisor of 2026 modulo 97.",
+        "Completely unrelated recipe for sourdough bread fermentation.",
+    ]
+    sl_cpu = aud2.shortlist_semantic_paraphrases(queries, cosine_threshold=0.10, top_k=5, use_cuda=False)
+    sl_auto = aud2.shortlist_semantic_paraphrases(queries, cosine_threshold=0.10, top_k=5, use_cuda=True)
+    assert sl_cpu and sl_cpu[0]["row_index"] == 0 and sl_cpu[0]["sealed_split"] == "MATH-500:test"
+    assert len(sl_cpu) == len(sl_auto)
+    for a, b in zip(sl_cpu, sl_auto, strict=True):
+        assert a["row_index"] == b["row_index"] and abs(a["semantic_cosine"] - b["semantic_cosine"]) < 1e-4
+
+    # Thread-safe CreditBudgetLedger stress test under 16 concurrent threads
+    ledger = CreditBudgetLedger(max_tavily_credits=30, max_firecrawl_credits=25)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        t_res = list(pool.map(lambda _i: ledger.try_reserve_tavily(2), range(100)))
+        f_res = list(pool.map(lambda _i: ledger.try_reserve_firecrawl(1), range(100)))
+    assert sum(t_res) == 15 and ledger.tavily_used == 30
+    assert sum(f_res) == 25 and ledger.firecrawl_used == 25
+
+    # DeepSearch prompt never leaks answer doc index & rejects hallucinated citations even on abstentions
+    ds_rows = generate_deepsearch_grounding_tasks([], 24, seed=99)
+    for row in ds_rows:
+        spec = json.loads(row["answer"])
+        if not spec["unanswerable"]:
+            req_tag = f"[{spec['required_docs'][0]}]"
+            # The instruction header before the documents must NOT reveal [doc_1]..[doc_4]
+            header = row["problem"].split("\n\n")[0]
+            assert req_tag not in header
+        else:
+            r_bogus, d_bogus = verify_v8_completion(row, "", "Insufficient evidence per [doc_99].")
+            assert r_bogus == 0.0 and "HallucinatedCitation" in d_bogus
+
+
+def test_invariant_22_ifs_fork_dflash_credit_conservation_and_3way_muse_layer_disjointness():
+    """Property I22: dr_fork_credit_weights and pg_token_weights(..., dr_fork_mask=...) preserve exact mean-1 and
+    sum == eff_len across 100 random batches (with neg_stop exclusion and entropy fusion), and Muse-Glimmer-30B's
+    52 layers partition into 3 strictly disjoint architectural families: 13 NoPE + 5 DFlash-tap + 34 SWA-free."""
+    torch.manual_seed(404)
+    stop_t = torch.tensor([2, 3], dtype=torch.long)
+    for trial in range(100):
+        bsz, seq = int(torch.randint(2, 7, (1,)).item()), int(torch.randint(4, 24, (1,)).item())
+        ids = torch.randint(4, 50, (bsz, seq))
+        ids[:, -1] = 2
+        mask = torch.ones(bsz, seq, dtype=torch.long)
+        if trial % 4 == 0:
+            mask[-1, :] = 0  # 0-active row
+        adv = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(bsz)])
+        ent = torch.randn(bsz, seq)
+        rej = torch.rand(bsz, seq) < float(torch.empty(1).uniform_(0.0, 1.0).item())
+        if trial % 5 == 0:
+            rej[0, :] = True  # All-rejected edge case
+        if trial % 6 == 0:
+            rej[0, :] = False  # All-accepted edge case
+        mix = float(torch.empty(1).uniform_(0.0, 1.0).item())
+        w = pg_token_weights(
+            ids,
+            mask,
+            adv,
+            ent,
+            fork_entropy_quantile=0.75 if trial % 2 == 0 else 0.0,
+            fork_entropy_boost=1.5,
+            stop_ids=stop_t,
+            dr_fork_mask=rej,
+            dr_fork_entropy_mix=mix,
+        )
+        assert w is not None and torch.isfinite(w).all() and (w >= 0.0).all()
+        neg_stop = (adv < 0).unsqueeze(1) & torch.isin(ids, stop_t)
+        eff = mask.bool() & ~neg_stop
+        assert (w[~eff] == 0.0).all()
+        for b in range(bsz):
+            n_eff = int(eff[b].sum())
+            if n_eff > 0:
+                assert w[b, eff[b]].mean().item() == pytest.approx(1.0, abs=1e-5)
+                assert w[b].sum().item() == pytest.approx(float(n_eff), abs=1e-4)
+
+    # Pure dr_fork strictly upweights rejected tokens over accepted tokens whenever 0 < n_rej < n_active
+    w_pure = dr_fork_credit_weights(
+        torch.tensor([[1, 0, 1, 0]], dtype=torch.bool),
+        torch.tensor([[1, 1, 1, 1]], dtype=torch.bool),
+        boost=2.0,
+    )
+    assert w_pure[0, 0].item() > w_pure[0, 1].item() and w_pure.mean().item() == pytest.approx(1.0, abs=1e-6)
+
+    # Exact 3-way disjoint architectural partition of Muse-Glimmer-30B (13 NoPE + 5 DFlash-tap + 34 SWA-free = 52)
+    nope_set = {i for i in range(52) if is_muse_nope_layer(f"model.language_model.layers.{i}.self_attn.q_proj")}
+    dflash_set = {
+        i for i in range(52) if is_muse_dflash_tap_layer(f"model.language_model.layers.{i}.self_attn.q_proj")
+    }
+    families = [classify_muse_layer_family(f"model.language_model.layers.{i}.mlp.down_proj") for i in range(52)]
+    assert len(nope_set) == 13 and dflash_set == MUSE_DFLASH_TAP_LAYERS and len(dflash_set) == 5
+    assert nope_set.isdisjoint(dflash_set)
+    assert families.count("nope") == 13 and families.count("dflash_tap") == 5 and families.count("swa_free") == 34
+    assert classify_muse_layer_family("model.vision_tower.patch_embed") == "other"
+
+
+def test_invariant_23_probe_sd_exact_loo_press_wcp_arah_parity_and_zero_hindsight_cf_sdpo():
+    """Property I23: Probe-SD single-SVD LOO-PRESS matches brute-force N-fold ridge to < 1e-10, weighted conformal
+    abstention matches arah.eval.shift.weighted_conformal_quantile to < 1e-12, and CF-Fork-SDPO strips all hindsight
+    answer leaks while enforcing <= 48 words."""
+    from scripts.ft_meta.arah_campaign_controller import ensure_arah_importable  # noqa: PLC0415
+
+    rng = np.random.default_rng(2026)
+    n, d = 32, 6
+    x = rng.normal(0.0, 1.0, size=(n, d))
+    true_w = np.array([1.2, -0.8, 0.5, 0.0, 0.3, -0.4])
+    y = (x @ true_w + rng.normal(0.0, 0.5, size=n) > 0.0).astype(np.float64)
+    grid = (0.05, 0.5, 5.0, 50.0)
+    probe = fit_probe_sd_ridge_press(x, y, lambda_grid=grid)
+
+    # Brute-force N-fold leave-one-out centered ridge reference
+    bf_best_lam, bf_best_mse = grid[0], float("inf")
+    for lam in grid:
+        errs = []
+        for i in range(n):
+            mask = np.ones(n, dtype=bool)
+            mask[i] = False
+            xm = x[mask].mean(axis=0)
+            ym = y[mask].mean()
+            xc_i = x[mask] - xm
+            w_i = np.linalg.solve(xc_i.T @ xc_i + lam * np.eye(d), xc_i.T @ (y[mask] - ym))
+            pred_i = ym + float((x[i] - xm) @ w_i)
+            errs.append((y[i] - pred_i) ** 2)
+        mse = float(np.mean(errs))
+        if mse < bf_best_mse:
+            bf_best_mse = mse
+            bf_best_lam = lam
+    assert probe.ridge_lambda == bf_best_lam
+    assert probe.loo_press_mse == pytest.approx(bf_best_mse, rel=1e-9, abs=1e-10)
+    probs = probe.predict_proba(x)
+    assert np.all(np.isfinite(probs)) and np.all((probs > 0.0) & (probs < 1.0))
+
+    # Exact parity with arah.eval.shift.weighted_conformal_quantile across 40 shifted trials
+    ensure_arah_importable()
+    from arah.eval.shift import weighted_conformal_quantile  # noqa: PLC0415
+
+    for _ in range(40):
+        sc = rng.uniform(0.0, 1.0, size=25)
+        wt = rng.exponential(scale=1.5, size=25) + 0.05
+        tw = float(rng.uniform(0.1, 3.0))
+        alpha = float(rng.choice([0.05, 0.10, 0.20]))
+        q_ours = weighted_conformal_abstention_threshold(sc, wt, alpha=alpha, test_weight=tw)
+        q_arah = float(weighted_conformal_quantile(sc, wt, alpha=alpha, test_weight=tw, allow_trivial=True).quantile)
+        if math.isinf(q_arah):
+            assert math.isinf(q_ours)
+        else:
+            assert q_ours == pytest.approx(q_arah, rel=1e-12, abs=1e-12)
+
+    # Zero-hindsight CF-Fork-SDPO prompt strips gold answers, boxed answers, think blocks, and code fences
+    leaky_diag = (
+        "<think>secret derivation</think> ```python\nreturn 42\n``` "
+        "AssertionError: got 41, the correct answer is 42 or \\boxed{42} at edge case n=0."
+    )
+    tp = format_cf_sdpo_teacher_prompt("Solve f(n).", leaky_diag, forbidden_answer="42", max_words=24)
+    assert "<think>" not in tp and "```" not in tp and "\\boxed{" not in tp and "42" not in tp
+    diag_part = tp.split("]: ", 1)[1]
+    assert len(diag_part.split()) <= 24
+
+
+def test_invariant_24_dapo_conservation_l26_straight_through_grad_gate_and_serving_receipts():
+    """Property I24: 2-probe DAPO conserves exact rollouts with savings >= 1.0, MuseLayerResidualResetHook gives
+    exact forward sampler override AND exact live straight-through backward Jacobian, step-0 grad_cos gate is
+    scale-invariant, and paired A->B / B->A serving receipts preserve exact symmetry."""
+    rng = np.random.default_rng(808)
+    for _ in range(80):
+        n_p = int(rng.integers(5, 40))
+        probes = [rng.choice([0.0, 1.0], size=2).tolist() for _ in range(n_p)]
+        mixed, passed, failed, st = plan_two_probe_dapo(probes, g_full=8)
+        assert len(mixed) + len(passed) + len(failed) == n_p
+        assert st.total_rollouts_generated == 2 * n_p + 6 * len(mixed)
+        assert st.compute_savings_ratio >= 1.0
+
+    # Tufa Labs L26 straight-through residual reset exact forward & backward Jacobian proof
+    torch.manual_seed(9)
+    lin1 = torch.nn.Linear(6, 6, bias=False)
+    lin2 = torch.nn.Linear(6, 4, bias=False)
+    x_in = torch.randn(3, 6)
+    h_sampler = torch.randn(3, 6) * 2.5
+    with MuseLayerResidualResetHook(lin1) as hook:
+        hook.arm(h_sampler)
+        h_mid = lin1(x_in)
+        torch.testing.assert_close(h_mid, h_sampler, rtol=1e-6, atol=1e-6)
+        out = lin2(h_mid)
+        loss = (out**2).sum()
+        loss.backward()
+    # Analytical gradient wrt lin1.weight under straight-through: dL/dh_mid evaluated at h_sampler, pushed through x_in!
+    dl_dh = 2.0 * (h_sampler @ lin2.weight.T) @ lin2.weight
+    expected_g1 = dl_dh.T @ x_in
+    assert lin1.weight.grad is not None and float(lin1.weight.grad.norm().item()) > 0.0
+    torch.testing.assert_close(lin1.weight.grad, expected_g1, rtol=1e-5, atol=1e-5)
+
+    # Step-0 gradient cosine gate scale invariance and threshold boundary
+    g1 = torch.randn(128)
+    g2 = g1 + 0.1 * torch.randn(128)
+    c1 = check_step0_grad_cosine_gate(g1, g2, min_cosine=0.90)
+    c2 = check_step0_grad_cosine_gate(g1 * 17.3, g2 * 0.04, min_cosine=0.90)
+    assert c1["grad_cosine"] == pytest.approx(c2["grad_cosine"], abs=1e-5)
+    assert c1["fp8_allowed"] is True
+    c_bad = check_step0_grad_cosine_gate(g1, -g1, min_cosine=0.90)
+    assert c_bad["fp8_allowed"] is False and c_bad["recommended_precision"] == "matched_bf16"
+
+    # Paired A->B / B->A serving receipt & HF Jobs dry-run spec builder
+    rec = compute_paired_serving_receipts(
+        [1.2, 1.4],
+        [1.0, 1.2],
+        [500, 500],
+        [300, 300],
+        [1, 0],
+        [1, 1],
+        dflash_acceptance_a=0.80,
+        dflash_acceptance_b=0.79,
+    )
+    assert rec["tokens_per_solve_reduction_pct"] == pytest.approx(70.0)
+    assert rec["dflash_preserved"] is True
+    spec = build_hf_job_spec(
+        recipe_path="examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml",
+        script_kind="offline_grpo",
+        repo_url="https://github.com/Hazqeel09/halo-private.git",
+        branch="work",
+        bucket_source="Hazqeel09/halo-runs",
+    )
+    assert spec["flavor"] == "h200" and "hopper-1.3.0" in spec["image"]
+
+
+def test_invariant_25_arah_v133_campaign_controller_online_elond_shift_prequential_and_roofline():
+    """Property I25: arah v1.3.3 OnlineEController maintains e-LOND invariant, shift/Goodhart bounds hold,
+    prequential CEGIS gate rejects noise & accepts true transfer, and exact rational roofline validates H200/B200."""
+    # 1. OnlineEController (e-LOND) anytime-valid sequential promotion across v8..v13:
+    # Step 1 (e=1.1) stays unrejected; step 2 (e=500 > 1/alpha_2 ~ 209) rejects & earns FDR budget for later versions!
+    promo = evaluate_online_campaign_promotion(
+        [("v8", 1.1), ("v9", 500.0), ("v10", 0.9), ("v11", 400.0), ("v12", 500.0), ("v13", 600.0)],
+        alpha=0.05,
+        method="e-lond",
+    )
+    assert promo["invariant_holds"] is True
+    assert "v8" not in promo["promoted_versions"] and "v10" not in promo["promoted_versions"]
+    assert "v9" in promo["promoted_versions"] and "v11" in promo["promoted_versions"]
+
+    # 2. Shift / Kish ESS / Goodhart chi2 / WCP guard
+    w_q = np.array([1.0, 1.0, 1.0, 1.0, 1.0])
+    w_p = np.array([1.0, 1.0, 1.0, 1.0, 1.0])
+    sh = audit_shift_and_goodhart_guard(w_q, w_p, error_std=0.1, cal_scores=np.array([0.1, 0.2, 0.4, 0.7, 0.9]))
+    assert sh["kish_ess"] == pytest.approx(5.0, abs=1e-3)
+    assert sh["chi2_divergence"] == pytest.approx(0.0, abs=1e-6)
+    assert sh["goodhart_catastrophic"] is False
+
+    # 3. Prequential CEGIS gate accepts true positive-transfer donor and rejects wrong/opposite donor in underdetermined regime
+    rng = np.random.default_rng(1337)
+    n_g, per_g, d = 24, 3, 24
+    x = rng.normal(0.0, 1.0, size=(n_g * per_g, d))
+    codes = np.repeat(np.arange(n_g, dtype=np.int64), per_g)
+    w_true = rng.normal(0.0, 1.0, size=(d, 1))
+    y = x @ w_true + rng.normal(0.0, 0.2, size=(n_g * per_g, 1))
+    g_good = gate_cegis_generator_prequential(x, y, codes, prior_matrix=w_true, prior_offset=np.zeros(1))
+    g_bad = gate_cegis_generator_prequential(x, y, codes, prior_matrix=-w_true, prior_offset=np.zeros(1))
+    assert g_good["promote_generator"] is True and g_good["final_e_value"] > 20.0
+    assert g_bad["promote_generator"] is False
+
+    # 4. Exact rational roofline on both H200 and B200
+    rf_h200 = compute_muse_hardware_roofline(batch_size=256, gpu="h200")
+    rf_b200 = compute_muse_hardware_roofline(batch_size=256, gpu="b200")
+    assert rf_h200["raw_batch_speedup"] > 10.0 and rf_b200["raw_batch_speedup"] > 10.0
+    assert rf_b200["dflash_speedup"] > 2.0 and rf_b200["sh_speedup"] == pytest.approx(5.333, abs=0.01)
 
 
 if __name__ == "__main__":

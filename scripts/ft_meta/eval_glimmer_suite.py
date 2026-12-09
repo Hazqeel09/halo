@@ -305,6 +305,7 @@ SUPPORTED_IFEVAL_IDS = frozenset(
         "length_constraints:number_words",
         "length_constraints:number_sentences",
         "length_constraints:number_paragraphs",
+        "length_constraints:nth_paragraph_first_word",
         "keywords:existence",
         "keywords:forbidden_words",
         "keywords:frequency",
@@ -314,6 +315,7 @@ SUPPORTED_IFEVAL_IDS = frozenset(
         "detectable_format:number_highlighted_sections",
         "detectable_format:title",
         "detectable_format:multiple_sections",
+        "detectable_format:constrained_response",
         "detectable_content:number_placeholders",
         "detectable_content:postscript",
         "change_case:english_uppercase",
@@ -322,8 +324,135 @@ SUPPORTED_IFEVAL_IDS = frozenset(
         "startend:end_checker",
         "startend:quotation",
         "combination:repeat_prompt",
+        "combination:two_responses",
+        "language:response_language",
     }
 )
+
+_CONSTRAINED_RESPONSES = frozenset({"my answer is yes.", "my answer is no.", "my answer is maybe."})
+
+# Deterministic zero-dependency Unicode script & Latin function-word language detector covering all Google IFEval codes.
+_SCRIPT_LANG_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
+    "zh": ((0x4E00, 0x9FFF), (0x3400, 0x4DBF)),
+    "ja": ((0x3040, 0x30FF),),
+    "ko": ((0xAC00, 0xD7AF), (0x1100, 0x11FF)),
+    "ar": ((0x0600, 0x06FF),),
+    "fa": ((0x0600, 0x06FF),),
+    "ur": ((0x0600, 0x06FF),),
+    "hi": ((0x0900, 0x097F),),
+    "mr": ((0x0900, 0x097F),),
+    "ne": ((0x0900, 0x097F),),
+    "bn": ((0x0980, 0x09FF),),
+    "pa": ((0x0A00, 0x0A7F),),
+    "gu": ((0x0A80, 0x0AFF),),
+    "ta": ((0x0B80, 0x0BFF),),
+    "te": ((0x0C00, 0x0C7F),),
+    "kn": ((0x0C80, 0x0CFF),),
+    "th": ((0x0E00, 0x0E7F),),
+    "el": ((0x0370, 0x03FF),),
+    "he": ((0x0590, 0x05FF),),
+    "ru": ((0x0400, 0x04FF),),
+    "uk": ((0x0400, 0x04FF),),
+    "bg": ((0x0400, 0x04FF),),
+}
+_LATIN_STOPWORDS: dict[str, frozenset[str]] = {
+    "en": frozenset({"the", "and", "that", "with", "for", "this", "from", "have", "are", "was", "were", "not", "you"}),
+    "es": frozenset(
+        {"el", "la", "los", "las", "que", "para", "con", "una", "por", "como", "pero", "más", "está", "son"}
+    ),
+    "fr": frozenset(
+        {"le", "la", "les", "des", "que", "dans", "pour", "avec", "une", "est", "sont", "pas", "plus", "sur"}
+    ),
+    "de": frozenset(
+        {"der", "die", "das", "und", "ist", "nicht", "mit", "für", "eine", "ein", "auf", "auch", "als", "sind"}
+    ),
+    "it": frozenset(
+        {"il", "lo", "la", "gli", "che", "per", "con", "una", "sono", "non", "più", "come", "anche", "della"}
+    ),
+    "pt": frozenset(
+        {"os", "as", "que", "para", "com", "uma", "por", "não", "mais", "como", "está", "são", "dos", "das"}
+    ),
+    "nl": frozenset(
+        {"de", "het", "een", "van", "en", "dat", "met", "voor", "zijn", "niet", "ook", "maar", "op", "aan"}
+    ),
+    "pl": frozenset(
+        {"nie", "się", "jest", "jak", "ale", "dla", "przez", "tego", "oraz", "tylko", "może", "bardzo", "które"}
+    ),
+    "tr": frozenset(
+        {"bir", "ve", "bu", "için", "ile", "olarak", "daha", "çok", "olan", "gibi", "kadar", "ancak", "değil"}
+    ),
+    "vi": frozenset(
+        {"của", "và", "các", "trong", "cho", "không", "được", "một", "với", "những", "người", "này", "khi"}
+    ),
+    "id": frozenset(
+        {"yang", "dan", "dari", "untuk", "dengan", "pada", "tidak", "dalam", "adalah", "ini", "itu", "juga"}
+    ),
+    "sw": frozenset({"na", "ya", "wa", "kwa", "katika", "ni", "kama", "lakini", "pia", "hii", "hiyo", "sana", "watu"}),
+    "sv": frozenset({"och", "att", "det", "som", "för", "med", "inte", "till", "den", "har", "är", "ett", "kan"}),
+    "fi": frozenset(
+        {"ja", "on", "että", "oli", "kun", "mutta", "myös", "vain", "kuin", "ovat", "hän", "tämä", "sekä"}
+    ),
+    "da": frozenset({"og", "det", "som", "for", "med", "ikke", "til", "den", "har", "er", "fra", "kan", "men"}),
+    "no": frozenset({"og", "det", "som", "for", "med", "ikke", "til", "den", "har", "er", "fra", "kan", "men"}),
+    "cs": frozenset({"že", "pro", "jsou", "jako", "ale", "byl", "není", "které", "nebo", "tento", "velmi", "také"}),
+    "ro": frozenset({"și", "care", "pentru", "este", "sunt", "sau", "dar", "mai", "fost", "într", "acest", "când"}),
+    "hu": frozenset({"és", "hogy", "nem", "egy", "vagy", "mint", "még", "csak", "volt", "van", "mert", "ezt"}),
+    "ca": frozenset({"els", "les", "que", "per", "amb", "una", "com", "més", "està", "són", "dels", "també"}),
+    "hr": frozenset({"je", "su", "za", "kao", "ali", "nije", "koji", "ili", "ovaj", "vrlo", "tako", "što"}),
+    "sk": frozenset({"že", "pre", "sú", "ako", "ale", "bol", "nie", "ktoré", "alebo", "tento", "veľmi", "tiež"}),
+    "lv": frozenset({"un", "ir", "ka", "par", "bet", "arī", "vai", "kas", "nav", "tikai", "ļoti", "kā"}),
+    "lt": frozenset({"ir", "kad", "yra", "bet", "taip", "arba", "kurie", "nėra", "tik", "labai", "kaip", "su"}),
+}
+
+
+def _detect_response_language(text: str, target_lang: str) -> bool:
+    """Zero-dependency deterministic ISO-639-1 language check for Google IFEval ``language:response_language``."""
+    lang = target_lang.strip().lower().split("-")[0]
+    if not text.strip() or not lang:
+        return False
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    if lang in _SCRIPT_LANG_RANGES:
+        ranges = _SCRIPT_LANG_RANGES[lang]
+        hits = sum(1 for ch in letters if any(lo <= ord(ch) <= hi for lo, hi in ranges))
+        if lang == "ja":
+            cjk_hits = sum(1 for ch in letters if (0x3040 <= ord(ch) <= 0x30FF) or (0x4E00 <= ord(ch) <= 0x9FFF))
+            return hits >= 1 and (cjk_hits / len(letters)) >= 0.5
+        if lang == "zh":
+            kana = sum(1 for ch in letters if 0x3040 <= ord(ch) <= 0x30FF)
+            return kana == 0 and (hits / len(letters)) >= 0.5
+        if lang in ("uk", "ru", "bg") and (hits / len(letters)) >= 0.5:
+            low = text.lower()
+            if lang == "uk":
+                return any(ch in low for ch in ("є", "ї", "і", "ґ")) or "що" in low or "це" in low
+            if lang == "ru":
+                return not any(ch in low for ch in ("є", "ї", "ґ"))
+            return True
+        if lang in ("fa", "ur", "ar") and (hits / len(letters)) >= 0.5:
+            if lang == "fa":
+                return any(ch in text for ch in ("پ", "چ", "ژ", "گ", "ی")) or "است" in text
+            if lang == "ur":
+                return any(ch in text for ch in ("ٹ", "ڈ", "ڑ", "ے", "ں")) or "ہے" in text
+            return True
+        return (hits / len(letters)) >= 0.5
+
+    latin = sum(1 for ch in letters if ord(ch) < 0x0250 or (0x1E00 <= ord(ch) <= 0x1EFF))
+    if latin / len(letters) < 0.6:
+        return False
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    if not words:
+        return False
+    if lang not in _LATIN_STOPWORDS:
+        return True
+    scores = {code: sum(1 for w in words if w in sw) for code, sw in _LATIN_STOPWORDS.items()}
+    best_score = max(scores.values())
+    if best_score == 0:
+        return False
+    target_score = scores[lang]
+    if lang in ("da", "no"):
+        return max(scores["da"], scores["no"]) == best_score and target_score > 0
+    return target_score == best_score and target_score >= 1
 
 
 def _check_relation(count: int, target: int, relation: str | None) -> bool:
@@ -338,7 +467,7 @@ def _check_relation(count: int, target: int, relation: str | None) -> bool:
 
 
 def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, Any]) -> bool:
-    """Exact pure-Python verifier for official Google IFEval programmatic constraints."""
+    """Exact pure-Python verifier for ALL 25 official Google IFEval programmatic constraints."""
     text = response.strip()
     if instruction_id == "punctuation:no_comma":
         return "," not in text
@@ -349,11 +478,25 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         sents = [s for s in re.split(r"[.!?]+(?:\s+|$)", text) if s.strip()]
         return _check_relation(len(sents), int(kw.get("num_sentences") or 0), kw.get("relation"))
     if instruction_id == "length_constraints:number_paragraphs":
-        paras = [p for p in re.split(r"\s*\*\*\*\s*", text) if p.strip()]
-        return len(paras) == int(kw.get("num_paragraphs") or 1)
+        raw_paras = re.split(r"\s*\*\*\*\s*", text)
+        if not raw_paras or any(not p.strip() for p in raw_paras):
+            return False
+        return len(raw_paras) == int(kw.get("num_paragraphs") or 1)
+    if instruction_id == "length_constraints:nth_paragraph_first_word":
+        paras = [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
+        num_p = int(kw.get("num_paragraphs") or 0)
+        nth = int(kw.get("nth_paragraph") or 0)
+        first_word = str(kw.get("first_word") or "").strip().lower()
+        if num_p <= 0 or nth <= 0 or nth > num_p or not first_word or len(paras) != num_p:
+            return False
+        m = re.match(r"^[^\w]*(\w+)", paras[nth - 1])
+        return bool(m and m.group(1).lower() == first_word)
     if instruction_id == "keywords:existence":
+        kws = [str(w).strip().lower() for w in (kw.get("keywords") or []) if str(w).strip()]
+        if not kws:
+            return False
         low = text.lower()
-        return all(str(w).lower() in low for w in (kw.get("keywords") or []))
+        return all(bool(re.search(rf"\b{re.escape(w)}\b", low)) for w in kws)
     if instruction_id == "keywords:forbidden_words":
         low = text.lower()
         return all(not re.search(rf"\b{re.escape(str(w).lower())}\b", low) for w in (kw.get("forbidden_words") or []))
@@ -367,7 +510,7 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         return _check_relation(cnt, int(kw.get("let_frequency") or 0), kw.get("let_relation"))
     if instruction_id == "detectable_format:json_format":
         cand = text
-        m = re.match(r"^```(?:json)?\s*\n(.*?)\n```$", cand, flags=re.DOTALL | re.IGNORECASE)
+        m = re.match(r"^```(?:json)?\s*\n?(.*?)\n?```$", cand, flags=re.DOTALL | re.IGNORECASE)
         if m:
             cand = m.group(1).strip()
         try:
@@ -379,14 +522,18 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         bullets = re.findall(r"(?m)^\s*(?:\*|-)\s+\S+", text)
         return len(bullets) == int(kw.get("num_bullets") or 0)
     if instruction_id == "detectable_format:number_highlighted_sections":
-        hits = re.findall(r"\*[^*\n]+\*", text)
+        hits = re.findall(r"\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n]+\*(?!\*)", text)
         return len(hits) >= int(kw.get("num_highlights") or 1)
     if instruction_id == "detectable_format:title":
         return bool(re.search(r"<<[^<>\n]+>>", text))
     if instruction_id == "detectable_format:multiple_sections":
         splitter = str(kw.get("section_spliter") or "SECTION").strip()
+        splitter = re.sub(r"\s+X$", "", splitter, flags=re.IGNORECASE).strip() or "SECTION"
         hits = re.findall(rf"(?i)\b{re.escape(splitter)}\s+\d+", text)
         return len(hits) >= int(kw.get("num_sections") or 1)
+    if instruction_id == "detectable_format:constrained_response":
+        low = text.lower()
+        return any(opt in low for opt in _CONSTRAINED_RESPONSES)
     if instruction_id == "detectable_content:number_placeholders":
         return len(re.findall(r"\[[^\[\]\n]+\]", text)) >= int(kw.get("num_placeholders") or 1)
     if instruction_id == "detectable_content:postscript":
@@ -402,12 +549,21 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         return _check_relation(len(caps), int(kw.get("capital_frequency") or 0), kw.get("capital_relation"))
     if instruction_id == "startend:end_checker":
         ep = str(kw.get("end_phrase") or "").strip().lower()
+        if not ep:
+            return False
         return text.lower().rstrip("\"' ").endswith(ep.rstrip("\"' "))
     if instruction_id == "startend:quotation":
         return len(text) >= 2 and text[0] == '"' and text[-1] == '"'
     if instruction_id == "combination:repeat_prompt":
         pr = str(kw.get("prompt_to_repeat") or "").strip().lower()
+        if not pr:
+            return False
         return text.lower().startswith(pr)
+    if instruction_id == "combination:two_responses":
+        parts = [p.strip() for p in re.split(r"\*{6}", text)]
+        return len(parts) == 2 and bool(parts[0]) and bool(parts[1]) and parts[0].lower() != parts[1].lower()
+    if instruction_id == "language:response_language":
+        return _detect_response_language(text, str(kw.get("language") or ""))
     return False
 
 
@@ -573,6 +729,87 @@ def certify_paired(
     }
 
 
+BENCHMARK_ALIASES: dict[str, str] = {
+    "gpqa": "gpqa_diamond",
+    "gpqa-diamond": "gpqa_diamond",
+    "math": "math500",
+    "mmlu": "mmlu_pro",
+}
+KNOWN_BENCHMARKS = frozenset({"math500", "aime24", "aime25", "humaneval", "gpqa_diamond", "mmlu_pro", "ifeval"})
+
+
+def normalize_benchmark_names(raw: str) -> set[str]:
+    """Resolve CLI benchmark aliases (e.g. ``gpqa`` -> ``gpqa_diamond``) and reject unknown names loudly."""
+    resolved: set[str] = set()
+    unknown: list[str] = []
+    for tok in raw.split(","):
+        key = tok.strip().lower()
+        if not key:
+            continue
+        canon = BENCHMARK_ALIASES.get(key, key)
+        if canon not in KNOWN_BENCHMARKS:
+            unknown.append(tok.strip())
+        else:
+            resolved.add(canon)
+    if unknown:
+        raise ValueError(f"Unknown benchmark names {unknown}; supported: {sorted(KNOWN_BENCHMARKS)}")
+    return resolved
+
+
+def decompose_strict_vs_flexible(
+    base_flex: Sequence[int],
+    base_strict: Sequence[int],
+    cand_flex: Sequence[int],
+    cand_strict: Sequence[int],
+) -> dict[str, Any]:
+    """Tufa Labs strict-vs-flexible decomposition: separates genuine reasoning wins (``flex_incorrect -> strict_correct``)
+    from formatting-only wins (``flex_correct -> strict_correct``) with exact accounting conservation."""
+    n = len(base_flex)
+    if not (len(base_strict) == len(cand_flex) == len(cand_strict) == n):
+        raise ValueError("All four outcome vectors must share identical length.")
+    for name, seq in (
+        ("base_flex", base_flex),
+        ("base_strict", base_strict),
+        ("cand_flex", cand_flex),
+        ("cand_strict", cand_strict),
+    ):
+        for v in seq:
+            if v not in (0, 1):
+                raise ValueError(f"{name} must contain binary 0/1 outcomes, got {v!r}")
+    for i in range(n):
+        if base_strict[i] > base_flex[i] or cand_strict[i] > cand_flex[i]:
+            raise ValueError(f"Strict outcome cannot exceed flexible outcome at index {i}.")
+
+    reasoning_wins = 0
+    formatting_wins = 0
+    strict_losses = 0
+    both_strict = 0
+    for bf, bs, _cf, cs in zip(base_flex, base_strict, cand_flex, cand_strict, strict=True):
+        if bs == 0 and cs == 1:
+            if bf == 0:
+                reasoning_wins += 1
+            else:
+                formatting_wins += 1
+        elif bs == 1 and cs == 0:
+            strict_losses += 1
+        elif bs == 1 and cs == 1:
+            both_strict += 1
+    total_wins = reasoning_wins + formatting_wins
+    return {
+        "n": n,
+        "base_strict_rate": round(sum(base_strict) / max(1, n), 4),
+        "cand_strict_rate": round(sum(cand_strict) / max(1, n), 4),
+        "base_flex_rate": round(sum(base_flex) / max(1, n), 4),
+        "cand_flex_rate": round(sum(cand_flex) / max(1, n), 4),
+        "strict_wins_from_flex_incorrect": reasoning_wins,
+        "strict_wins_from_flex_correct": formatting_wins,
+        "strict_losses": strict_losses,
+        "both_strict": both_strict,
+        "net_strict_gain": total_wins - strict_losses,
+        "genuine_reasoning_share": round(reasoning_wins / total_wins, 4) if total_wins > 0 else 0.0,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Evaluate Muse-Glimmer-30B base or LoRA adapters on sealed benchmarks.")
     p.add_argument("--model_name_or_path", default=DEFAULT_MODEL_ID)
@@ -583,10 +820,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benchmarks", default="math500,aime24,aime25,humaneval,gpqa_diamond,mmlu_pro,ifeval")
     p.add_argument("--math_offset", type=int, default=0)
     p.add_argument("--math_limit", type=int, default=500)
+    p.add_argument("--math_max_new", type=int, default=768)
+    p.add_argument("--aime_max_new", type=int, default=1536)
+    p.add_argument("--gpqa_max_new", type=int, default=1024)
+    p.add_argument("--effort_override", default=None, choices=["low", "medium", "high", "xhigh"])
+    p.add_argument("--dual_cap", action="store_true", help="Also run 4096t generous-cap passes on MATH/AIME/GPQA.")
     p.add_argument("--humaneval_limit", type=int, default=164)
     p.add_argument("--gpqa_limit", type=int, default=198)
     p.add_argument("--mmlu_limit", type=int, default=128)
-    p.add_argument("--ifeval_limit", type=int, default=128)
+    p.add_argument("--ifeval_limit", type=int, default=541)
     p.add_argument("--pass_k", type=int, default=4)
     p.add_argument("--multi_math_limit", type=int, default=100)
     p.add_argument("--seed", type=int, default=None, help="Optional single seed (overrides --seeds).")
@@ -617,6 +859,13 @@ def _compare_reports(baseline_path: str, candidate_path: str) -> dict[str, Any]:
     ):
         if key in base and key in cand and "outcomes" in base[key] and "outcomes" in cand[key]:
             out[key] = certify_paired(cand[key]["outcomes"], base[key]["outcomes"])
+            if "strict_outcomes" in base[key] and "strict_outcomes" in cand[key]:
+                out[key]["strict_vs_flex"] = decompose_strict_vs_flexible(
+                    base[key]["outcomes"],
+                    base[key]["strict_outcomes"],
+                    cand[key]["outcomes"],
+                    cand[key]["strict_outcomes"],
+                )
             pooled_a.extend(cand[key]["outcomes"])
             pooled_b.extend(base[key]["outcomes"])
     if pooled_a:
@@ -681,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.adapter_path:
             model = PeftModel.from_pretrained(model, args.adapter_path).eval()
 
-    benchmarks = {b.strip() for b in args.benchmarks.split(",") if b.strip()}
+    benchmarks = normalize_benchmark_names(args.benchmarks)
     seeds = (
         (int(args.seed),)
         if args.seed is not None
@@ -774,6 +1023,7 @@ def main(argv: list[str] | None = None) -> int:
             "correct": int(sum(outcomes)),
             "mean_tokens": round(float(np.mean(tok_lens)), 1) if tok_lens else 0.0,
             "outcomes": outcomes,
+            "strict_outcomes": strict_outcomes,
         }
 
     def _eval_math_multi(
@@ -822,52 +1072,90 @@ def main(argv: list[str] | None = None) -> int:
         items = [
             {"problem": ds[i]["problem"], "answer": str(ds[i]["answer"]).strip()} for i in range(args.math_offset, end)
         ]
-        report["math500_greedy"] = _eval_math_greedy(items, effort="low", max_new=768)
+        math_eff = args.effort_override or "low"
+        report["math500_greedy"] = _eval_math_greedy(items, effort=math_eff, max_new=args.math_max_new)
+        if args.dual_cap:
+            report["math500_greedy_4096"] = _eval_math_greedy(
+                items, effort=args.effort_override or "high", max_new=4096
+            )
         if args.pass_k > 1 and args.multi_math_limit > 0:
             report["math500_multi"] = _eval_math_multi(
-                items[: args.multi_math_limit], effort="low", max_new=768, use_seeds=seeds
+                items[: args.multi_math_limit], effort=math_eff, max_new=args.math_max_new, use_seeds=seeds
             )
 
     if "aime24" in benchmarks:
         ds = load_dataset("HuggingFaceH4/aime_2024", split="train")
         items = [{"problem": row["problem"], "answer": str(row["answer"]).strip()} for row in ds]
-        report["aime24_greedy"] = _eval_math_greedy(items, effort="medium", max_new=1536)
+        aime_eff = args.effort_override or "medium"
+        report["aime24_greedy"] = _eval_math_greedy(items, effort=aime_eff, max_new=args.aime_max_new)
+        if args.dual_cap:
+            report["aime24_greedy_4096"] = _eval_math_greedy(
+                items, effort=args.effort_override or "xhigh", max_new=4096
+            )
         if args.pass_k > 1:
-            report["aime24_multi"] = _eval_math_multi(items, effort="medium", max_new=1536, use_seeds=(seeds[0],))
+            report["aime24_multi"] = _eval_math_multi(
+                items, effort=aime_eff, max_new=args.aime_max_new, use_seeds=(seeds[0],)
+            )
 
     if "aime25" in benchmarks:
         ds = load_dataset("math-ai/aime25", split="test")
         items = [{"problem": row["problem"], "answer": str(row["answer"]).strip()} for row in ds]
-        report["aime25_greedy"] = _eval_math_greedy(items, effort="medium", max_new=1536)
+        aime_eff = args.effort_override or "medium"
+        report["aime25_greedy"] = _eval_math_greedy(items, effort=aime_eff, max_new=args.aime_max_new)
+        if args.dual_cap:
+            report["aime25_greedy_4096"] = _eval_math_greedy(
+                items, effort=args.effort_override or "xhigh", max_new=4096
+            )
         if args.pass_k > 1:
-            report["aime25_multi"] = _eval_math_multi(items, effort="medium", max_new=1536, use_seeds=(seeds[0],))
+            report["aime25_multi"] = _eval_math_multi(
+                items, effort=aime_eff, max_new=args.aime_max_new, use_seeds=(seeds[0],)
+            )
 
     if "gpqa_diamond" in benchmarks:
         ds = load_dataset("fingertap/GPQA-Diamond", split="test")
         items = [ds[i] for i in range(min(args.gpqa_limit, len(ds)))]
-        prompts = [
-            _render(
-                "Answer the following graduate-level science multiple-choice question. Reason carefully step by step, "
-                "then put ONLY the single capital letter (A, B, C, or D) of the correct option inside \\boxed{}.\n\n"
-                + str(row["question"]),
-                effort="medium",
-            )
-            for row in items
-        ]
-        outcomes = []
-        for start in range(0, len(prompts), args.batch_size):
-            batch_txt = prompts[start : start + args.batch_size]
-            raws, _tids = _generate_batch(batch_txt, max_length=2048, max_new=1024, do_sample=False)
-            for j, raw_sp in enumerate(raws):
-                reasoning, content = parse_muse_generation(raw_sp)
-                pred = extract_mcq_letter(content, reasoning)
-                outcomes.append(1 if pred == str(items[start + j]["answer"]).strip().upper() else 0)
-        report["gpqa_diamond_greedy"] = {
-            "n": len(items),
-            "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
-            "correct": int(sum(outcomes)),
-            "outcomes": outcomes,
-        }
+
+        def _eval_gpqa(*, effort: str, max_new: int) -> dict[str, Any]:
+            prompts = [
+                _render(
+                    "Answer the following graduate-level science multiple-choice question. Reason carefully step by step, "
+                    "then put ONLY the single capital letter (A, B, C, or D) of the correct option inside \\boxed{}.\n\n"
+                    + str(row["question"]),
+                    effort=effort,
+                )
+                for row in items
+            ]
+            outcomes_g: list[int] = []
+            strict_g: list[int] = []
+            tok_lens_g: list[int] = []
+            closed_g = 0
+            for start in range(0, len(prompts), args.batch_size):
+                batch_txt = prompts[start : start + args.batch_size]
+                raws, tids = _generate_batch(batch_txt, max_length=2048, max_new=max_new, do_sample=False)
+                for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
+                    tok_lens_g.append(len(out_toks))
+                    reasoning, content = parse_muse_generation(raw_sp)
+                    if content.strip():
+                        closed_g += 1
+                    gold = str(items[start + j]["answer"]).strip().upper()
+                    pred = extract_mcq_letter(content, reasoning)
+                    pred_strict = extract_mcq_letter(content, "")
+                    outcomes_g.append(1 if pred == gold else 0)
+                    strict_g.append(1 if pred_strict == gold else 0)
+            return {
+                "n": len(items),
+                "pass_at_1": round(float(np.mean(outcomes_g)), 4) if outcomes_g else 0.0,
+                "strict_content_boxed_pass1": round(float(np.mean(strict_g)), 4) if strict_g else 0.0,
+                "content_closed_rate": round(closed_g / max(1, len(items)), 4),
+                "mean_tokens": round(float(np.mean(tok_lens_g)), 1) if tok_lens_g else 0.0,
+                "correct": int(sum(outcomes_g)),
+                "outcomes": outcomes_g,
+                "strict_outcomes": strict_g,
+            }
+
+        report["gpqa_diamond_greedy"] = _eval_gpqa(effort=args.effort_override or "medium", max_new=args.gpqa_max_new)
+        if args.dual_cap:
+            report["gpqa_diamond_greedy_4096"] = _eval_gpqa(effort=args.effort_override or "xhigh", max_new=4096)
 
     if "humaneval" in benchmarks:
         ds = load_dataset("openai/openai_humaneval", split="test")
@@ -935,6 +1223,7 @@ def main(argv: list[str] | None = None) -> int:
         prompts = [_render(str(row["prompt"]), effort="low") for row in items]
         outcomes = []
         boxed_leak = 0
+        atem_leak = 0
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
             raws, _tids = _generate_batch(batch_txt, max_length=1024, max_new=768, do_sample=False)
@@ -942,12 +1231,15 @@ def main(argv: list[str] | None = None) -> int:
                 _r, content = parse_muse_generation(raw_sp)
                 if "\\boxed{" in content:
                     boxed_leak += 1
+                if "<atem:" in content:
+                    atem_leak += 1
                 outcomes.append(1 if verify_ifeval_row(content, items[start + j]) else 0)
         report["ifeval_greedy"] = {
             "n": len(items),
             "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
             "correct": int(sum(outcomes)),
             "spurious_boxed_rate": round(boxed_leak / max(1, len(items)), 4),
+            "spurious_atem_rate": round(atem_leak / max(1, len(items)), 4),
             "outcomes": outcomes,
         }
 

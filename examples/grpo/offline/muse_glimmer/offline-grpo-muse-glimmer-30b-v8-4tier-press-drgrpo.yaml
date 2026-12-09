@@ -1,0 +1,73 @@
+# v8.0 Utmost-ROI — 4-Tier Effort (low/med/high/xhigh) + Exact Single-SVD LOO-PRESS + NNLS-Ridge Chamberlain +
+# Domain-Stratified Std-Free EB-Dr.GRPO + Full 25-Family Multi-IF on meta-models/Muse-Glimmer-30B.
+# Zero Modal overage: runs natively on 1x H200 (141 GB, HF Jobs / NVIDIA Brev) with matched bf16 precision and
+# gentle KL anchor (kl_beta=0.01, Tufa Labs Appendix A2).
+# Rollouts: python scripts/ft_meta/vllm_dapo_rollouts.py --prompts_jsonl v8_train.jsonl --vllm_url <URL> ...
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+
+# --- Dataset ---
+dataset:
+- path/to/v8_curated_dapo_clean.jsonl
+reasoning_effort_field: effort
+test_size: 0.02
+
+# --- Exact Single-SVD LOO-PRESS + NNLS-Ridge + Domain-Stratified Std-Free EB-Dr.GRPO ---
+loss_type: dr_grpo
+policy_gradient_formulation: reinforce
+drop_degenerate_groups: true
+min_log_prob: -4.0
+kl_beta: 0.01
+confounder_debias: true
+confounder_auto_ridge: true
+concise_pass_weight: 0.20
+james_stein_baseline: true
+james_stein_prior_strength: 0.5
+james_stein_std_free: true
+negative_exclude_eos: true
+fork_entropy_quantile: 0.80
+fork_entropy_boost: 1.5
+use_chunked_grpo_logprobs: true
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training (1.0 Single Epoch, 64-Row Effective Batch for bf16 Muse-Glimmer Stability) ---
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+num_train_epochs: 1.0
+max_grad_norm: 1.0
+max_prompt_length: 2048
+max_completion_length: 4096
+
+# --- Output & Logging ---
+output_dir: checkpoints/v8-4tier-press-eb-drgrpo-muse-glimmer-30b
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- Chat Template ---
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true

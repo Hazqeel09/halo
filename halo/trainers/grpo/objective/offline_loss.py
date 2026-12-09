@@ -68,6 +68,38 @@ def fork_entropy_credit_weights(
 
 
 @torch.no_grad()
+def dr_fork_credit_weights(
+    rejected_mask: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    boost: float,
+    entropies: torch.Tensor | None = None,
+    quantile: float = 0.0,
+    entropy_mix: float = 0.5,
+) -> torch.Tensor:
+    """Zero-host-sync vectorized IFS-Fork credit weights ``[B, T]`` combining DFlash drafter rejections with optional
+    top-quantile token entropy while strictly conserving per-row active mean 1.0 and row sum ``eff_len``."""
+    active = mask.to(torch.bool)
+    weights = active.to(torch.float32)
+    if boost <= 0.0 or active.size(1) == 0:
+        return weights
+    rej = rejected_mask.to(torch.bool) & active
+    n_active = active.sum(dim=1)
+    n_rej = rej.sum(dim=1)
+    # Only boost rows with strict interior rejection contrast (0 < n_rej < n_active); otherwise fall back cleanly.
+    has_contrast = ((n_rej > 0) & (n_rej < n_active)).unsqueeze(1)
+    w_raw = torch.where(rej, torch.full_like(weights, 1.0 + float(boost)), weights)
+    mean_w = (w_raw * weights).sum(dim=1, keepdim=True) / n_active.clamp(min=1).to(torch.float32).unsqueeze(1)
+    dr_w = torch.where(has_contrast & active, w_raw / mean_w.clamp(min=1e-9), weights)
+    if entropies is None or quantile <= 0.0:
+        return dr_w
+    mix = float(min(max(entropy_mix, 0.0), 1.0))
+    ent_w = fork_entropy_credit_weights(entropies, active, quantile=quantile, boost=boost)
+    # Convex combination of two exact mean-1 active vectors preserves exact mean 1.0 and exact sum eff_len.
+    return torch.where(active, (1.0 - mix) * dr_w + mix * ent_w, torch.zeros_like(dr_w))
+
+
+@torch.no_grad()
 def pg_token_weights(
     completion_ids: torch.Tensor,
     completion_mask: torch.Tensor,
@@ -77,16 +109,28 @@ def pg_token_weights(
     fork_entropy_quantile: float = 0.0,
     fork_entropy_boost: float = 1.0,
     stop_ids: torch.Tensor | None = None,
+    dr_fork_mask: torch.Tensor | None = None,
+    dr_fork_entropy_mix: float = 0.5,
 ) -> torch.Tensor | None:
-    """Combined per-token PG weights: excludes negative-row stop tokens BEFORE mean-1 fork-entropy normalization so
-    active non-stop tokens preserve exact mean 1.0 and exact row sum equal to ``eff_len``."""
+    """Combined per-token PG weights: excludes negative-row stop tokens BEFORE mean-1 fork-entropy or DFlash-rejection
+    normalization so active non-stop tokens preserve exact mean 1.0 and exact row sum equal to ``eff_len``."""
     exclude_eos = stop_ids is not None and stop_ids.numel() > 0
-    if fork_entropy_quantile <= 0.0 and not exclude_eos:
+    use_dr_fork = dr_fork_mask is not None and fork_entropy_boost > 0.0
+    if fork_entropy_quantile <= 0.0 and not exclude_eos and not use_dr_fork:
         return None
     effective_mask = completion_mask.to(torch.bool)
     if exclude_eos:
         neg_stop = (advantages < 0).unsqueeze(1) & torch.isin(completion_ids, stop_ids)
         effective_mask = effective_mask & ~neg_stop
+    if use_dr_fork:
+        return dr_fork_credit_weights(
+            dr_fork_mask,
+            effective_mask,
+            boost=fork_entropy_boost,
+            entropies=entropies,
+            quantile=fork_entropy_quantile,
+            entropy_mix=dr_fork_entropy_mix,
+        )
     if fork_entropy_quantile > 0.0 and entropies is not None:
         return fork_entropy_credit_weights(
             entropies, effective_mask, quantile=fork_entropy_quantile, boost=fork_entropy_boost
