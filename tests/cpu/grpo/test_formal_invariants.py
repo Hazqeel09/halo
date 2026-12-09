@@ -70,6 +70,13 @@ from scripts.ft_meta.crawl_frontier_science import (
     extract_verifiable_items,
     strip_project_euler_html,
 )
+from scripts.ft_meta.eval_frontier_2026_vllm import (
+    main as eval_2026_main,
+)
+from scripts.ft_meta.eval_frontier_2026_vllm import (
+    match_theoremqa_bool,
+    stratified_round_robin,
+)
 from scripts.ft_meta.eval_glimmer_suite import (
     SUPPORTED_IFEVAL_IDS,
     certify_paired,
@@ -114,6 +121,7 @@ from scripts.ft_meta.probe_sd_calibrator import (
     format_cf_sdpo_teacher_prompt,
     weighted_conformal_abstention_threshold,
 )
+from scripts.ft_meta.reproduce_champion import _resolve_dataset_ref, build_reproduction_plan
 from scripts.ft_meta.vllm_dapo_rollouts import (
     MuseLayerResidualResetHook,
     check_step0_grad_cosine_gate,
@@ -2641,6 +2649,54 @@ def test_invariant_40_exact_google_ifeval_25_ids_include_english_capital():
     assert verify_ifeval_instruction("ALL CAPS ENGLISH RESPONSE 2026!", "change_case:english_capital", {}) is True
     assert verify_ifeval_instruction("Mixed Case English Response", "change_case:english_capital", {}) is False
     assert verify_ifeval_instruction("12345 !!!", "change_case:english_capital", {}) is False
+
+
+def test_invariant_41_clean_checkout_eval_and_reproduce_contracts(tmp_path):
+    """Property I41 (clean-checkout judge rerun contract): eval_frontier_2026_vllm and reproduce_champion MUST
+    support HF Hub dataset/adapter refs without local-only paths, enforce deterministic round-robin stratification,
+    and validate strict boolean matching & invalid-benchmark rejection."""
+    # 1. HF repo IDs pass through untouched while local files resolve cleanly
+    assert _resolve_dataset_ref("Hazqeel09/muse-glimmer-rlvr-v13") == "Hazqeel09/muse-glimmer-rlvr-v13"
+    local_ds = tmp_path / "ds.jsonl"
+    local_ds.write_text("{}\n", encoding="utf-8")
+    assert _resolve_dataset_ref(str(local_ds)) == str(local_ds.resolve())
+
+    # 2. Dry-run CLI contract for judge rerun script (accepts --adapter_path & multi-seed --seeds!)
+    dry_out = tmp_path / "dry_eval.json"
+    rc = eval_2026_main(
+        [
+            "--adapter_path",
+            "Hazqeel09/muse-glimmer-30b-champion-lora",
+            "--benchmarks",
+            "aime_2026,hmmt_feb_2026,ifeval_541",
+            "--seeds",
+            "42,137,2026",
+            "--output_json",
+            str(dry_out),
+            "--dry_run",
+        ]
+    )
+    assert rc == 0 and dry_out.exists()
+    rep = json.loads(dry_out.read_text(encoding="utf-8"))
+    assert rep["seeds"] == [42, 137, 2026] and rep["benchmarks"] == ["aime_2026", "hmmt_feb_2026", "ifeval_541"]
+
+    # 3. Unknown benchmark MUST fail loudly; stratification balances evenly; TheoremQA bool matching is exact
+    with pytest.raises(ValueError, match="Unknown benchmark"):
+        eval_2026_main(["--benchmarks", "not_a_real_bench", "--output_json", str(dry_out), "--dry_run"])
+    rows = [{"cat": c, "i": i} for c in ("A", "B", "C") for i in range(10)]
+    strat = stratified_round_robin(rows, "cat", 9)
+    assert [r["cat"] for r in strat] == ["A", "B", "C"] * 3
+    assert match_theoremqa_bool("True.", "True") and match_theoremqa_bool("no", "False")
+    assert not match_theoremqa_bool("True", "False") and not match_theoremqa_bool(None, "True")
+
+    # 4. Multi-stage reproduction plan preserves HF Hub dataset references cleanly
+    plan = build_reproduction_plan(
+        repo=Path("/home/hazq/Documents/halo/halo-private"),
+        work_dir=tmp_path / "repro",
+        stage_datasets=["Hazqeel09/stage1", "Hazqeel09/stage2"],
+        stage_configs=[tmp_path / "s1_grpo.yaml", tmp_path / "s2_sdpo.yaml"],
+    )
+    assert len(plan) == 3 and plan[0]["dataset"] == "Hazqeel09/stage1" and plan[1]["kind"] == "self_distill"
 
 
 if __name__ == "__main__":

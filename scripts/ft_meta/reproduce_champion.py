@@ -36,11 +36,17 @@ def _provenance(repo: Path) -> dict[str, Any]:
     }
 
 
+def _resolve_dataset_ref(raw: str) -> str:
+    """Keep HuggingFace dataset IDs intact while resolving existing local paths cleanly."""
+    p = Path(raw)
+    return str(p.resolve()) if p.exists() else raw
+
+
 def build_reproduction_plan(
     *,
     repo: Path,
     work_dir: Path,
-    stage_datasets: list[Path],
+    stage_datasets: list[str | Path],
     stage_configs: list[Path],
     target_rank: int = 64,
 ) -> list[dict[str, Any]]:
@@ -128,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     plan = build_reproduction_plan(
         repo=repo,
         work_dir=work_dir,
-        stage_datasets=[Path(p).resolve() for p in args.stage_datasets],
+        stage_datasets=[_resolve_dataset_ref(p) for p in args.stage_datasets],
         stage_configs=[Path(p).resolve() for p in args.stage_configs],
         target_rank=args.target_rank,
     )
