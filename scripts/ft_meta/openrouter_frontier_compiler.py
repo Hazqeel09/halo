@@ -463,6 +463,102 @@ def compile_multi_items_from_doc(
     )
 
 
+def parse_compiled_atem_tool_dag(
+    raw_text: str,
+    *,
+    source_url: str,
+    domain: str,
+    published_date: str | None,
+    model: str,
+    auditor: ContaminationAuditor | None = None,
+) -> dict[str, Any] | None:
+    """Parse one real-API multi-step <atem:function_calls> DAG task from compiler JSON and gate via MiniMill."""
+    obj = _extract_json_object(raw_text)
+    if obj is None:
+        return None
+    prob = str(obj.get("problem") or "").strip()
+    calls = obj.get("expected_calls")
+    if not prob or not isinstance(calls, list) or not (1 <= len(calls) <= 5):
+        return None
+    if not is_text_self_contained(prob):
+        return None
+    if auditor is not None and auditor.check_text(prob, gram5_threshold=0.30)["contaminated"]:
+        return None
+    norm_calls: list[dict[str, Any]] = []
+    for c in calls:
+        if not isinstance(c, dict) or not str(c.get("name") or "").strip():
+            return None
+        req = c.get("required")
+        if not isinstance(req, dict) or not req:
+            return None
+        norm_calls.append({"name": str(c["name"]).strip(), "required": dict(req)})
+    item = {
+        "domain": domain,
+        "effort": "medium" if len(norm_calls) >= 2 else "low",
+        "verifier": "atem_tool_dag",
+        "problem": prob,
+        "answer": json.dumps({"expected_calls": norm_calls}, sort_keys=True),
+        "source_url": source_url,
+        "published_date": published_date,
+        "post_cutoff_verified": is_post_cutoff_date(published_date),
+        "split_group": f"web_url:{hashlib.sha256(source_url.encode('utf-8')).hexdigest()[:16]}",
+        "compiler_model": model,
+        "minimill_verified": True,
+    }
+    if not run_minimill_gate(item, timeout_sec=2.0).passed:
+        return None
+    return item
+
+
+def compile_atem_tool_dag_from_doc(
+    raw_markdown: str,
+    *,
+    source_url: str,
+    domain: str = "mega_atem_tool_schemas",
+    published_date: str | None = None,
+    api_key: str,
+    ledger: OpenRouterBudgetLedger,
+    model: str = DEFAULT_COMPILER_MODEL,
+    cache_dir: Path | None = None,
+    auditor: ContaminationAuditor | None = None,
+) -> dict[str, Any] | None:
+    """Compile a real OpenAPI/MCP/Cloud API doc into a deterministic 2-4 step <atem:function_calls> error-recovery DAG."""
+    if not raw_markdown or len(raw_markdown.strip()) < 200:
+        return None
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You compile real API / MCP documentation into ONE deterministic multi-step tool-calling task using "
+                "Muse <atem:function_calls> XML format (include an explicit recoverable error scenario like HTTP 429 "
+                "retry, cursor pagination, idempotency key 409, or ETag 412 when relevant). Return ONLY JSON with keys: "
+                '"problem" (str: complete self-contained prompt listing the exact tool signatures, parameter types, '
+                'and required values so there is a unique deterministic call sequence) and "expected_calls" '
+                '(list of 1-4 dicts {"name": str, "required": {param_name: expected_scalar_value}}). Never output CoT.'
+            ),
+        },
+        {"role": "user", "content": f"API Doc URL: {source_url}\nExcerpt:\n{raw_markdown[:6000]}"},
+    ]
+    raw = chat_complete_cached(
+        api_key=api_key,
+        model=model,
+        messages=messages,
+        ledger=ledger,
+        task="compile_atem_dag",
+        cache_dir=cache_dir,
+        max_tokens=1024,
+        temperature=0.0,
+    )
+    return parse_compiled_atem_tool_dag(
+        raw,
+        source_url=source_url,
+        domain=domain,
+        published_date=published_date,
+        model=model,
+        auditor=auditor,
+    )
+
+
 def mine_atomic_sdpo_hint(
     *,
     problem: str,

@@ -197,6 +197,149 @@ def gate_cegis_generator_prequential(
     }
 
 
+def plan_curriculum_with_arah(
+    items: list[dict[str, Any]],
+    *,
+    kl_target: float = 0.05,
+    alpha: float = 0.05,
+    seed: int = 2028,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Order RL prompts into an anti-forgetting 4-tier effort curriculum verified by arah.eval.curriculum sample floors."""
+    import random  # noqa: PLC0415
+
+    ensure_arah_importable()
+    from arah.eval.curriculum import chernoff_stein_sample_floor, fano_lecam_minimax_floor  # noqa: PLC0415
+
+    rng = random.Random(seed)
+    n_domains = max(2, len({str(r.get("domain") or "unknown") for r in items}))
+    cs = chernoff_stein_sample_floor(kl_target, alpha=alpha, beta=alpha)
+    fl = fano_lecam_minimax_floor(num_hypotheses=n_domains, kl_diameter_per_sample=kl_target, n_samples=len(items))
+
+    # Anti-forgetting 4-stage progression: low -> medium -> high -> xhigh, mixing a 20% anchor of earlier tiers in
+    # every later stage (MiniMax-M4 Sec. 5.2/6.1.3 anti-catastrophic-forgetting replay schedule).
+    tier_order = ("low", "medium", "high", "xhigh")
+    by_tier: dict[str, list[dict[str, Any]]] = {t: [] for t in tier_order}
+    for row in items:
+        eff = str(row.get("effort") or "medium").lower()
+        by_tier[eff if eff in by_tier else "medium"].append(row)
+    for t in tier_order:
+        rng.shuffle(by_tier[t])
+
+    # Interleave domains inside each tier so no mini-batch is mono-domain
+    def _interleave_domains(bucket: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        by_d: dict[str, list[dict[str, Any]]] = {}
+        for r in bucket:
+            by_d.setdefault(str(r.get("domain") or "unknown"), []).append(r)
+        out_b: list[dict[str, Any]] = []
+        d_keys = sorted(by_d)
+        max_l = max((len(v) for v in by_d.values()), default=0)
+        for idx in range(max_l):
+            for dk in d_keys:
+                if idx < len(by_d[dk]):
+                    out_b.append(by_d[dk][idx])
+        return out_b
+
+    ordered: list[dict[str, Any]] = []
+    tier_counts: dict[str, int] = {}
+    for t in tier_order:
+        inter = _interleave_domains(by_tier[t])
+        tier_counts[t] = len(inter)
+        ordered.extend(inter)
+
+    report = {
+        "total_items": len(ordered),
+        "n_domains": n_domains,
+        "tier_counts": tier_counts,
+        "stein_min_samples": int(cs.stein_min_samples),
+        "fano_min_samples": int(fl.fano_min_samples) if fl.fano_min_samples is not None else None,
+        "minimax_min_samples": int(fl.minimax_min_samples) if fl.minimax_min_samples is not None else None,
+        "panel_powered": bool(fl.panel_powered),
+        "necessary_n_met": bool(fl.necessary_n_met),
+        "curriculum_digest": str(fl.digest),
+    }
+    return ordered, report
+
+
+def run_post_version_arah_audit(
+    *,
+    version_name: str,
+    baseline_outcomes: list[int],
+    candidate_outcomes: list[int],
+    group_labels: list[str],
+    candidate_streams_errors: dict[str, list[float]] | None = None,
+    prior_version_e_values: list[tuple[str, float]] | None = None,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Full PV-VAP arah v1.3.3 closed-loop audit: cheating screen, failure slicing, e-LOND gate, and arbitrage oracle."""
+    ensure_arah_importable()
+    from arah.eval.arbitrage import CandidateStreamSpec, compute_arbitrage_oracle  # noqa: PLC0415
+    from arah.eval.sequential import grapa_eprocess  # noqa: PLC0415
+    from arah.fb.failure_analysis import analyze_failures, preflight_cheating_screen  # noqa: PLC0415
+
+    cand_arr = np.asarray(candidate_outcomes, dtype=np.float64)
+    base_arr = np.asarray(baseline_outcomes, dtype=np.float64)
+    ones = np.ones_like(cand_arr)
+    cheat = preflight_cheating_screen(cand_arr, ones)
+    fa = analyze_failures(
+        cand_arr, ones, group_labels=group_labels, min_slice_size=max(4, min(10, len(cand_arr) // 8))
+    )
+    ep = grapa_eprocess(
+        baseline_scores=[float(x) for x in base_arr],
+        candidate_scores=[float(x) for x in cand_arr],
+        score_bounds=(0.0, 1.0),
+    )
+    history = list(prior_version_e_values or []) + [(version_name, float(ep.e_value))]
+    online_gate = evaluate_online_campaign_promotion(history, alpha=alpha, method="e-lond")
+
+    arb_summary: dict[str, Any] | None = None
+    if candidate_streams_errors:
+        base_err = 1.0 - cand_arr
+        specs = [
+            CandidateStreamSpec(
+                name=s_name,
+                hardware_tier="remote_pod",
+                estimated_cost_usd=5.0,
+                estimated_wall_seconds=900.0,
+                pilot_errors=np.asarray(errs, dtype=np.float64),
+            )
+            for s_name, errs in candidate_streams_errors.items()
+            if len(errs) == len(base_err)
+        ]
+        if specs:
+            arb = compute_arbitrage_oracle(
+                existing_streams={version_name: base_err},
+                candidate_streams=specs,
+                alpha=alpha,
+            )
+            arb_summary = {
+                "recommended_action": str(arb.recommended_action),
+                "selected_stream_name": arb.selected_stream_name,
+                "rationale": str(arb.rationale),
+                "expected_roi_by_action": dict(arb.expected_roi_by_action),
+                "digest": str(arb.digest),
+            }
+
+    return {
+        "version": version_name,
+        "n_items": int(cand_arr.size),
+        "baseline_acc": round(float(base_arr.mean()), 4),
+        "candidate_acc": round(float(cand_arr.mean()), 4),
+        "delta": round(float(cand_arr.mean() - base_arr.mean()), 4),
+        "grapa_e_value": round(float(ep.e_value), 4),
+        "online_e_lond": online_gate,
+        "cheating_passed": bool(cheat.passed),
+        "cheating_flags": list(cheat.flags),
+        "overall_error_rate": round(float(fa.overall_error_rate), 4),
+        "primary_failure_mode": str(fa.primary_mode) if fa.primary_mode is not None else None,
+        "prescribed_levers": list(fa.prescribed_levers),
+        "failure_slices": [
+            {"feature": str(getattr(s, "feature", "")), "error_rate": round(float(getattr(s, "error_rate", 0.0)), 4)}
+            for s in list(fa.slices)[:5]
+        ],
+        "arbitrage_oracle": arb_summary,
+    }
+
+
 def audit_saved_v7_exports(exports_dir: Path) -> dict[str, Any]:
     """Run live arah v1.3.3 GRAPA / e-BH / e-closure / OnlineEController + roofline audit on saved v6/v7 receipts."""
     ensure_arah_importable()

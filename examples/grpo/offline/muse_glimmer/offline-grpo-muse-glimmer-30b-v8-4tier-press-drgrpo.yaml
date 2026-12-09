@@ -24,7 +24,12 @@ min_log_prob: -4.0
 kl_beta: 0.01
 confounder_debias: true
 confounder_auto_ridge: true
-concise_pass_weight: 0.20
+concise_pass_weight: 0.15
+effort_quantile_k0: 0.12
+effort_quantile_tau: 1.0
+effort_quantile_rho: 0.25
+effort_quantile_turn_weight: 0.5
+effort_quantile_c_max: 0.15
 james_stein_baseline: true
 james_stein_prior_strength: 0.5
 james_stein_std_free: true
@@ -32,6 +37,8 @@ negative_exclude_eos: true
 fork_entropy_quantile: 0.80
 fork_entropy_boost: 1.5
 use_chunked_grpo_logprobs: true
+adam_beta1: 0.85
+adam_epsilon: 1.0e-06
 
 # --- LoRA ---
 use_peft: true
@@ -51,7 +58,7 @@ lr_scheduler_type: cosine
 warmup_steps: 8
 num_train_epochs: 1.0
 max_grad_norm: 1.0
-max_prompt_length: 2048
+max_prompt_length: 5120
 max_completion_length: 4096
 
 # --- Output & Logging ---

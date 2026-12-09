@@ -42,6 +42,7 @@ class DebiasDiagnostics:
     selected_ridge_alpha: float | None = None
     domain_stratified_eb: bool = False
     std_free_eb: bool = False
+    effort_quantile_applied: bool = False
 
 
 def _completion_to_text_and_think(completion: Any) -> tuple[str, int]:
@@ -780,6 +781,12 @@ def score_offline_groups(
     teacher_scores_by_group: Sequence[Sequence[float]] | None = None,
     teacher_tiebreak_weight: float = 0.0,
     concise_pass_weight: float = 0.0,
+    effort_quantile_k0: float = 0.0,
+    effort_quantile_tau: float = 1.0,
+    effort_quantile_rho: float = 0.25,
+    effort_quantile_turn_weight: float = 0.5,
+    effort_quantile_c_max: float = 0.15,
+    efforts_by_group: Sequence[str | float] | None = None,
     token_balance_neg_ratio: float = 0.0,
 ) -> tuple[list[list[float]], DebiasDiagnostics]:
     """Compute split-level offline GRPO advantages with Chamberlain debiasing, teacher tie-breaking, and EB."""
@@ -844,6 +851,30 @@ def score_offline_groups(
             tier_gap = raw_tier_gap
         concise_applied = True
 
+    effort_quantile_applied = False
+    if effort_quantile_k0 > 0.0:
+        eff_list = list(efforts_by_group) if efforts_by_group is not None else ["medium"] * len(working_rewards)
+        c_max_safe = (
+            min(float(effort_quantile_c_max), 0.20 * float(raw_tier_gap))
+            if (confounder_outcome_dominant and raw_tier_gap is not None)
+            else float(effort_quantile_c_max)
+        )
+        working_rewards = apply_effort_quantile_efficiency_penalty(
+            working_rewards,
+            completions_by_group,
+            eff_list,
+            k0=effort_quantile_k0,
+            tau=effort_quantile_tau,
+            turn_weight=effort_quantile_turn_weight,
+            quantile_rho=effort_quantile_rho,
+            c_max=c_max_safe,
+            outcome_dominant=confounder_outcome_dominant,
+            raw_rewards_by_group=raw_rewards,
+        )
+        if tier_gap is None:
+            tier_gap = raw_tier_gap
+        effort_quantile_applied = True
+
     shrinkage: float | None = None
     eb_mode: str | None = None
     if james_stein_baseline:
@@ -879,5 +910,6 @@ def score_offline_groups(
         selected_ridge_alpha=selected_alpha,
         domain_stratified_eb=bool(james_stein_baseline and domains_by_group is not None),
         std_free_eb=bool(james_stein_baseline and james_stein_std_free),
+        effort_quantile_applied=effort_quantile_applied,
     )
     return advantages, diagnostics

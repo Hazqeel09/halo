@@ -39,6 +39,8 @@ from scripts.ft_meta.arah_campaign_controller import (
     compute_muse_hardware_roofline,
     evaluate_online_campaign_promotion,
     gate_cegis_generator_prequential,
+    plan_curriculum_with_arah,
+    run_post_version_arah_audit,
 )
 from scripts.ft_meta.audit_contamination import (
     SEALED_SPLITS,
@@ -99,6 +101,7 @@ from scripts.ft_meta.mill_verifier_gate import (
 )
 from scripts.ft_meta.openrouter_frontier_compiler import (
     OpenRouterBudgetLedger,
+    parse_compiled_atem_tool_dag,
     parse_multi_compiled_items,
     sanitize_atomic_sdpo_hint,
     validate_compiled_verifier_item,
@@ -2067,6 +2070,149 @@ def test_invariant_31_mega_harvest_density_scorer_and_multi_item_minimill_parser
     assert len(parsed) == 2
     assert {x["verifier"] for x in parsed} == {"math_symbolic", "python_exec"}
     assert all(x["minimill_verified"] is True and "reference_code" not in x for x in parsed)
+
+
+def test_invariant_32_end_to_end_wired_m4_shapers_atem_nope4k_and_arah_closed_loop():
+    """Property I32: end-to-end verification that (a) OfflineGRPOConfig enforces <=0.40 combined shaper bound,
+    (b) stacked Chamberlain+concise+effort_quantile in score_offline_groups preserves strict outcome dominance across
+    60 adversarial groups, (c) real-API ATEM DAG compiler passes MiniMill, (d) 6-doc DeepSearch exceeds 2048t NoPE
+    threshold, and (e) live arah curriculum + failure/arbitrage/e-LOND closed-loop audit execute end-to-end."""
+    # 1. Config gate rejects off-default tau when k0=0 and rejects combined shapers > 0.40
+    with pytest.raises(ValueError, match="effort_quantile_k0 off"):
+        OfflineGRPOConfig(output_dir="tmp", effort_quantile_k0=0.0, effort_quantile_tau=2.0)
+    with pytest.raises(ValueError, match="effort_quantile_c_max must be in"):
+        OfflineGRPOConfig(
+            output_dir="tmp",
+            confounder_debias=True,
+            concise_pass_weight=0.20,
+            effort_quantile_k0=0.12,
+            effort_quantile_c_max=0.25,
+        )
+    ok_cfg = OfflineGRPOConfig(
+        output_dir="tmp",
+        confounder_debias=True,
+        confounder_auto_ridge=True,
+        concise_pass_weight=0.15,
+        effort_quantile_k0=0.12,
+        effort_quantile_tau=1.0,
+        effort_quantile_rho=0.25,
+        effort_quantile_turn_weight=0.5,
+        effort_quantile_c_max=0.15,
+        james_stein_baseline=True,
+        james_stein_prior_strength=0.5,
+        james_stein_std_free=True,
+    )
+    assert ok_cfg.effort_quantile_k0 == 0.12
+
+    # 2. Stacked Chamberlain + concise_pass + effort_quantile in score_offline_groups preserves strict dominance!
+    rng = np.random.default_rng(3202)
+    comps_all, rews_all, effs_all, doms_all = [], [], [], []
+    for g in range(60):
+        raw_r = [1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+        # Make passing completions adversarially huge & multi-turn vs tiny failing completions!
+        c_grp = [
+            ("long verified derivation " * int(rng.integers(80, 200))) + ("<atem:invoke>" * 6)
+            if r == 1.0
+            else "short wrong"
+            for r in raw_r
+        ]
+        comps_all.append(c_grp)
+        rews_all.append(raw_r)
+        effs_all.append(("low", "medium", "high", "xhigh")[g % 4])
+        doms_all.append(("stem", "code", "ifeval")[g % 3])
+    advs, diag = score_offline_groups(
+        comps_all,
+        rews_all,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha="auto",
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=0.5,
+        james_stein_std_free=True,
+        domains_by_group=doms_all,
+        concise_pass_weight=0.15,
+        effort_quantile_k0=0.15,
+        effort_quantile_tau=1.0,
+        effort_quantile_rho=0.25,
+        effort_quantile_turn_weight=0.5,
+        effort_quantile_c_max=0.15,
+        efforts_by_group=effs_all,
+    )
+    assert diag.effort_quantile_applied is True and diag.concise_pass_applied is True
+    for g_adv, g_raw in zip(advs, rews_all, strict=True):
+        min_pass = min(a for a, r in zip(g_adv, g_raw, strict=True) if r == 1.0)
+        max_fail = max(a for a, r in zip(g_adv, g_raw, strict=True) if r == 0.0)
+        assert min_pass > max_fail, f"Stacked shapers violated strict outcome dominance: {min_pass} <= {max_fail}"
+
+    # 3. Real-API OpenAPI/MCP ATEM DAG parser passes MiniMill
+    atem_json = json.dumps(
+        {
+            "problem": (
+                "You received HTTP 429 on page 1 of `github.list_issues`. Wait using the Retry-After header (2s) "
+                "and call `github.list_issues` with `repo='halo'`, `cursor='c_2'`, then call `github.add_label` "
+                "with `issue_id='42'`, `label='verified'` using Muse <atem:function_calls> format."
+            ),
+            "expected_calls": [
+                {"name": "github.list_issues", "required": {"repo": "halo", "cursor": "c_2"}},
+                {"name": "github.add_label", "required": {"issue_id": "42", "label": "verified"}},
+            ],
+        }
+    )
+    dag = parse_compiled_atem_tool_dag(
+        atem_json,
+        source_url="https://docs.github.com/en/rest/issues",
+        domain="mega_atem_tool_schemas",
+        published_date="2026-04-10",
+        model="deepseek/deepseek-v4.1-flash-1017",
+    )
+    assert dag is not None and dag["verifier"] == "atem_tool_dag" and dag["minimill_verified"] is True
+
+    # 4. Real 2026+ 6-doc DeepSearch pack genuinely exceeds 2,048-token SWA window (> 12,000 chars!)
+    rich_cards = [
+        {
+            "cluster": f"web_ds_{k}",
+            "title": f"2026 Technical Report #{k}",
+            "fact_key": "quantitative_figure",
+            "fact_val": f"{120 + k}.5 GW",
+            "body": (
+                f"In 2026 report {k}, measured output reached {120 + k}.5 GW across grid sector {k}. "
+                + (
+                    "Technical telemetry detail and verified experimental measurements for long context retrieval. "
+                    * 30
+                )
+            )[:2800],
+            "published_date": "2026-07-01",
+            "source_url": f"https://report{k}.example.org/2026",
+        }
+        for k in range(18)
+    ]
+    ds_rows = generate_deepsearch_grounding_tasks(rich_cards, 6, seed=32)
+    assert all(len(r["problem"]) >= 12000 for r in ds_rows), "6-doc NoPE DeepSearch pack must exceed 2048t SWA window!"
+
+    # 5. Live arah curriculum planner + post-version failure/arbitrage/e-LOND audit!
+    curr_items = [
+        {"id": f"i{i}", "domain": f"d{i % 4}", "effort": ("low", "medium", "high", "xhigh")[i % 4]} for i in range(160)
+    ]
+    ordered, c_rep = plan_curriculum_with_arah(curr_items, seed=32)
+    assert len(ordered) == 160 and c_rep["stein_min_samples"] > 0 and len(c_rep["curriculum_digest"]) == 64
+    assert ordered[0]["effort"] == "low" and ordered[-1]["effort"] == "xhigh"
+
+    base_out = [1, 0, 0, 1, 0, 0, 1, 0] * 10
+    cand_out = [1, 1, 1, 1, 0, 1, 1, 1] * 10
+    dom_lbl = (["stem"] * 4 + ["code"] * 4) * 10
+    pv = run_post_version_arah_audit(
+        version_name="v8_0_test",
+        baseline_outcomes=base_out,
+        candidate_outcomes=cand_out,
+        group_labels=dom_lbl,
+        candidate_streams_errors={"stem_cegis": [0.1 if x else 0.9 for x in cand_out]},
+    )
+    assert pv["cheating_passed"] is True
+    assert pv["grapa_e_value"] > 20.0
+    assert pv["online_e_lond"]["invariant_holds"] is True
+    assert pv["arbitrage_oracle"] is not None
 
 
 if __name__ == "__main__":

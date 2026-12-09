@@ -525,7 +525,7 @@ def _extract_doc_snippet_from_markdown(
     cleaned = re.sub(r"\s+", " ", markdown or "").strip()
     if len(cleaned) < 200 or not is_text_self_contained(cleaned[:2000]):
         return None
-    excerpt = cleaned[:1800]
+    excerpt = cleaned[:2800]
     m = _QUANT_FACT_RE.search(excerpt)
     if not m:
         return None
@@ -571,18 +571,20 @@ def generate_deepsearch_grounding_tasks(
     for idx_d, doc in enumerate(base_docs):
         cl = str(doc.get("cluster") or f"ds_cluster_{idx_d // 4}")
         by_cluster.setdefault(cl, []).append(doc)
-    # Group singleton web clusters into disjoint 4-doc synthetic-free packs while keeping source hosts isolated per pack.
+    # Group singleton web clusters into disjoint 6-doc packs (~3.5K-5K tokens exercising Muse's 13 NoPE layers past
+    # the 2,048t SWA window!) while keeping source hosts strictly isolated per pack.
+    pack_size = 6 if len(doc_snippets) >= 12 else 4
     singletons = [docs[0] for _c, docs in sorted(by_cluster.items()) if len(docs) == 1]
-    for p_idx in range(0, len(singletons) - 1, 4):
-        chunk = singletons[p_idx : p_idx + 4]
+    for p_idx in range(0, len(singletons) - 1, pack_size):
+        chunk = singletons[p_idx : p_idx + pack_size]
         if len(chunk) >= 2:
-            by_cluster[f"web_pack_{p_idx // 4}"] = chunk
+            by_cluster[f"web_pack_{p_idx // pack_size}"] = chunk
     clusters = sorted(c for c, docs in by_cluster.items() if len(docs) >= 2)
     rows: list[dict[str, Any]] = []
     for i in range(n_items):
         cl = clusters[i % len(clusters)]
         cl_docs = by_cluster[cl]
-        pack = rng.sample(cl_docs, min(4, len(cl_docs)))
+        pack = rng.sample(cl_docs, min(pack_size, len(cl_docs)))
         unanswerable = (i % 4) == 0
         rendered_docs = "\n\n".join(
             f"[doc_{j + 1}] {d['title']} (published {d.get('published_date', '2026-06-15')}):\n{d['body']}"

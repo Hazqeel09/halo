@@ -261,12 +261,14 @@ def tokenize_offline_splits(
         num_groups_in = len(dataset)
         teacher_tiebreak_weight = float(getattr(args, "teacher_tiebreak_weight", 0.0))
         concise_pass_weight = float(getattr(args, "concise_pass_weight", 0.0))
+        effort_quantile_k0 = float(getattr(args, "effort_quantile_k0", 0.0))
         token_balance_neg_ratio = float(getattr(args, "token_balance_neg_ratio", 0.0))
         use_split_scoring = (
             getattr(args, "confounder_debias", False)
             or getattr(args, "james_stein_baseline", False)
             or teacher_tiebreak_weight > 0.0
             or concise_pass_weight > 0.0
+            or effort_quantile_k0 > 0.0
             or token_balance_neg_ratio > 0.0
         )
         if use_split_scoring and num_groups_in > 0:
@@ -278,18 +280,26 @@ def tokenize_offline_splits(
                 else None
             )
             raw_domains = dataset["domain"] if "domain" in dataset.column_names else None
+            eff_col = getattr(args, "reasoning_effort_field", None) or "reasoning_effort"
+            raw_efforts = (
+                dataset[eff_col]
+                if eff_col in dataset.column_names
+                else (dataset["effort"] if "effort" in dataset.column_names else None)
+            )
             if args.drop_degenerate_groups:
                 kept_indices = [i for i, rews in enumerate(raw_rewards) if len(rews) >= 2 and max(rews) != min(rews)]
                 active_comps = [raw_completions[i] for i in kept_indices]
                 active_rews = [raw_rewards[i] for i in kept_indices]
                 active_teacher = [raw_teacher[i] for i in kept_indices] if raw_teacher is not None else None
                 active_domains = [str(raw_domains[i]) for i in kept_indices] if raw_domains is not None else None
+                active_efforts = [str(raw_efforts[i]) for i in kept_indices] if raw_efforts is not None else None
             else:
                 kept_indices = list(range(num_groups_in))
                 active_comps = raw_completions
                 active_rews = raw_rewards
                 active_teacher = raw_teacher
                 active_domains = [str(d) for d in raw_domains] if raw_domains is not None else None
+                active_efforts = [str(e) for e in raw_efforts] if raw_efforts is not None else None
             advantages_by_group: list[list[float]] = [[] for _ in range(num_groups_in)]
             if kept_indices:
                 # Defer token-mass balancing until post-tokenization so we conserve EXACT post-truncation supervised
@@ -314,6 +324,12 @@ def tokenize_offline_splits(
                     teacher_scores_by_group=active_teacher,
                     teacher_tiebreak_weight=teacher_tiebreak_weight,
                     concise_pass_weight=concise_pass_weight,
+                    effort_quantile_k0=effort_quantile_k0,
+                    effort_quantile_tau=float(getattr(args, "effort_quantile_tau", 1.0)),
+                    effort_quantile_rho=float(getattr(args, "effort_quantile_rho", 0.25)),
+                    effort_quantile_turn_weight=float(getattr(args, "effort_quantile_turn_weight", 0.5)),
+                    effort_quantile_c_max=float(getattr(args, "effort_quantile_c_max", 0.15)),
+                    efforts_by_group=active_efforts,
                     token_balance_neg_ratio=0.0,
                 )
                 for idx, adv in zip(kept_indices, scored, strict=True):
@@ -324,7 +340,8 @@ def tokenize_offline_splits(
                         f"within_dof={diag.within_dof}, var_removed={diag.variance_removed_fraction:.4f}, "
                         f"tier_gap={diag.outcome_tier_gap}, eb_mode={diag.empirical_bayes_mode}, "
                         f"js_shrinkage={diag.james_stein_shrinkage}, teacher_tiebreak={diag.teacher_tiebreak_applied}, "
-                        f"concise_pass={diag.concise_pass_applied}, betas={diag.confounder_betas}"
+                        f"concise_pass={diag.concise_pass_applied}, effort_quantile={diag.effort_quantile_applied}, "
+                        f"betas={diag.confounder_betas}"
                     )
             dataset = dataset.add_column(_PRECOMPUTED_ADVANTAGES_COLUMN, advantages_by_group)
         tokenized = coordinated_map(

@@ -182,6 +182,41 @@ class OfflineGRPOConfig(
             "ever penalizing single-pass breakthroughs, rewarding short failures, or flipping pass below fail."
         },
     )
+    effort_quantile_k0: float = field(
+        default=0.0,
+        metadata={
+            "help": "MiniMax-M4 Sec. 6.2.3 effort-dependent group-relative lower-quantile token+turn penalty "
+            "base strength k0 >= 0 (0 = off; decays exponentially with reasoning effort low > med > high > xhigh)."
+        },
+    )
+    effort_quantile_tau: float = field(
+        default=1.0,
+        metadata={
+            "help": "Exponential decay constant tau (> 0) for effort_quantile_k0 across effort levels. "
+            "Refused off its default when effort_quantile_k0 is 0."
+        },
+    )
+    effort_quantile_rho: float = field(
+        default=0.25,
+        metadata={
+            "help": "Group-relative lower quantile rho in [0, 1] subtracted before penalizing length/turn tails. "
+            "Refused off its default when effort_quantile_k0 is 0."
+        },
+    )
+    effort_quantile_turn_weight: float = field(
+        default=0.5,
+        metadata={
+            "help": "Relative weight gamma (>= 0) on group-relative interaction turn excess alongside token length. "
+            "Refused off its default when effort_quantile_k0 is 0."
+        },
+    )
+    effort_quantile_c_max: float = field(
+        default=0.15,
+        metadata={
+            "help": "Maximum effort-quantile efficiency deduction in [0, 0.20] preserving strict outcome dominance "
+            "(MiniMax-M4 Eq. 31). Refused off its default when effort_quantile_k0 is 0."
+        },
+    )
     token_balance_neg_ratio: float = field(
         default=0.0,
         metadata={
@@ -257,20 +292,46 @@ class OfflineGRPOConfig(
         require_finite(owner, ge=0, james_stein_prior_strength=self.james_stein_prior_strength)
         require_finite(owner, ge=0, le=0.20, teacher_tiebreak_weight=self.teacher_tiebreak_weight)
         require_finite(owner, ge=0, le=0.20, concise_pass_weight=self.concise_pass_weight)
+        require_finite(owner, ge=0, effort_quantile_k0=self.effort_quantile_k0)
+        require_finite(owner, gt=0, effort_quantile_tau=self.effort_quantile_tau)
+        require_finite(owner, ge=0, le=1.0, effort_quantile_rho=self.effort_quantile_rho)
+        require_finite(owner, ge=0, effort_quantile_turn_weight=self.effort_quantile_turn_weight)
+        require_finite(owner, ge=0, le=0.20, effort_quantile_c_max=self.effort_quantile_c_max)
         if self.teacher_tiebreak_weight + self.concise_pass_weight > 0.20 + 1e-12:
             raise ValueError(
                 f"teacher_tiebreak_weight ({self.teacher_tiebreak_weight}) + concise_pass_weight "
                 f"({self.concise_pass_weight}) exceeds 0.20: combined non-outcome tie-break adjustments must stay "
                 f"within 0.20 * tier_gap to guarantee strict outcome dominance alongside Chamberlain debiasing."
             )
+        eff_pen_cap = self.effort_quantile_c_max if self.effort_quantile_k0 > 0.0 else 0.0
+        if self.teacher_tiebreak_weight + self.concise_pass_weight + eff_pen_cap > 0.40 + 1e-12:
+            raise ValueError(
+                f"Combined reward shapers ({self.teacher_tiebreak_weight + self.concise_pass_weight + eff_pen_cap:.3f}) "
+                f"exceed 0.40: must keep >= 0.10 * tier_gap strict outcome-dominance margin alongside Chamberlain."
+            )
         require_finite(owner, ge=0, token_balance_neg_ratio=self.token_balance_neg_ratio)
         require_finite(owner, ge=0, lt=1, fork_entropy_quantile=self.fork_entropy_quantile)
         require_finite(owner, ge=0, fork_entropy_boost=self.fork_entropy_boost)
-        if not (self.confounder_debias or self.teacher_tiebreak_weight > 0.0 or self.concise_pass_weight > 0.0):
+        if not (
+            self.confounder_debias
+            or self.teacher_tiebreak_weight > 0.0
+            or self.concise_pass_weight > 0.0
+            or self.effort_quantile_k0 > 0.0
+        ):
             reject_non_default_args(
-                "Offline GRPO with confounder_debias, teacher_tiebreak_weight, and concise_pass_weight off",
+                "Offline GRPO with confounder_debias, teacher_tiebreak_weight, concise_pass_weight, and "
+                "effort_quantile_k0 off",
                 self,
                 "confounder_outcome_dominant",
+            )
+        if self.effort_quantile_k0 == 0.0:
+            reject_non_default_args(
+                "Offline GRPO with effort_quantile_k0 off",
+                self,
+                "effort_quantile_tau",
+                "effort_quantile_rho",
+                "effort_quantile_turn_weight",
+                "effort_quantile_c_max",
             )
         if not self.confounder_debias:
             reject_non_default_args(
