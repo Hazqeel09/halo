@@ -2874,6 +2874,10 @@ def test_invariant_45_competition_submission_yaml_schema_and_md_alignment():
     assert isinstance(sub["result"]["value"], (int, float))
     assert sub["result"]["value"] > sub["result"]["baseline"]
     assert isinstance(sub["final_review"], bool)
+    assert isinstance(sub["extra"], dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in sub["extra"].items()
+    )
+    assert "/tmp/" in sub["run"]["command"] and "/tmp/" in sub["finetune"]["eval_command"]
     for pt in sub["result"]["points"]:
         assert set(pt.keys()) == {"label", "baseline", "value"}
         assert isinstance(pt["baseline"], (int, float)) and isinstance(pt["value"], (int, float))

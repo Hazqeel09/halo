@@ -69,7 +69,7 @@ Across an empirically falsified, 13-version (`v1 -> v13`) closed-loop campaign o
 1. **Train multi-stage champion on base (`1x B200`, `28` min final v13 stage):**
    ```bash
    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py \
-     --work_dir repro_v13 \
+     --work_dir /tmp/repro_v13 \
      --stage_datasets v8_curated_clean.jsonl v9_cf_fork_sdpo_clean.jsonl v10_0_cegis_cotrain_curated_clean.jsonl v13_0_wave2_frontier_curated_clean.jsonl \
      --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml examples/distillation/muse_glimmer/self-distill-muse-glimmer-30b-v9-cf-fork-sdpo.yaml examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v13-champion.yaml \
      --target_rank 64
@@ -78,7 +78,7 @@ Across an empirically falsified, 13-version (`v1 -> v13`) closed-loop campaign o
    ```bash
    python scripts/ft_meta/eval_frontier_2026_vllm.py \
      --model_name_or_path meta-models/Muse-Glimmer-30B --model_revision 1297fd7dfeac4598948a5d15886968435c81c2b7 \
-     --adapter_path <ADAPTER_DIR_OR_HF_REPO> --compare_base --seeds 42,137,2026 --output_json frontier_2026_eval.json
+     --adapter_path <ADAPTER_DIR_OR_HF_REPO> --compare_base --seeds 42,137,2026 --output_json /tmp/frontier_2026_eval.json
    ```
 
 ## What it builds on
