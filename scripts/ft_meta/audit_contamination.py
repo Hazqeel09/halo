@@ -140,6 +140,47 @@ def extract_row_text(row: dict[str, Any]) -> str:
     return str(row.get("question") or "")
 
 
+def _flatten_nested_text(val: Any) -> str:
+    """Flatten string, list-of-strings, or nested chat message lists (e.g. BFCL ``question``) into plain text."""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, dict):
+        return str(val.get("content") or val.get("text") or val.get("question") or "")
+    if isinstance(val, list):
+        parts = [_flatten_nested_text(x) for x in val]
+        return "\n".join(p for p in parts if p)
+    return str(val or "")
+
+
+_RAW_HF_JSONL_PATTERNS: dict[str, str] = {
+    "livecodebench/code_generation_lite": r"test\d*\.jsonl",
+    "gorilla-llm/Berkeley-Function-Calling-Leaderboard": r"BFCL_v3_.*\.json",
+}
+
+
+def _load_hf_jsonl_repo_texts(ds_id: str, col: str, *, pattern: str) -> list[str]:
+    """Load text fields directly from raw HF dataset JSONL files (supports scriptless datasets 5.x for LCB & BFCL)."""
+    from huggingface_hub import HfApi, hf_hub_download  # noqa: PLC0415
+
+    api = HfApi()
+    files = sorted(f for f in api.list_repo_files(ds_id, repo_type="dataset") if re.fullmatch(pattern, f))
+    texts: list[str] = []
+    for fname in files:
+        local = Path(hf_hub_download(ds_id, fname, repo_type="dataset"))
+        for line in local.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                txt = _flatten_nested_text(rec.get(col))
+                if txt:
+                    texts.append(txt)
+    return texts
+
+
 class ContaminationAuditor:
     """Four-layer index: exact SHA-256, 13-word span, 5-gram containment, and anti-paraphrase structural skeleton."""
 
@@ -195,11 +236,22 @@ class ContaminationAuditor:
             ds_id, cfg, split, col = spec
             label = f"{ds_id}:{cfg or 'default'}:{split}"
             try:
+                if ds_id in _RAW_HF_JSONL_PATTERNS:
+                    raw_texts = _load_hf_jsonl_repo_texts(ds_id, col, pattern=_RAW_HF_JSONL_PATTERNS[ds_id])
+                    for txt in raw_texts:
+                        items.append((label, txt))
+                    loaded.append(f"{label} ({len(raw_texts)})")
+                    continue
                 ds = load_dataset(ds_id, cfg, split=split)
+                # Project strictly to the text column so VLM datasets (MMMU, MathVista) never decode PIL images!
+                col_values = (
+                    ds.select_columns([col])[col]
+                    if col in getattr(ds, "column_names", ())
+                    else [row.get(col) for row in ds]
+                )
                 cnt = 0
-                for row in ds:
-                    raw = row.get(col)
-                    txt = "\n".join(str(x) for x in raw) if isinstance(raw, list) else str(raw or "")
+                for raw in col_values:
+                    txt = _flatten_nested_text(raw)
                     if txt:
                         items.append((label, txt))
                         cnt += 1

@@ -1074,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.compile_with_openrouter and raw_pages and os.environ.get("OPENROUTER_API_KEY"):
         from scripts.ft_meta.openrouter_frontier_compiler import (  # noqa: PLC0415
             OpenRouterBudgetLedger,
-            compile_firecrawl_markdown_to_items,
+            compile_textbook_rl_item,
         )
 
         or_ledger = OpenRouterBudgetLedger(max_usd=args.openrouter_max_usd)
@@ -1082,17 +1082,17 @@ def main(argv: list[str] | None = None) -> int:
         for page in raw_pages:
             if not or_ledger.can_spend(0.01):
                 break
-            compiled_rows.extend(
-                compile_firecrawl_markdown_to_items(
-                    page["markdown"],
-                    source_url=page["url"],
-                    domain=page["stream"],
-                    published_date=page.get("published_date"),
-                    api_key=or_key,
-                    cache_dir=out_dir / "openrouter_cache",
-                    ledger=or_ledger,
-                )
+            compiled = compile_textbook_rl_item(
+                page["markdown"],
+                source_url=page["url"],
+                domain=page["stream"],
+                published_date=page.get("published_date"),
+                api_key=or_key,
+                cache_dir=out_dir / "openrouter_cache",
+                ledger=or_ledger,
             )
+            if compiled is not None:
+                compiled_rows.append(compiled)
         openrouter_summary = or_ledger.summary()
 
     all_rows = (

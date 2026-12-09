@@ -268,8 +268,8 @@ def validate_compiled_verifier_item(
             return False, "rejected: reference_code failed its own unit tests"
     elif verifier == "math_symbolic":
         ans = str(item.get("answer") or "").strip()
-        if not ans or len(ans) > 64:
-            return False, "rejected: missing or non-atomic math answer"
+        if not ans or len(ans) > 64 or "=" in ans or len(ans.split()) > 4:
+            return False, f"rejected: non-canonical verbose/equation math answer {ans[:40]!r}"
     else:
         return False, f"rejected: unsupported compiled verifier {verifier!r}"
     return True, "ok"
@@ -298,7 +298,9 @@ def compile_textbook_rl_item(
                 "quantitative or Python algorithmic problem grounded strictly in the provided source excerpt. "
                 "Return ONLY JSON with keys: problem (str), verifier ('math_symbolic'|'python_exec'), answer (str), "
                 "reference_code (str, for python_exec else ''), tests (list[str] of >=3 adversarial assert statements "
-                "for python_exec else []). Never include chain-of-thought."
+                "for python_exec else []). For math_symbolic, ask for ONE scalar numerical or closed-form expression "
+                "(e.g. magnitude, ratio, count, energy) and set answer strictly to the bare scalar/expression only "
+                "(e.g. '2.236 N', '3/4', '42') — never an equation with '=' or prose. Never include chain-of-thought."
             ),
         },
         {"role": "user", "content": f"Source URL: {source_url}\nExcerpt:\n{raw_markdown[:6000]}"},

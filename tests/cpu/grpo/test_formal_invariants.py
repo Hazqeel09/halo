@@ -1299,6 +1299,24 @@ def test_invariant_19_openrouter_budget_compiler_and_whitecircle_policy_gate_the
         auditor=aud,
     )
     assert bad_code is False and "failed its own unit tests" in reason_bad
+    bad_eq, reason_eq = validate_compiled_verifier_item(
+        {
+            "problem": "Find the magnitude of the electromagnetic force on a 1 C charge moving at 1 m/s in a 2 T field.",
+            "verifier": "math_symbolic",
+            "answer": "F = q(E + v x B) = (1.0 N) y-hat + (2.0 N) z-hat",
+        },
+        auditor=aud,
+    )
+    assert bad_eq is False and "non-canonical" in reason_eq
+    ok_scalar, _ = validate_compiled_verifier_item(
+        {
+            "problem": "Find the magnitude of the electromagnetic force on a 1 C charge moving at 1 m/s in a 2 T field.",
+            "verifier": "math_symbolic",
+            "answer": "2.236 N",
+        },
+        auditor=aud,
+    )
+    assert ok_scalar is True
     leaked_code, reason_leak = validate_compiled_verifier_item(
         {
             "problem": "Implement def has_close_elements(arr, eps) returning True if any pair is closer than eps.",
