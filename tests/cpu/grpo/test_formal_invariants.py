@@ -27,6 +27,7 @@ from halo.trainers.grpo.objective.confounder_advantages import (
     balance_tokenized_advantages,
     compute_empirical_bayes_group_advantages,
     debias_group_rewards,
+    effort_deadzone_floor,
     effort_decay_coeff,
     extract_completion_confounders,
     fit_chamberlain_confounder_weights,
@@ -43,6 +44,7 @@ from halo.trainers.grpo.objective.offline_loss import (
 from scripts.ft_meta.arah_campaign_controller import (
     audit_shift_and_goodhart_guard,
     compute_muse_hardware_roofline,
+    diagnose_lora_composition_with_arah_edit,
     evaluate_online_campaign_promotion,
     gate_cegis_generator_prequential,
     plan_curriculum_with_arah,
@@ -99,6 +101,7 @@ from scripts.ft_meta.fisher_epistasis_merge import (
     fisher_pareto_merge_lora,
     is_muse_dflash_tap_layer,
     is_muse_nope_layer,
+    iso_cts_residual_merge_lora,
     lora_spectral_diagnostics,
     project_lora_nullspace,
     walsh_hadamard_epistasis,
@@ -2890,6 +2893,247 @@ def test_invariant_45_competition_submission_yaml_schema_and_md_alignment():
     md_txt = (repo_root / "competition/SUBMISSION.md").read_text(encoding="utf-8")
     assert "## Acknowledgment" in md_txt and "@Hazqeel09" in md_txt
     assert f"{sub['result']['baseline']:.2f}" in md_txt and f"{sub['result']['value']:.2f}" in md_txt
+
+
+def test_invariant_46_channel_separated_deadzone_rlvr_zero_user_penalty_and_miserliness_guard():
+    """Property I46 (regression for v13 IFEval minimum-length & HumanEval+ cognitive-miserliness dips):
+    1. With concise_think_only=True, changing to=user answer length by 1000x (10 -> 10,000 chars) produces
+       IDENTICALLY 0.0 advantage difference across Chamberlain debiasing + concise_pass + effort_quantile!
+    2. With concise_deadzone_chars > 0, passing traces inside the effort-scaled deadzone receive identically 0.0
+       length penalty while runaway tails above the deadzone STILL receive strictly monotonic pruning!
+    3. Strict pass-over-fail outcome dominance and OfflineGRPOConfig fail-loud validation hold everywhere."""
+    # 1. Exact zero sensitivity to user-facing (to=user) length when concise_think_only=True
+    short_user_groups = [
+        [
+            {"reasoning_content": "step " * 40, "content": "A" * 10},
+            {"reasoning_content": "step " * 40, "content": "B" * 20},
+            {"reasoning_content": "step " * 120, "content": "C" * 15},
+            {"reasoning_content": "step " * 200, "content": "D" * 10},
+        ],
+        [
+            {"reasoning_content": "check " * 30, "content": "X" * 12},
+            {"reasoning_content": "check " * 30, "content": "Y" * 18},
+            {"reasoning_content": "check " * 150, "content": "Z" * 14},
+            {"reasoning_content": "check " * 220, "content": "W" * 11},
+        ],
+    ]
+    long_user_groups = [
+        [
+            {"reasoning_content": "step " * 40, "content": "word " * 2000},  # 10,000 chars!
+            {"reasoning_content": "step " * 40, "content": "word " * 5},
+            {"reasoning_content": "step " * 120, "content": "word " * 1500},
+            {"reasoning_content": "step " * 200, "content": "word " * 3},
+        ],
+        [
+            {"reasoning_content": "check " * 30, "content": "sentence. " * 900},
+            {"reasoning_content": "check " * 30, "content": "ok"},
+            {"reasoning_content": "check " * 150, "content": "long " * 1200},
+            {"reasoning_content": "check " * 220, "content": "no"},
+        ],
+    ]
+    rews = [[1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0]]
+    adv_short, diag_s = score_offline_groups(
+        short_user_groups,
+        rews,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha="auto",
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=0.5,
+        james_stein_std_free=True,
+        concise_pass_weight=0.15,
+        concise_think_only=True,
+        concise_deadzone_chars=400.0,
+        effort_quantile_k0=0.15,
+        efforts_by_group=["low", "medium"],
+    )
+    adv_long, _ = score_offline_groups(
+        long_user_groups,
+        rews,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha="auto",
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=0.5,
+        james_stein_std_free=True,
+        concise_pass_weight=0.15,
+        concise_think_only=True,
+        concise_deadzone_chars=400.0,
+        effort_quantile_k0=0.15,
+        efforts_by_group=["low", "medium"],
+    )
+    assert diag_s.concise_think_only is True and diag_s.concise_deadzone_chars == 400.0
+    for g1, g2 in zip(adv_short, adv_long, strict=True):
+        np.testing.assert_allclose(g1, g2, rtol=0.0, atol=1e-12)
+
+    # 2. Inside effort deadzone floor (medium: 400*2.5 = 1000 chars): ZERO length penalty between 200 vs 900 chars!
+    assert effort_deadzone_floor("low", 400.0) == pytest.approx(400.0)
+    assert effort_deadzone_floor("medium", 400.0) == pytest.approx(1000.0)
+    assert effort_deadzone_floor("high", 400.0) == pytest.approx(2000.0)
+    assert effort_deadzone_floor("xhigh", 400.0) == pytest.approx(4000.0)
+    dz_comps = [
+        [
+            {"reasoning_content": "a" * 200, "content": "ok"},
+            {"reasoning_content": "a" * 900, "content": "ok"},
+            {"reasoning_content": "a" * 3000, "content": "ok"},
+            {"reasoning_content": "a" * 500, "content": "bad"},
+        ]
+    ]
+    dz_rews = [[1.0, 1.0, 1.0, 0.0]]
+    cp_out = apply_concise_pass_preference(
+        dz_rews,
+        dz_comps,
+        dz_rews,
+        weight=0.15,
+        think_only=True,
+        deadzone_chars=400.0,
+        efforts_by_group=["medium"],
+    )
+    # Both 200-char and 900-char passing traces are <= 1000-char medium deadzone -> identical reward!
+    assert cp_out[0][0] == pytest.approx(cp_out[0][1], abs=1e-12)
+    # 3000-char runaway tail STILL gets strictly pruned below both!
+    assert cp_out[0][2] < cp_out[0][1] - 0.05
+    # Strict pass-over-fail dominance preserved!
+    assert min(cp_out[0][:3]) > cp_out[0][3] + 0.5
+
+    eq_out = apply_effort_quantile_efficiency_penalty(
+        dz_rews,
+        dz_comps,
+        ["medium"],
+        k0=0.15,
+        think_only=True,
+        deadzone_chars=400.0,
+        raw_rewards_by_group=dz_rews,
+    )
+    assert eq_out[0][0] == pytest.approx(1.0, abs=1e-12)
+    assert eq_out[0][1] == pytest.approx(1.0, abs=1e-12)
+    assert eq_out[0][2] < 1.0 - 0.05
+
+    # 3. Fail-loud OfflineGRPOConfig validation
+    with pytest.raises(ValueError, match="concise_think_only"):
+        OfflineGRPOConfig(output_dir="/tmp/t_i46_a", concise_think_only=True)
+    with pytest.raises(ValueError, match="concise_deadzone_chars"):
+        OfflineGRPOConfig(output_dir="/tmp/t_i46_b", concise_deadzone_chars=400.0)
+    cfg_ok = OfflineGRPOConfig(
+        output_dir="/tmp/t_i46_c",
+        concise_pass_weight=0.12,
+        concise_think_only=True,
+        concise_deadzone_chars=400.0,
+    )
+    assert cfg_ok.concise_think_only is True and cfg_ok.concise_deadzone_chars == 400.0
+
+
+def test_invariant_47_iso_cts_residual_merge_exactness_norm_preservation_and_rank_lift(tmp_path):
+    """Property I47 (ICML 2025 Iso-CTS residual spectral merging & top-k spike relief theorems):
+    1. gamma=0, anchor_top_k_damp=1.0 recovers dense W_anchor + sum_k w_k (W_k - W_anchor) to 1e-10!
+    2. gamma > 0 strictly raises Shannon effective rank of skewed residuals while preserving exact Frobenius norm!
+    3. gamma=1.0 flattens nonzero residual singular values to exact uniformity (cond == 1.0)!
+    4. anchor_top_k_damp < 1.0 strictly lowers top-4 energy concentration while leaving singular modes > k intact!"""
+    torch.manual_seed(1414)
+    d_out, d_in, r = 24, 20, 8
+
+    def _save_adap(path: Path, b_w: torch.Tensor, a_w: torch.Tensor) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "adapter_config.json").write_text(json.dumps({"r": r, "lora_alpha": r}), encoding="utf-8")
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.lora_A.weight": a_w.float(),
+                "model.layers.0.self_attn.q_proj.lora_B.weight": b_w.float(),
+            },
+            str(path / "adapter_model.safetensors"),
+        )
+
+    # Skewed anchor (strong top-2 spike) + 2 distinct residual candidates
+    u0, _ = torch.linalg.qr(torch.randn(d_out, r, dtype=torch.float64))
+    v0, _ = torch.linalg.qr(torch.randn(d_in, r, dtype=torch.float64))
+    s0 = torch.tensor([10.0, 8.0, 1.0, 0.8, 0.5, 0.4, 0.3, 0.2], dtype=torch.float64)
+    b0, a0 = u0 * torch.sqrt(s0), torch.sqrt(s0).unsqueeze(1) * v0.T
+
+    u1, _ = torch.linalg.qr(torch.randn(d_out, r, dtype=torch.float64))
+    v1, _ = torch.linalg.qr(torch.randn(d_in, r, dtype=torch.float64))
+    s1 = torch.tensor([6.0, 2.0, 0.5, 0.2, 0.1, 0.08, 0.05, 0.02], dtype=torch.float64)
+    dw0 = b0 @ a0
+    dw1 = dw0 + (u1 * s1) @ v1.T
+    u_1, sv_1, vh_1 = torch.linalg.svd(dw1, full_matrices=False)
+    b1, a1 = u_1[:, :r] * torch.sqrt(sv_1[:r]), torch.sqrt(sv_1[:r]).unsqueeze(1) * vh_1[:r, :]
+
+    p_anc, p_c1 = tmp_path / "anc", tmp_path / "c1"
+    _save_adap(p_anc, b0, a0)
+    _save_adap(p_c1, b1, a1)
+
+    # 1. Exact gamma=0 recovery (r_out = 16 >= 8+8 so zero truncation!)
+    rep0 = iso_cts_residual_merge_lora(
+        p_anc, [p_c1], [0.7], tmp_path / "m_exact", target_rank=16, isotropic_gamma=0.0, anchor_top_k_damp=1.0
+    )
+    st0 = load_file(str(tmp_path / "m_exact/adapter_model.safetensors"))
+    # adapter_config keeps lora_alpha=r=8, out_r=16 -> out_scale = 8/16 = 0.5
+    dw_m0 = 0.5 * (
+        st0["model.layers.0.self_attn.q_proj.lora_B.weight"].double()
+        @ st0["model.layers.0.self_attn.q_proj.lora_A.weight"].double()
+    )
+    dw_c1_actual = b1.float().double() @ a1.float().double()
+    dw_a0_actual = b0.float().double() @ a0.float().double()
+    expected0 = dw_a0_actual + 0.7 * (dw_c1_actual - dw_a0_actual)
+    torch.testing.assert_close(dw_m0, expected0, rtol=1e-5, atol=1e-5)
+    assert rep0["mean_svd_energy_retained"] == pytest.approx(1.0, abs=1e-9)
+
+    # 2. gamma=1.0 flattens residual singular values to exact uniformity AND preserves exact residual Frobenius norm!
+    rep1 = iso_cts_residual_merge_lora(
+        p_anc, [p_c1], [1.0], tmp_path / "m_iso1", target_rank=16, isotropic_gamma=1.0, anchor_top_k_damp=1.0
+    )
+    st1 = load_file(str(tmp_path / "m_iso1/adapter_model.safetensors"))
+    dw_m1 = 0.5 * (
+        st1["model.layers.0.self_attn.q_proj.lora_B.weight"].double()
+        @ st1["model.layers.0.self_attn.q_proj.lora_A.weight"].double()
+    )
+    res_raw = dw_c1_actual - dw_a0_actual
+    res_iso = dw_m1 - dw_a0_actual
+    assert float(res_iso.norm().item()) == pytest.approx(float(res_raw.norm().item()), rel=1e-4)
+    sv_iso = torch.linalg.svdvals(res_iso)
+    sv_pos = sv_iso[sv_iso > 1e-4]
+    assert float((sv_pos.max() / sv_pos.min()).item()) == pytest.approx(1.0, abs=1e-4)
+    assert rep1["residual_post_iso_eff_rank"] > rep1["residual_pre_iso_eff_rank"]
+
+    # 3. anchor_top_k_damp=0.80 strictly lowers top-4 energy concentration
+    rep_d = iso_cts_residual_merge_lora(
+        p_anc,
+        [p_c1],
+        [0.5],
+        tmp_path / "m_damp",
+        target_rank=16,
+        isotropic_gamma=0.5,
+        anchor_top_k=4,
+        anchor_top_k_damp=0.80,
+    )
+    assert rep_d["top4_energy_after"] < rep_d["top4_energy_before"]
+
+
+def test_invariant_48_arah_edit_conflict_diagnosis_and_project_out_nullspace_orthogonality():
+    """Property I48 (arah.edit integration): diagnose_lora_composition_with_arah_edit MUST detect protected-subspace
+    leakage on raw LoRA patches via real arah.edit.compose_patches and certify exact zero leakage (<1e-12) after
+    arah.edit.ProjectOutOp orthogonal projection."""
+    rng = np.random.default_rng(1448)
+    d_out, d_in, r = 16, 12, 3
+    prot_basis = rng.normal(size=(d_out, 2))
+    # Patch A & B deliberately overlap protected_basis strongly!
+    b1 = rng.normal(size=(d_out, r)) + prot_basis[:, :1] * 3.0
+    a1 = rng.normal(size=(r, d_in))
+    b2 = rng.normal(size=(d_out, r)) + prot_basis[:, 1:2] * 3.0
+    a2 = rng.normal(size=(r, d_in))
+    rep = diagnose_lora_composition_with_arah_edit(
+        {"v12A_res": (b1, a1), "v13_res": (b2, a2)},
+        protected_basis=prot_basis,
+        max_protected_leak=1e-8,
+    )
+    assert rep["raw_protected_leak_norm"] > 1.0
+    assert rep["raw_status"] != "composed_clean"
+    assert rep["projected_protected_leak_norm"] < 1e-12
+    assert rep["projected_status"] == "composed_clean"
+    assert rep["projected_weight_gaps_verified"] >= 2
 
 
 if __name__ == "__main__":

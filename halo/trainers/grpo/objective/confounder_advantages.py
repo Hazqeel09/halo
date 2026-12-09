@@ -43,6 +43,8 @@ class DebiasDiagnostics:
     domain_stratified_eb: bool = False
     std_free_eb: bool = False
     effort_quantile_applied: bool = False
+    concise_think_only: bool = False
+    concise_deadzone_chars: float = 0.0
 
 
 def _completion_to_text_and_think(completion: Any) -> tuple[str, int]:
@@ -79,18 +81,34 @@ def _trigram_repetition_ratio(text: str) -> float:
     return 1.0 - (len(set(trigrams)) / len(trigrams))
 
 
-def extract_completion_confounders(completions_by_group: Sequence[Sequence[Any]]) -> list[np.ndarray]:
-    """Standardized ``[G_g, 4]`` surface confounder matrices ``(log_len, think_frac, markdown, repetition)``."""
+def extract_completion_confounders(
+    completions_by_group: Sequence[Sequence[Any]],
+    *,
+    think_only: bool = False,
+) -> list[np.ndarray]:
+    """Standardized ``[G_g, 4]`` surface confounder matrices ``(log_len, think_frac, markdown, repetition)``.
+
+    When ``think_only=True``, ``log_len`` and ``markdown_density``/``repetition_ratio`` are measured strictly on
+    internal reasoning text so Chamberlain debiasing never penalizes long user-facing responses (e.g. minimum-length
+    instruction-following prompts)."""
     raw_groups: list[np.ndarray] = []
     for completions in completions_by_group:
         rows = np.zeros((len(completions), len(_CONFOUNDER_NAMES)), dtype=np.float64)
         for i, comp in enumerate(completions):
             text, think_chars = _completion_to_text_and_think(comp)
-            n_chars = len(text)
-            rows[i, 0] = math.log1p(n_chars)
-            rows[i, 1] = (think_chars / n_chars) if n_chars > 0 else 0.0
-            rows[i, 2] = (100.0 * len(_MARKDOWN_RE.findall(text)) / max(n_chars, 1)) if n_chars > 0 else 0.0
-            rows[i, 3] = _trigram_repetition_ratio(text)
+            if think_only:
+                think_text = _extract_thinking_text(comp)
+                n_len = len(think_text)
+                rows[i, 0] = math.log1p(n_len)
+                rows[i, 1] = 1.0 if n_len > 0 else 0.0
+                rows[i, 2] = (100.0 * len(_MARKDOWN_RE.findall(think_text)) / max(n_len, 1)) if n_len > 0 else 0.0
+                rows[i, 3] = _trigram_repetition_ratio(think_text)
+            else:
+                n_chars = len(text)
+                rows[i, 0] = math.log1p(n_chars)
+                rows[i, 1] = (think_chars / n_chars) if n_chars > 0 else 0.0
+                rows[i, 2] = (100.0 * len(_MARKDOWN_RE.findall(text)) / max(n_chars, 1)) if n_chars > 0 else 0.0
+                rows[i, 3] = _trigram_repetition_ratio(text)
         raw_groups.append(rows)
     if not raw_groups:
         return []
@@ -284,6 +302,54 @@ def debias_group_rewards(
     return cleaned, effective_beta, within_dof, effective_var_removed, tier_gap
 
 
+def _extract_thinking_text(completion: Any) -> str:
+    """Extract only internal reasoning text (``reasoning_content`` / ``<think>`` / Muse ``to=self``), never user output."""
+    if isinstance(completion, str):
+        parts = [m.group(1) for m in _THINK_TAG_RE.finditer(completion)]
+        parts.extend(m.group(1) for m in _MUSE_THINK_RE.finditer(completion))
+        return "\n".join(parts)
+    if isinstance(completion, dict):
+        reasoning = str(completion.get("reasoning_content") or "")
+        if reasoning:
+            return reasoning
+        return _extract_thinking_text(str(completion.get("content") or ""))
+    if isinstance(completion, list):
+        return "\n".join(t for item in completion if (t := _extract_thinking_text(item)))
+    return ""
+
+
+_EFFORT_DEADZONE_MULT: dict[str, float] = {
+    "low": 1.0,
+    "medium": 2.5,
+    "high": 5.0,
+    "xhigh": 10.0,
+    "max": 12.0,
+}
+
+
+def effort_deadzone_floor(effort: str | float, deadzone_chars: float) -> float:
+    """Effort-tiered character deadzone floor below which thinking-length penalties are identically zero."""
+    if deadzone_chars <= 0.0:
+        return 0.0
+    if isinstance(effort, str):
+        mult = _EFFORT_DEADZONE_MULT.get(effort.strip().lower(), 2.5)
+    else:
+        mult = max(1.0, 2.5 ** max(0.0, float(effort)))
+    return float(deadzone_chars) * mult
+
+
+def _effective_shaping_length(
+    comp: Any,
+    *,
+    think_only: bool = False,
+    deadzone_floor: float = 0.0,
+) -> float:
+    """Channel-separated, deadzone-floored character length for conciseness and effort-quantile shaping."""
+    full_text, think_chars = _completion_to_text_and_think(comp)
+    raw_len = float(think_chars) if think_only else float(len(full_text))
+    return max(0.0, raw_len - max(0.0, float(deadzone_floor)))
+
+
 def apply_concise_pass_preference(
     rewards_by_group: Sequence[Sequence[float]],
     completions_by_group: Sequence[Sequence[Any]],
@@ -292,12 +358,17 @@ def apply_concise_pass_preference(
     weight: float,
     outcome_dominant: bool = True,
     tier_gap: float | None = None,
+    think_only: bool = False,
+    deadzone_chars: float = 0.0,
+    efforts_by_group: Sequence[str | float] | None = None,
 ) -> list[list[float]]:
     """Add strictly outcome-dominant, difficulty-adaptive conciseness credit strictly inside each prompt's passing tier.
 
     Standardizes log completion length solely across the passing completions of each prompt (requiring >= 2 passes),
     so hard prompts with 1 passing breakthrough keep full credit, failing rollouts never receive a shortness bonus,
-    and passing completions strictly dominate failing ones."""
+    and passing completions strictly dominate failing ones. When ``think_only=True`` and/or ``deadzone_chars > 0``,
+    only excess internal thinking above the effort-scaled deadzone is shaped, protecting user-facing output lengths
+    and edge-case verification depth."""
     if weight <= 0.0:
         return [list(map(float, g)) for g in rewards_by_group]
     flat_raw = [float(r) for g in raw_rewards_by_group for r in g]
@@ -322,14 +393,22 @@ def apply_concise_pass_preference(
         pass_threshold = global_max - 1e-6
 
     out: list[list[float]] = []
-    for rewards, comps, raw_g in zip(rewards_by_group, completions_by_group, raw_rewards_by_group, strict=True):
+    for g_idx, (rewards, comps, raw_g) in enumerate(
+        zip(rewards_by_group, completions_by_group, raw_rewards_by_group, strict=True)
+    ):
         r_arr = np.asarray(rewards, dtype=np.float64)
         pass_idx = [i for i, rv in enumerate(raw_g) if float(rv) >= pass_threshold]
         if len(pass_idx) < 2:
             out.append(r_arr.tolist())
             continue
+        eff = efforts_by_group[g_idx] if efforts_by_group is not None else "medium"
+        dz_floor = effort_deadzone_floor(eff, deadzone_chars)
         log_lens = np.asarray(
-            [math.log1p(len(_completion_to_text_and_think(comps[i])[0])) for i in pass_idx], dtype=np.float64
+            [
+                math.log1p(_effective_shaping_length(comps[i], think_only=think_only, deadzone_floor=dz_floor))
+                for i in pass_idx
+            ],
+            dtype=np.float64,
         )
         std_l = float(np.std(log_lens))
         if std_l <= 1e-9:
@@ -620,6 +699,8 @@ def apply_effort_quantile_efficiency_penalty(
     lengths_by_group: Sequence[Sequence[float]] | None = None,
     turns_by_group: Sequence[Sequence[float]] | None = None,
     raw_rewards_by_group: Sequence[Sequence[float]] | None = None,
+    think_only: bool = False,
+    deadzone_chars: float = 0.0,
 ) -> list[list[float]]:
     """MiniMax-M4 Sec. 6.2.3 (Eqs. 26-31) effort-dependent, group-relative lower-quantile joint token+turn penalty.
 
@@ -650,15 +731,24 @@ def apply_effort_quantile_efficiency_penalty(
             out.append(r_list)
             continue
         kb = effort_decay_coeff(eff, k0=k0, tau=tau)
+        dz_floor = effort_deadzone_floor(eff, deadzone_chars)
         if lengths_by_group is not None:
             lens = np.asarray(lengths_by_group[g_idx], dtype=np.float64)
         else:
-            lens = np.asarray([float(len(_completion_to_text_and_think(c)[0])) for c in comps], dtype=np.float64)
+            lens = np.asarray(
+                [
+                    float(
+                        _completion_to_text_and_think(c)[1] if think_only else len(_completion_to_text_and_think(c)[0])
+                    )
+                    for c in comps
+                ],
+                dtype=np.float64,
+            )
         if turns_by_group is not None:
             turns = np.asarray(turns_by_group[g_idx], dtype=np.float64)
         else:
             turns = np.asarray([_infer_interaction_turns(c) for c in comps], dtype=np.float64)
-        q_len = float(np.quantile(lens, quantile_rho))
+        q_len = max(float(np.quantile(lens, quantile_rho)), dz_floor)
         q_turn = float(np.quantile(turns, quantile_rho))
         shaped: list[float] = []
         for r_val, l_val, n_val in zip(r_list, lens, turns, strict=True):
@@ -782,6 +872,8 @@ def score_offline_groups(
     teacher_scores_by_group: Sequence[Sequence[float]] | None = None,
     teacher_tiebreak_weight: float = 0.0,
     concise_pass_weight: float = 0.0,
+    concise_think_only: bool = False,
+    concise_deadzone_chars: float = 0.0,
     effort_quantile_k0: float = 0.0,
     effort_quantile_tau: float = 1.0,
     effort_quantile_rho: float = 0.25,
@@ -811,7 +903,7 @@ def score_offline_groups(
     selected_alpha: float | None = None
 
     if confounder_debias:
-        z_by_group = extract_completion_confounders(completions_by_group)
+        z_by_group = extract_completion_confounders(completions_by_group, think_only=concise_think_only)
         tier_gap = raw_tier_gap
         bound = (_OUTCOME_DOMINANCE_FRACTION * tier_gap) if tier_gap is not None else None
         use_nnls = confounder_outcome_dominant and tier_gap is not None
@@ -847,6 +939,9 @@ def score_offline_groups(
             weight=concise_pass_weight,
             outcome_dominant=confounder_outcome_dominant,
             tier_gap=raw_tier_gap,
+            think_only=concise_think_only,
+            deadzone_chars=concise_deadzone_chars,
+            efforts_by_group=efforts_by_group,
         )
         if tier_gap is None:
             tier_gap = raw_tier_gap
@@ -871,6 +966,8 @@ def score_offline_groups(
             c_max=c_max_safe,
             outcome_dominant=confounder_outcome_dominant,
             raw_rewards_by_group=raw_rewards,
+            think_only=concise_think_only,
+            deadzone_chars=concise_deadzone_chars,
         )
         if tier_gap is None:
             tier_gap = raw_tier_gap
@@ -912,5 +1009,7 @@ def score_offline_groups(
         domain_stratified_eb=bool(james_stein_baseline and domains_by_group is not None),
         std_free_eb=bool(james_stein_baseline and james_stein_std_free),
         effort_quantile_applied=effort_quantile_applied,
+        concise_think_only=concise_think_only,
+        concise_deadzone_chars=float(concise_deadzone_chars),
     )
     return advantages, diagnostics

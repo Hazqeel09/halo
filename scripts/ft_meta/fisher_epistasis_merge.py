@@ -492,3 +492,242 @@ def lora_spectral_diagnostics(adapter_dir: str | Path) -> dict[str, Any]:
         "delta_frobenius_norm": round(math.sqrt(max(0.0, frob2)), 6),
         "delta_mean_effective_rank": round(float(np.mean(eff_ranks)), 4) if eff_ranks else 0.0,
     }
+
+
+def _qr_svd_low_rank(
+    b_list: Sequence[torch.Tensor],
+    a_list: Sequence[torch.Tensor],
+    scales: Sequence[float],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact thin QR-reduced SVD of ``sum_k s_k (B_k @ A_k)`` in float64 without dense ``[d_out, d_in]`` allocation."""
+    b_parts: list[torch.Tensor] = []
+    a_parts: list[torch.Tensor] = []
+    for b_mat, a_mat, scale in zip(b_list, a_list, scales, strict=True):
+        if abs(scale) < 1e-15:
+            continue
+        sgn = 1.0 if scale >= 0.0 else -1.0
+        root = math.sqrt(abs(scale))
+        b_parts.append(b_mat.to(torch.float64) * (sgn * root))
+        a_parts.append(a_mat.to(torch.float64) * root)
+    d_out = b_list[0].shape[0]
+    d_in = a_list[0].shape[1]
+    if not b_parts:
+        return (
+            torch.zeros((d_out, 0), dtype=torch.float64),
+            torch.zeros((0, 0), dtype=torch.float64),
+            torch.zeros((0,), dtype=torch.float64),
+            torch.zeros((0, 0), dtype=torch.float64),
+            torch.zeros((d_in, 0), dtype=torch.float64),
+        )
+    q_b, r_b = torch.linalg.qr(torch.cat(b_parts, dim=1), mode="reduced")
+    q_a, r_a = torch.linalg.qr(torch.cat(a_parts, dim=0).T, mode="reduced")
+    u, s, vh = torch.linalg.svd(r_b @ r_a.T, full_matrices=False)
+    return q_b, u, s, vh, q_a
+
+
+def _shannon_eff_rank(s: torch.Tensor) -> float:
+    e2 = s * s
+    tot = float(e2.sum().item())
+    if tot <= 1e-24:
+        return 0.0
+    p = (e2 / tot).clamp(min=1e-24)
+    return float(torch.exp(-(p * p.log()).sum()).item())
+
+
+def iso_cts_residual_merge_lora(
+    anchor_dir: str | Path,
+    candidate_dirs: Sequence[str | Path],
+    residual_weights: Sequence[float],
+    output_dir: str | Path,
+    *,
+    target_rank: int = 64,
+    isotropic_gamma: float = 0.45,
+    anchor_top_k: int = 4,
+    anchor_top_k_damp: float = 1.0,
+    protected_fisher_path: str | Path | None = None,
+    nullspace_damping: float = 0.0,
+    nope_layer_boost: float = 1.0,
+    dflash_tap_scale: float = 1.0,
+    swa_free_scale: float = 1.0,
+    num_layers: int = 52,
+) -> dict[str, Any]:
+    """Iso-CTS Isotropic Residual Spectral LoRA Merge (ICML 2025 Iso-C + anchor top-k brevity-spike damping +
+    protected Fisher null-space projection) in exact O(d * R^2) float64 thin-QR SVD.
+
+    Decomposes each candidate around ``W_anchor`` as ``Delta_k = W_k - W_anchor``, flattens the residual singular
+    spectrum ``s_i -> (1 - gamma) * s_i + gamma * s_rms`` (rescaled to preserve exact residual Frobenius norm),
+    optionally damps the anchor's top-k over-concentrated singular modes, protects high-Fisher channels on residuals,
+    and compresses back to a single stock-PEFT rank-``target_rank`` adapter on base."""
+    if load_file is None or save_file is None:
+        raise RuntimeError("safetensors is required to load/save PEFT adapter_model.safetensors files.")
+    if len(candidate_dirs) != len(residual_weights) or not candidate_dirs:
+        raise ValueError("candidate_dirs and residual_weights must be non-empty sequences of equal length.")
+    if not (0.0 <= isotropic_gamma <= 1.0):
+        raise ValueError(f"isotropic_gamma must lie in [0, 1], got {isotropic_gamma}")
+    if anchor_top_k < 0 or not (0.0 < anchor_top_k_damp <= 1.0):
+        raise ValueError(
+            f"anchor_top_k must be >= 0 and anchor_top_k_damp in (0, 1], got ({anchor_top_k}, {anchor_top_k_damp})"
+        )
+    if target_rank < 1:
+        raise ValueError(f"target_rank must be >= 1, got {target_rank}")
+    if nullspace_damping < 0.0 or (nullspace_damping > 0.0 and protected_fisher_path is None):
+        raise ValueError("nullspace_damping must be >= 0 and requires protected_fisher_path when > 0.")
+
+    def _adapter_scale(cfg: dict[str, Any], rank: int) -> float:
+        alpha = float(cfg["lora_alpha"])
+        return alpha / (math.sqrt(float(rank)) if cfg.get("use_rslora") else float(rank))
+
+    a_path = Path(anchor_dir)
+    a_cfg = json.loads((a_path / "adapter_config.json").read_text(encoding="utf-8"))
+    a_state = load_file(str(a_path / "adapter_model.safetensors"))
+    a_scale = _adapter_scale(a_cfg, int(a_cfg["r"]))
+
+    c_paths = [Path(d) for d in candidate_dirs]
+    c_cfgs = [json.loads((p / "adapter_config.json").read_text(encoding="utf-8")) for p in c_paths]
+    c_states = [load_file(str(p / "adapter_model.safetensors")) for p in c_paths]
+    c_scales = [_adapter_scale(cfg, int(cfg["r"])) for cfg in c_cfgs]
+    protected_fisher = load_file(str(protected_fisher_path)) if protected_fisher_path is not None else None
+
+    out_cfg = dict(a_cfg)
+    out_r = int(target_rank)
+    out_scale = _adapter_scale(out_cfg, out_r)
+    out_cfg["r"] = out_r
+
+    a_keys = sorted(k for k in a_state if k.endswith(".lora_A.weight"))
+    merged: dict[str, torch.Tensor] = {}
+    retained_energies: list[float] = []
+    pre_iso_ranks: list[float] = []
+    post_iso_ranks: list[float] = []
+    anchor_ranks: list[float] = []
+    merged_ranks: list[float] = []
+    top4_before: list[float] = []
+    top4_after: list[float] = []
+
+    for a_key in a_keys:
+        b_key = a_key[: -len(".lora_A.weight")] + ".lora_B.weight"
+        ba_orig = a_state[b_key]
+        aa_orig = a_state[a_key]
+        d_out, d_in = int(ba_orig.shape[0]), int(aa_orig.shape[1])
+
+        # 1. Exact QR-SVD of anchor + optional top-k brevity-spike relief
+        qb0, u0, s0, vh0, qa0 = _qr_svd_low_rank([ba_orig], [aa_orig], [a_scale])
+        e0 = s0 * s0
+        tot0 = float(e0.sum().item())
+        anchor_ranks.append(_shannon_eff_rank(s0))
+        top4_before.append(float(e0[:4].sum().item() / tot0) if tot0 > 1e-24 else 0.0)
+        s0_eff = s0.clone()
+        if anchor_top_k > 0 and anchor_top_k_damp < 1.0 and s0_eff.numel() > 0:
+            k_d = min(int(anchor_top_k), int(s0_eff.numel()))
+            s0_eff[:k_d] = s0_eff[:k_d] * float(anchor_top_k_damp)
+        sqrt_s0 = torch.sqrt(s0_eff.clamp(min=0.0))
+        b_anchor = (qb0 @ u0) * sqrt_s0.unsqueeze(0)
+        a_anchor = sqrt_s0.unsqueeze(1) * (vh0 @ qa0.T)
+
+        # 2. Combined residual Delta_res = sum_k w_k * (W_k - W_anchor) in exact float64 thin-QR SVD
+        res_b: list[torch.Tensor] = []
+        res_a: list[torch.Tensor] = []
+        res_s: list[float] = []
+        w_sum = 0.0
+        for w_k, c_st, c_sc in zip(residual_weights, c_states, c_scales, strict=True):
+            wf = float(w_k)
+            if abs(wf) < 1e-12:
+                continue
+            res_b.append(c_st[b_key])
+            res_a.append(c_st[a_key])
+            res_s.append(wf * c_sc)
+            w_sum += wf
+        if abs(w_sum) > 1e-12:
+            res_b.append(ba_orig)
+            res_a.append(aa_orig)
+            res_s.append(-w_sum * a_scale)
+
+        qb_r, u_r, s_r, vh_r, qa_r = _qr_svd_low_rank(res_b, res_a, res_s)
+        nz = s_r > 1e-12 * max(1.0, float(s_r[0].item()) if s_r.numel() else 1.0)
+        s_nz = s_r[nz]
+        pre_iso_ranks.append(_shannon_eff_rank(s_nz))
+
+        # 3. Iso-CTS energy-preserving spectral flattening on active residual singular values
+        if s_nz.numel() > 0:
+            frob_res = float(torch.sqrt((s_nz * s_nz).sum()).item())
+            if isotropic_gamma > 0.0:
+                s_rms = math.sqrt(float((s_nz * s_nz).mean().item()))
+                s_flat = (1.0 - float(isotropic_gamma)) * s_nz + float(isotropic_gamma) * s_rms
+                flat_frob = float(torch.sqrt((s_flat * s_flat).sum()).item())
+                s_iso = s_flat * (frob_res / flat_frob) if flat_frob > 1e-24 else s_flat
+            else:
+                s_iso = s_nz
+            post_iso_ranks.append(_shannon_eff_rank(s_iso))
+            sqrt_sr = torch.sqrt(s_iso.clamp(min=0.0))
+            b_res = (qb_r @ u_r[:, nz]) * sqrt_sr.unsqueeze(0)
+            a_res = sqrt_sr.unsqueeze(1) * (vh_r[nz, :] @ qa_r.T)
+
+            # Layer-family iRoPE scaling + protected Fisher null-space projection strictly on residual!
+            family = classify_muse_layer_family(a_key, num_layers=num_layers)
+            l_mult = (
+                nope_layer_boost
+                if family == "nope"
+                else (
+                    dflash_tap_scale if family == "dflash_tap" else (swa_free_scale if family == "swa_free" else 1.0)
+                )
+            )
+            if l_mult != 1.0:
+                b_res = b_res * float(l_mult)
+            if protected_fisher is not None and nullspace_damping > 0.0 and b_key in protected_fisher:
+                b_res, a_res = project_lora_nullspace(
+                    b_res, a_res, protected_fisher=protected_fisher[b_key], damping=nullspace_damping
+                )
+            b_comb = [b_anchor, b_res]
+            a_comb = [a_anchor, a_res]
+            s_comb = [1.0 / out_scale, 1.0 / out_scale]
+        else:
+            post_iso_ranks.append(0.0)
+            b_comb = [b_anchor]
+            a_comb = [a_anchor]
+            s_comb = [1.0 / out_scale]
+
+        # 4. Exact final rank-r Eckart-Young compression back onto base
+        qb_f, u_f, s_f, vh_f, qa_f = _qr_svd_low_rank(b_comb, a_comb, s_comb)
+        e_f = s_f * s_f
+        tot_f = float(e_f.sum().item())
+        k = min(out_r, int(s_f.numel()))
+        kept_f = float(e_f[:k].sum().item())
+        retained_energies.append((kept_f / tot_f) if tot_f > 1e-24 else 1.0)
+        merged_ranks.append(_shannon_eff_rank(s_f[:k]))
+        top4_after.append(float(e_f[: min(4, k)].sum().item() / kept_f) if kept_f > 1e-24 else 0.0)
+
+        sqrt_sf = torch.sqrt(s_f[:k].clamp(min=0.0))
+        b_new = (qb_f @ u_f[:, :k]) * sqrt_sf.unsqueeze(0)
+        a_new = sqrt_sf.unsqueeze(1) * (vh_f[:k, :] @ qa_f.T)
+        if k < out_r:
+            b_pad = torch.zeros((d_out, out_r), dtype=torch.float64)
+            a_pad = torch.zeros((out_r, d_in), dtype=torch.float64)
+            b_pad[:, :k] = b_new
+            a_pad[:k, :] = a_new
+            b_new, a_new = b_pad, a_pad
+        merged[a_key] = a_new.to(aa_orig.dtype).contiguous()
+        merged[b_key] = b_new.to(ba_orig.dtype).contiguous()
+
+    for k in sorted(set(a_state.keys()) - set(merged.keys())):
+        merged[k] = a_state[k].clone()
+
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    (out_path / "adapter_config.json").write_text(json.dumps(out_cfg, indent=2), encoding="utf-8")
+    save_file(merged, str(out_path / "adapter_model.safetensors"))
+    return {
+        "output_dir": str(out_path),
+        "n_tensors": len(merged),
+        "n_lora_modules": len(a_keys),
+        "target_rank": out_r,
+        "isotropic_gamma": float(isotropic_gamma),
+        "anchor_top_k": int(anchor_top_k),
+        "anchor_top_k_damp": float(anchor_top_k_damp),
+        "anchor_mean_eff_rank": round(float(np.mean(anchor_ranks)), 4),
+        "merged_mean_eff_rank": round(float(np.mean(merged_ranks)), 4),
+        "residual_pre_iso_eff_rank": round(float(np.mean(pre_iso_ranks)), 4),
+        "residual_post_iso_eff_rank": round(float(np.mean(post_iso_ranks)), 4),
+        "top4_energy_before": round(float(np.mean(top4_before)), 4),
+        "top4_energy_after": round(float(np.mean(top4_after)), 4),
+        "mean_svd_energy_retained": float(np.mean(retained_energies)),
+        "min_svd_energy_retained": float(np.min(retained_energies)),
+    }

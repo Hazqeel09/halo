@@ -182,6 +182,24 @@ class OfflineGRPOConfig(
             "ever penalizing single-pass breakthroughs, rewarding short failures, or flipping pass below fail."
         },
     )
+    concise_think_only: bool = field(
+        default=False,
+        metadata={
+            "help": "Apply length shaping (concise_pass_weight, effort_quantile_k0, and Chamberlain log_len) "
+            "strictly to internal thinking channels (reasoning_content / <think> / to=self) with zero length "
+            "pressure on user-facing final responses (prevents minimum-length instruction-following regressions). "
+            "Refused when confounder_debias, concise_pass_weight, and effort_quantile_k0 are all off."
+        },
+    )
+    concise_deadzone_chars: float = field(
+        default=0.0,
+        metadata={
+            "help": "Effort-scaled thinking-channel deadzone floor in characters (>= 0; multiplied by 1x/2.5x/5x/10x "
+            "for low/medium/high/xhigh) below which concise_pass_weight and effort_quantile_k0 apply zero length "
+            "penalty (prevents premature cognitive miserliness on edge-case coding/math tasks). Refused when both "
+            "concise_pass_weight and effort_quantile_k0 are 0."
+        },
+    )
     effort_quantile_k0: float = field(
         default=0.0,
         metadata={
@@ -292,6 +310,7 @@ class OfflineGRPOConfig(
         require_finite(owner, ge=0, james_stein_prior_strength=self.james_stein_prior_strength)
         require_finite(owner, ge=0, le=0.20, teacher_tiebreak_weight=self.teacher_tiebreak_weight)
         require_finite(owner, ge=0, le=0.20, concise_pass_weight=self.concise_pass_weight)
+        require_finite(owner, ge=0, concise_deadzone_chars=self.concise_deadzone_chars)
         require_finite(owner, ge=0, effort_quantile_k0=self.effort_quantile_k0)
         require_finite(owner, gt=0, effort_quantile_tau=self.effort_quantile_tau)
         require_finite(owner, ge=0, le=1.0, effort_quantile_rho=self.effort_quantile_rho)
@@ -323,6 +342,18 @@ class OfflineGRPOConfig(
                 "effort_quantile_k0 off",
                 self,
                 "confounder_outcome_dominant",
+            )
+        if not (self.confounder_debias or self.concise_pass_weight > 0.0 or self.effort_quantile_k0 > 0.0):
+            reject_non_default_args(
+                "Offline GRPO with confounder_debias, concise_pass_weight, and effort_quantile_k0 off",
+                self,
+                "concise_think_only",
+            )
+        if self.concise_pass_weight == 0.0 and self.effort_quantile_k0 == 0.0:
+            reject_non_default_args(
+                "Offline GRPO with concise_pass_weight and effort_quantile_k0 off",
+                self,
+                "concise_deadzone_chars",
             )
         if self.effort_quantile_k0 == 0.0:
             reject_non_default_args(

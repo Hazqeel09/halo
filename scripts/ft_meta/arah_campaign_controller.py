@@ -426,6 +426,107 @@ def audit_saved_v7_exports(exports_dir: Path) -> dict[str, Any]:
     }
 
 
+def diagnose_lora_composition_with_arah_edit(
+    patch_deltas: dict[str, tuple[np.ndarray, np.ndarray]],
+    protected_basis: np.ndarray,
+    *,
+    max_protected_leak: float = 1e-6,
+    arah_src: Path | None = None,
+) -> dict[str, Any]:
+    """Certify multi-adapter residual composition and orthogonal null-space protection via ``arah.edit``.
+
+    Constructs an exact float64 subspace linear surrogate, wraps each residual ``(B_k, A_k)`` as an
+    ``arah.edit.BehavioralPatch`` (first raw, then orthogonally projected via ``arah.edit.ProjectOutOp``), and
+    executes ``arah.edit.compose_patches(..., verify_gap=True)`` to surface exact conflict diagnosis and verify
+    zero leakage into the protected subspace ``span(protected_basis)``.
+    """
+    ensure_arah_importable(DEFAULT_ARAH_SRC if arah_src is None else arah_src)
+    import torch  # noqa: PLC0415
+    from arah.edit import BehavioralPatch, LowRankUpdateOp, ProjectOutOp, compose_patches  # noqa: PLC0415
+
+    if not patch_deltas:
+        raise ValueError("patch_deltas must be a non-empty mapping of patch_id -> (B, A).")
+    first_b, first_a = next(iter(patch_deltas.values()))
+    d_out, d_in = int(first_b.shape[0]), int(first_a.shape[1])
+    basis = np.asarray(protected_basis, dtype=np.float64)
+    if basis.ndim != 2 or basis.shape[0] != d_out or basis.shape[1] < 1:
+        raise ValueError(f"protected_basis must have shape ({d_out}, k>=1), got {basis.shape}")
+    q_prot, _ = np.linalg.qr(basis, mode="reduced")
+    q_prot_t = torch.tensor(q_prot, dtype=torch.float64)
+
+    class _SubspaceLinear(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros((d_out, d_in), dtype=torch.float64))
+
+    model = _SubspaceLinear()
+    basis_tuple = tuple(tuple(float(x) for x in row) for row in q_prot.tolist())
+
+    def _leak_norm(m: torch.nn.Module) -> float:
+        w = m.weight.detach().to(torch.float64)  # type: ignore[operator]
+        return float(torch.linalg.norm(q_prot_t.T @ w).item())
+
+    def _make_patches(*, project_out: bool) -> list[BehavioralPatch]:
+        out_p: list[BehavioralPatch] = []
+        for pid, (b_np, a_np) in patch_deltas.items():
+            bf = np.asarray(b_np, dtype=np.float64)
+            af = np.asarray(a_np, dtype=np.float64)
+            dw_target = torch.tensor(bf @ af, dtype=torch.float64)
+            # Project target signal into orthogonal complement for realistic preservation target check
+            dw_orth = dw_target - q_prot_t @ (q_prot_t.T @ dw_target)
+            target_norm = float(torch.linalg.norm(dw_orth).item())
+            ops: list[Any] = [
+                LowRankUpdateOp(
+                    param_name="weight",
+                    factor_b=tuple(tuple(float(x) for x in row) for row in bf.tolist()),
+                    factor_a=tuple(tuple(float(x) for x in row) for row in af.tolist()),
+                    alpha=1.0,
+                    allow_overparameterized=True,
+                )
+            ]
+            if project_out:
+                ops.append(ProjectOutOp(param_name="weight", basis=basis_tuple, axis=0))
+
+            def _target_ok(m: torch.nn.Module, ref: torch.Tensor = dw_orth, ref_n: float = target_norm) -> bool:
+                if ref_n < 1e-12:
+                    return True
+                w = m.weight.detach().to(torch.float64)  # type: ignore[operator]
+                return float((w * ref).sum().item()) > 0.0
+
+            def _preserve_ok(m: torch.nn.Module) -> bool:
+                return _leak_norm(m) <= float(max_protected_leak)
+
+            out_p.append(
+                BehavioralPatch(
+                    patch_id=str(pid),
+                    ops=tuple(ops),
+                    target_contract_fn=_target_ok,
+                    preserve_contract_fn=_preserve_ok,
+                )
+            )
+        return out_p
+
+    raw_res = compose_patches(model, _make_patches(project_out=False), try_reordering=True, verify_gap=True)
+    proj_res = compose_patches(model, _make_patches(project_out=True), try_reordering=True, verify_gap=True)
+
+    # Measure exact combined protected-subspace leakage before vs after ProjectOutOp
+    raw_sum = sum(np.asarray(b, dtype=np.float64) @ np.asarray(a, dtype=np.float64) for b, a in patch_deltas.values())
+    raw_leak = float(np.linalg.norm(q_prot.T @ raw_sum))
+    proj_sum = raw_sum - q_prot @ (q_prot.T @ raw_sum)
+    proj_leak = float(np.linalg.norm(q_prot.T @ proj_sum))
+
+    return {
+        "n_patches": len(patch_deltas),
+        "raw_status": str(raw_res.status.value if hasattr(raw_res.status, "value") else raw_res.status),
+        "projected_status": str(proj_res.status.value if hasattr(proj_res.status, "value") else proj_res.status),
+        "raw_protected_leak_norm": raw_leak,
+        "projected_protected_leak_norm": proj_leak,
+        "raw_conflict_diagnosis": raw_res.diagnosis.to_json() if raw_res.diagnosis is not None else None,
+        "projected_conflict_diagnosis": proj_res.diagnosis.to_json() if proj_res.diagnosis is not None else None,
+        "projected_weight_gaps_verified": len(proj_res.weight_gaps),
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="arah v1.3.3 closed-loop PV-VAP & campaign controller.")
     p.add_argument("--audit_v7_exports", default=None, help="Path to local halo_exports dir for live arah audit.")

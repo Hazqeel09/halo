@@ -324,6 +324,8 @@ def tokenize_offline_splits(
                     teacher_scores_by_group=active_teacher,
                     teacher_tiebreak_weight=teacher_tiebreak_weight,
                     concise_pass_weight=concise_pass_weight,
+                    concise_think_only=bool(getattr(args, "concise_think_only", False)),
+                    concise_deadzone_chars=float(getattr(args, "concise_deadzone_chars", 0.0)),
                     effort_quantile_k0=effort_quantile_k0,
                     effort_quantile_tau=float(getattr(args, "effort_quantile_tau", 1.0)),
                     effort_quantile_rho=float(getattr(args, "effort_quantile_rho", 0.25)),
