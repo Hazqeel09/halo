@@ -24,6 +24,7 @@ from scripts.ft_meta.audit_contamination import (
     MUSE_GLIMMER_KNOWLEDGE_CUTOFF,
     ContaminationAuditor,
     extract_row_text,
+    extract_structural_skeletons,
     is_post_cutoff_date,
     sha256_norm,
 )
@@ -866,36 +867,82 @@ def split_disjoint_train_dev_val(
     dev_val_fraction: float = 0.15,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Group-aware, domain-stratified hash split ensuring zero ``split_group`` / doc-cluster / topic / stem overlap
-    between Train and Dev-Val (preventing silent template or document-bank overfitting)."""
+    """Union-Find connected-component, domain-stratified hash split guaranteeing zero ``split_group``, doc-cluster,
+    topic, numeric-skeleton, or Python-signature overlap between Train and Dev-Val."""
     if not (0.0 < dev_val_fraction < 0.5):
         raise ValueError(f"dev_val_fraction must lie in (0, 0.5), got {dev_val_fraction}")
+    dedup_rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    by_domain_group: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for row in rows:
         key = sha256_norm(extract_row_text(row))
         if key in seen:
             continue
         seen.add(key)
-        dom = str(row.get("domain", "unknown"))
-        grp = str(row.get("split_group") or row.get("source_url") or key)
-        by_domain_group.setdefault(dom, {}).setdefault(grp, []).append(row)
+        dedup_rows.append(row)
+    if not dedup_rows:
+        return [], []
+
+    n = len(dedup_rows)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # Union any rows sharing split_group, numeric skeleton, or code signature into indivisible equivalence classes.
+    key_owner: dict[str, int] = {}
+    for idx, row in enumerate(dedup_rows):
+        txt = extract_row_text(row)
+        grp = str(row.get("split_group") or row.get("source_url") or "")
+        tokens_to_bind: list[str] = []
+        if grp:
+            tokens_to_bind.append(f"grp:{grp}")
+        num_sk, code_sigs = extract_structural_skeletons(txt)
+        if num_sk is not None:
+            tokens_to_bind.append(f"num:{num_sk}")
+        for sig in code_sigs:
+            tokens_to_bind.append(f"sig:{sig}")
+        for tok in tokens_to_bind:
+            owner = key_owner.get(tok)
+            if owner is None:
+                key_owner[tok] = idx
+            else:
+                _union(owner, idx)
+
+    comps_by_root: dict[int, list[dict[str, Any]]] = {}
+    for idx, row in enumerate(dedup_rows):
+        comps_by_root.setdefault(_find(idx), []).append(row)
+
+    # Group connected components by their majority domain for stratified Train / Dev-Val assignment.
+    by_domain_comp: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for root, members in comps_by_root.items():
+        dom_counts: dict[str, int] = {}
+        for m in members:
+            d = str(m.get("domain", "unknown"))
+            dom_counts[d] = dom_counts.get(d, 0) + 1
+        maj_dom = max(sorted(dom_counts), key=lambda d: dom_counts[d])
+        comp_key = str(members[0].get("split_group") or f"comp_{root}")
+        by_domain_comp.setdefault(maj_dom, {})[f"{comp_key}#{root}"] = members
 
     train_rows: list[dict[str, Any]] = []
     dev_rows: list[dict[str, Any]] = []
-    for domain in sorted(by_domain_group):
-        groups = by_domain_group[domain]
-        ordered_groups = sorted(
-            groups,
-            key=lambda g: hashlib.sha256(f"{seed}:{domain}:{g}".encode()).hexdigest(),
-        )
-        n_dev_groups = max(1, int(round(len(ordered_groups) * dev_val_fraction))) if len(ordered_groups) >= 2 else 0
-        dev_set = set(ordered_groups[:n_dev_groups])
-        for g in ordered_groups:
-            if g in dev_set:
-                dev_rows.extend(groups[g])
+    for domain in sorted(by_domain_comp):
+        comps = by_domain_comp[domain]
+        ordered = sorted(comps, key=lambda c: hashlib.sha256(f"{seed}:{domain}:{c}".encode()).hexdigest())
+        n_dev = max(1, int(round(len(ordered) * dev_val_fraction))) if len(ordered) >= 2 else 0
+        dev_set = set(ordered[:n_dev])
+        for c_key in ordered:
+            if c_key in dev_set:
+                dev_rows.extend(comps[c_key])
             else:
-                train_rows.extend(groups[g])
+                train_rows.extend(comps[c_key])
     return train_rows, dev_rows
 
 
