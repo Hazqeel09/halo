@@ -35,20 +35,22 @@ sdpg_martingale_alpha: 0.05
 sdpg_martingale_warmup_steps: 4
 use_chunked_distillation_loss: true
 
-# --- Training ---
-per_device_train_batch_size: 1
-per_device_eval_batch_size: 1
-gradient_accumulation_steps: 16
+# --- Training (64-Row Effective Batch for bf16 Muse-Glimmer Stability) ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 32
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
-learning_rate: 1.5e-05
+learning_rate: 1.0e-05
 weight_decay: 0.01
 lr_scheduler_type: cosine
-warmup_steps: 8
+warmup_steps: 6
 num_train_epochs: 1.0
 max_grad_norm: 1.0
-max_length: 8192
+max_length: 12288
+adam_beta1: 0.85
+adam_epsilon: 1.0e-06
 
 # --- Output ---
 output_dir: checkpoints/v9-cf-fork-sdpo-muse-glimmer-30b
