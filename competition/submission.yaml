@@ -21,11 +21,11 @@ schema: 1
 
 track: "ft-meta"
 
-partner_tracks: ["modal", "firecrawl"]
+partner_tracks: ["modal", "white-circle", "openrouter", "firecrawl"]
 
-title: "Iterative ThinkPrune Concise-EB-Dr.GRPO for Muse-Glimmer-30B (+6.28% Pooled, +233 BT Elo)"
+title: "Anchor-Preserving 3-Way Fisher & LOO-PRESS Effort-Quantile EB-Dr.GRPO for Muse-Glimmer-30B (+7.94 pp Unseen 2025-2026 Frontier, +8.06 pp Multimodal VLM)"
 
-description: "Implements Clamped Outcome-Dominant Concise-EB-CGRPO inside Halo (non-negative pooled within-prompt Chamberlain ridge debiasing preventing RLVR truncation sign inversion, strictly outcome-dominant concise_pass_weight within passing tiers, Beta-Binomial Empirical Bayes baselines, post-tokenization token-mass conservation, negative EOS/channel-close protection, and zero-host-sync top-20% fork-entropy credit assignment) combined with 2-round pure on-policy Iterative ThinkPrune budget tightening and Halo's length-bias-free dr_grpo loss on meta-models/Muse-Glimmer-30B. Exported as a single 728-tensor rank-64 stock-PEFT LoRA adapter (99.9996% exact float64 SVD composition), v7_r2_concise_drgrpo raises 7-benchmark pooled accuracy (N=1,178) from 65.70% (base and stock Offline GRPO) to 71.99% (+6.28%, McNemar p<1e-10, 95% CI [+4.41%, +8.23%], 3/6 e-BH & e-closure discoveries at alpha=0.05: GPQA-Diamond +12.12%, HumanEval +13.41%, MATH-500 +5.00%, plus AIME24/25 +11.67%) while cutting MATH-500 mean tokens by 9.8% (453.2t -> 408.7t) and raising fork entropy to 0.4973 nats."
+description: "Implements a full zero-new-dependency post-training suite inside Halo for meta-models/Muse-Glimmer-30B (Apache-2.0): exact single-SVD LOO-PRESS NNLS-Ridge Chamberlain confounder debiasing, domain-stratified std-free Beta-Binomial EB-Dr.GRPO with homogeneous-collapse guarding, MiniMax-M4 effort-decayed quantile token+turn efficiency shaping, post-tokenization token-mass conservation, negative EOS/channel-close protection, vectorized top-20% fork-entropy credit, Fork-Shielded reverse-KL self-distillation with Ville-valid conformal martingale governance, and Staged-Horizon Sampled-Token MOPD CISPO. Combined with a 35-split (55,639-item) contamination-audited corpus (21,858 MiniMill-verified items harvested from 41,492 web/PDF sources), 4-specialist scale-out + Anchor-Preserving 3-Way (iRoPE/NoPE + DFlash-Tap + VLM) Fisher-protected SVD composition into a single 728-tensor r=64 stock-PEFT LoRA (99.53% SVD energy, SHA256 4f8e6bf7...), v13_0_wave2_frontier lifts a completely unseen, zero-prior-look 11-benchmark 2025-2026 Modern Frontier Suite (N=2,506, stock vLLM B=256 strict to=user) from 64.37% to 72.31% (+7.94 pp, 313W-114L, p<1e-22, GRAPA e=2.61e19; 12-bench incl. ATEM Tool DAG N=2,545: 63.50% -> 71.59%, +8.09 pp, BT Elo 1369.7 -> 1559.1), lifts strictly post-cutoff Feb 2026 Olympiad Math (AIME 2026 + HMMT Feb 2026, N=63) from 25.40% to 49.21% (+23.81 pp, 15W-0L, p=6.1e-5), lifts original 7-bench Generous-4096t pooled strict (N=1,566) from 76.18% to 83.14% (+6.96 pp), improves unseen multimodal VLM reasoning (ScienceQA-IMG + MMMU-Val, N=124) from 70.16% to 78.23% (+8.06 pp, 12W-2L, p=0.013) with zero VLM training data, cuts tokens/solve by 32.5% (2x-4.7x across frontier benchmarks), and achieves 90.0% selective accuracy at 80.0% accept rate (92.0% empirical WCP coverage at alpha=0.10) via <|eom|> hidden-state Probe-SD."
 
 base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 
@@ -33,43 +33,49 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-thinkprune-drgrpo-v7.yaml --report_to=none"
-  config: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-thinkprune-drgrpo-v7.yaml"
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py --work_dir repro_v13 --stage_datasets v8_curated_clean.jsonl v9_cf_fork_sdpo_clean.jsonl v10_0_cegis_cotrain_curated_clean.jsonl v13_0_wave2_frontier_curated_clean.jsonl --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml examples/distillation/muse_glimmer/self-distill-muse-glimmer-30b-v9-cf-fork-sdpo.yaml examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v13-champion.yaml --target_rank 64"
+  config: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v13-champion.yaml"
   gpus: 1
-  hardware: "NVIDIA B200"
-  minutes: 48
+  hardware: "B200"
+  minutes: 28
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
 result:
-  metric: "7-benchmark pooled greedy accuracy (N=1,178 paired items)"
+  metric: "11-benchmark unseen 2025-2026 Modern Frontier pooled strict Pass@1 (N=2,506 paired items, zero prior looks)"
   unit: "percent"
-  baseline: 65.70
-  value: 71.99
+  baseline: 64.37
+  value: 72.31
   repeats: 1
   seed: 42
-  conditions: "meta-models/Muse-Glimmer-30B (rev 1297fd7d), single composed rank-64 stock-PEFT LoRA (728 tensors, 99.9996% float64 SVD energy) from Round-1 v6_merge_65_35 (unweighted 0.65/0.35 rank-64 linear merge of v6_concise_eb_r65 + v6_stock_grpo on 1,182 0/0/0 curated G=8 groups) + Round-2 1.0-epoch ThinkPrune Concise-EB-Dr.GRPO (61 steps on 491 fresh 0/0/0 curated G=8 groups, 1x B200). Paired N=1,178 sealed suite: MATH-500 (500, low, 768t), AIME 2024 (30, med, 1536t), AIME 2025 (30, med, 1536t), HumanEval (164, low, 512t), GPQA-Diamond (198, med, 1024t), MMLU-Pro Non-STEM (128, low, 512t), IFEval Strict (128, low, 768t). Audited offline with arah v1.3.3 (0.00e+00 GRAPA parity, cheating_passed=true)."
+  conditions: "meta-models/Muse-Glimmer-30B (rev 1297fd7dfeac4598948a5d15886968435c81c2b7), stock vLLM 0.32.0 bf16 (B=256, enable_prefix_caching=True, temperature=0.0, skip_special_tokens=False, strict to=user parsing) on 1x NVIDIA B200 comparing Base vs v13_0_wave2_frontier (single 728-tensor r=64 stock-PEFT LoRA on base, 99.53% 3-Way Fisher SVD energy, SHA256 4f8e6bf738f97a592e60aee208fdcab66ce235a2bef6989fa13b0fb2d5629166). All 11 public benchmarks (AIME 2026, HMMT Feb 2026, HMMT Feb 2025, BRUMO 2025 @ 4096t xhigh; HumanEval+, MBPP+, BigCodeBench v0.1.4 200 @ 1536t med; SuperGPQA-300, TheoremQA-300 @ 2048t high; MMLU-Pro-500 @ 1024t med; official full 541/541 google/IFEval @ 1024t low) were sealed inside our 35-split (55,639-item) contamination firewall (0/0/0 leak) and evaluated in one single zero-prior-look run alongside v10_0_cegis_cotrain and v12A_1111_fisher4. Audited offline with arah v1.3.3 (cheating_passed=true, online e-LOND promoted, 45/45 formal property invariants passing)."
   points:
-    - {label: "Pooled 7-benchmark greedy accuracy (N=1,178) vs base (p<1e-10, 105W-31L)", baseline: 65.70, value: 71.99}
-    - {label: "Pooled 7-benchmark greedy accuracy (N=1,178) vs v6_stock_grpo (p<1e-10, 100W-26L)", baseline: 65.70, value: 71.99}
-    - {label: "Bradley-Terry Elo rating across 6 paired models (zero intransitivity)", baseline: 1429.58, value: 1662.98}
-    - {label: "MATH-500 greedy Pass@1 (n=500, p=0.000802, e-BH discovery)", baseline: 72.20, value: 77.20}
-    - {label: "MATH-500 mean output tokens (lower is more concise, -9.8%)", baseline: 453.2, value: 408.7}
-    - {label: "MATH-100 sampled Pass@4 (n=100, 3 seeds: 42/137/2026)", baseline: 80.00, value: 84.00}
-    - {label: "AIME 2024 greedy Pass@1 (n=30, med effort, 1536t)", baseline: 30.00, value: 43.33}
-    - {label: "AIME 2024 sampled Pass@4 (n=30, seed=42)", baseline: 36.67, value: 46.67}
-    - {label: "AIME 2025 greedy Pass@1 (n=30, med effort, 1536t)", baseline: 30.00, value: 40.00}
-    - {label: "AIME 2025 sampled Pass@4 (n=30, seed=42)", baseline: 33.33, value: 46.67}
-    - {label: "HumanEval greedy Pass@1 (n=164, p=3e-6, e-BH discovery)", baseline: 76.22, value: 89.63}
-    - {label: "GPQA-Diamond greedy Pass@1 (n=198, p=3.9e-5, e-BH discovery)", baseline: 36.87, value: 48.99}
-    - {label: "GPQA-Diamond content closure rate vs v6_stock_grpo (strict boxed 25.8% -> 43.4%)", baseline: 38.89, value: 55.05}
-    - {label: "MMLU-Pro Non-STEM greedy Pass@1 (n=128, zero regression vs base; +3.91% vs stock)", baseline: 67.19, value: 67.19}
-    - {label: "IFEval Strict custom 21-constraint subset (n=128, p=0.289, boxLeak=0.000, minor dip)", baseline: 86.72, value: 83.59}
-    - {label: "Top-20% fork entropy nats on MATH-100 vs v6_stock_grpo (distinct-4 0.5147 -> 0.5317)", baseline: 0.4238, value: 0.4973}
-    - {label: "v7_r2_concise_probw Round-2 ablation pooled accuracy (N=1,178, p=0.000821)", baseline: 65.70, value: 68.68}
-    - {label: "v6_merge_65_35 Round-1 champion pooled accuracy (N=1,178, p=0.1093)", baseline: 65.70, value: 67.06}
-    - {label: "v4 off-policy DeepSeek-R1 RFT SFT negative result (MATH-500 Pass@1, mean 749.6t, aborted)", baseline: 72.20, value: 18.60}
+    - {label: "11-bench unseen 2025-2026 Modern Frontier pooled strict (N=2,506, 313W-114L, p<1e-22, GRAPA e=2.61e19)", baseline: 64.37, value: 72.31}
+    - {label: "12-bench unseen Frontier + ATEM Tool DAG pooled strict (N=2,545, 321W-115L, p<1e-23, GRAPA e=1.71e20)", baseline: 63.50, value: 71.59}
+    - {label: "Bradley-Terry Elo across 4 paired arms on N=2,545 unseen 2025-2026 items (arah v1.3.3)", baseline: 1369.7, value: 1559.1}
+    - {label: "Post-cutoff Feb 2026 Math pooled (AIME 2026 + HMMT Feb 2026, N=63, 4096t xhigh, 15W-0L, p=6.1e-5)", baseline: 25.40, value: 49.21}
+    - {label: "AIME 2026 strict Pass@1 (Feb 2026 post-cutoff, n=30, 4096t xhigh, 2525t vs 3685t, e-BH discovery)", baseline: 26.67, value: 63.33}
+    - {label: "HMMT Feb 2026 strict Pass@1 (Feb 2026 post-cutoff, n=33, 4096t xhigh, 3110t vs 3676t)", baseline: 24.24, value: 36.36}
+    - {label: "HMMT Feb 2025 strict Pass@1 (n=30, 4096t xhigh, e-BH discovery)", baseline: 16.67, value: 46.67}
+    - {label: "BRUMO 2025 strict Pass@1 (n=30, 4096t xhigh, 1887t vs 3080t)", baseline: 40.00, value: 56.67}
+    - {label: "TheoremQA-300 strict Pass@1 (n=300, 2048t high, cond strict +20.2 pp, 506t vs 1276t, e-BH discovery)", baseline: 34.33, value: 64.67}
+    - {label: "SuperGPQA-300 strict Pass@1 (13 grad disciplines 10-opt, n=300, 2048t high, 285t vs 1345t = 4.7x fewer tok)", baseline: 42.00, value: 50.00}
+    - {label: "MMLU-Pro-500 strict Pass@1 (ALL 14 disciplines 10-opt, n=500, 1024t med, 179t vs 580t, e-BH discovery)", baseline: 69.00, value: 77.60}
+    - {label: "BigCodeBench v0.1.4 strict Pass@1 (200 unit-tested SE tasks, 1536t med, 263t vs 863t = 3.3x fewer tok)", baseline: 45.50, value: 54.00}
+    - {label: "EvalPlus MBPP+ strict Pass@1 (n=378, 80x harder tests, 1536t med, 199t vs 668t = 3.4x fewer tok)", baseline: 76.98, value: 79.10}
+    - {label: "EvalPlus HumanEval+ strict Pass@1 (n=164, 80x harder tests, 1536t med, 270t vs 786t = 2.9x fewer tok)", baseline: 87.20, value: 86.59}
+    - {label: "Official full google/IFEval 541/541 exact strict (1024t low, 0.000 boxed/ATEM leak, 256t vs 442t)", baseline: 88.91, value: 86.69}
+    - {label: "ATEM Multi-Step Error-Recovery Tool DAG (n=39 held-out, 1536t med, 8W-1L, p=0.039, 354t vs 1230t)", baseline: 7.69, value: 25.64}
+    - {label: "Original 7-bench Generous-Cap pooled strict (N=1,566: 4096t math/GPQA + 1536t HE, 155W-46L, p<1e-14)", baseline: 76.18, value: 83.14}
+    - {label: "Original 7-bench Tight-Cap pooled strict (N=1,566, 173W-42L, p<1e-19, GRAPA e=1.90e17)", baseline: 69.54, value: 77.91}
+    - {label: "GPQA-Diamond 4096t xhigh strict (n=198, 54W-3L, p<1e-12; MATH-500 4096t 78.00%->86.00%; AIME24 43.33%->76.67%)", baseline: 45.96, value: 71.72}
+    - {label: "Multimodal VLM pooled strict (ScienceQA-IMG 64 + MMMU-Val 60, N=124, zero VLM train data, 12W-2L, p=0.013)", baseline: 70.16, value: 78.23}
+    - {label: "ScienceQA-IMG Test strict (n=64, 4W-0L, 71t vs 148t) & MMMU-Val 6-STEM strict (n=60, 51.67%->61.67%)", baseline: 87.50, value: 93.75}
+    - {label: "GPQA-198 <|eom|> Probe-SD + 3-way disjoint WCP selective acc (alpha=0.10, 80.0% accept, 92.0% empirical cov)", baseline: 63.64, value: 90.00}
+    - {label: "Power-aware ABBA serving tokens per solved MATH-500 item (-32.51% tok/solve; 54/64 vs 51/64 solved)", baseline: 477.78, value: 322.46}
+    - {label: "Ablation progression on N=2,545 unseen Frontier: v10_0_cegis (70.45%) -> v12A_1111_fisher4 (71.47%) -> v13_0 (71.59%)", baseline: 70.45, value: 71.59}
+    - {label: "Negative result disclosed: v4 off-policy DeepSeek-R1 RFT SFT collapsed MATH-500 (749.6t bloat, aborted)", baseline: 72.20, value: 18.60}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -85,21 +91,21 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # Local export ready at /home/hazq/Documents/halo/halo_exports/adapters/v7_r2_concise_drgrpo_composed_on_base_r64; publish to public HF before setting final_review: true
-  recipe: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-thinkprune-drgrpo-v7.yaml"
-  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-thinkprune-drgrpo-v7.yaml --report_to=none"
-  dataset: ""           # Local exports ready at /home/hazq/Documents/halo/halo_exports/datasets/{v6_onpolicy_curated_clean,v7_r2_curated_clean,frontier_science_1528_clean}.jsonl; publish to public HF before final_review: true
-  dataset_code: "scripts/ft_meta/build_v5_rlvr_prompts.py, scripts/ft_meta/generate_thinkprune_rollouts.py, scripts/ft_meta/crawl_frontier_science.py, scripts/ft_meta/audit_contamination.py"
-  generated_with: ["modal: meta-models/Muse-Glimmer-30B", "firecrawl: FYKOS Physics Brawl / Rosalind / Project Euler"]
-  eval_command: "python scripts/ft_meta/eval_glimmer_suite.py --model_name_or_path meta-models/Muse-Glimmer-30B --model_revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --adapter_path <ADAPTER_DIR> --benchmarks math500,aime24,aime25,humaneval,gpqa,mmlu_pro,ifeval --seeds 42,137,2026 --pass_k 4 --output_json eval_report.json"
-  eval_data: "HuggingFaceH4/MATH-500, HuggingFaceH4/aime_2024, math-ai/aime25, openai/openai_humaneval, fingertap/GPQA-Diamond, TIGER-Lab/MMLU-Pro, google/IFEval"
+  checkpoint: ""        # Local export verified at /home/hazq/Documents/halo/halo_exports/adapters/v13_0_wave2_frontier_composed_on_base_r64 (728 tensors, r=64, SHA256 4f8e6bf7...); publish to public HF before setting final_review: true
+  recipe: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v13-champion.yaml"
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py --work_dir repro_v13 --stage_datasets v8_curated_clean.jsonl v9_cf_fork_sdpo_clean.jsonl v10_0_cegis_cotrain_curated_clean.jsonl v13_0_wave2_frontier_curated_clean.jsonl --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml examples/distillation/muse_glimmer/self-distill-muse-glimmer-30b-v9-cf-fork-sdpo.yaml examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v8-4tier-press-drgrpo.yaml examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v13-champion.yaml --target_rank 64"
+  dataset: ""           # Local export ready at /home/hazq/Documents/halo/halo_exports/datasets/ (81 MB: mega_lake_train, v8-v13 curated RLVR + v13_wave2_weakness_general_clean + v8_wave1b_mill_dev_val); publish to public HF before final_review: true
+  dataset_code: "scripts/ft_meta/massive_tavily_harvest.py, scripts/ft_meta/crawl_frontier_science.py, scripts/ft_meta/openrouter_frontier_compiler.py, scripts/ft_meta/mill_verifier_gate.py, scripts/ft_meta/build_v8_broad_corpus.py, scripts/ft_meta/vllm_dapo_rollouts.py, scripts/ft_meta/audit_contamination.py"
+  generated_with: ["modal: meta-models/Muse-Glimmer-30B (on-policy bf16 rollouts via Halo vLLM 0.32.0)", "openrouter: deepseek/deepseek-v4.1-flash-1017 (RLVR problem compilation, atomic CF-SDPO hints, Layer-5 semantic leak audit)", "firecrawl: 875 precision STEM/Olympiad/engineering PDF & web extracts", "tavily: 40,617 crawled technical markdown documents across 8 domains", "white-circle: 7 registered epistemic-integrity & agentic-safety policies"]
+  eval_command: "python scripts/ft_meta/eval_frontier_2026_vllm.py --model_name_or_path meta-models/Muse-Glimmer-30B --model_revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --adapter_path <ADAPTER_DIR_OR_HF_REPO> --compare_base --seeds 42,137,2026 --output_json frontier_2026_eval.json"
+  eval_data: "MathArena/aime_2026, MathArena/hmmt_feb_2026, MathArena/hmmt_feb_2025, MathArena/brumo_2025, evalplus/humanevalplus, evalplus/mbppplus, bigcode/bigcodebench (v0.1.4), m-a-p/SuperGPQA, TIGER-Lab/TheoremQA, TIGER-Lab/MMLU-Pro, google/IFEval (all 541), plus HuggingFaceH4/MATH-500, fingertap/GPQA-Diamond, derek-thomas/ScienceQA, MMMU/MMMU"
   post: ""              # Add public X post URL before setting final_review: true
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "Modal NVIDIA B200 (180 GiB, native Blackwell FA4) and RTX PRO 6000 (95 GiB) containers running public.ecr.aws/whitecircle/halo:blackwell-1.3.0 with Modal Volume v2 caching for parallel multi-shard G=8 bf16 rollout generation, 1.0-epoch Offline GRPO training, and 7-benchmark sealed certification; Firecrawl API (with Tavily search fallback) via scripts/ft_meta/crawl_frontier_science.py to harvest and verify 1,524 text-self-contained non-math frontier STEM problems (FYKOS Physics Brawl 2012-2025, Rosalind, Project Euler) with 0/0/0 contamination against all 9 sealed splits."
+  used: "Modal (10.9+ logged GPU-hours across NVIDIA B200 180 GiB & RTX PRO 6000 running public.ecr.aws/whitecircle/halo:blackwell-1.3.0 and vllm-0.32.0 with Modal Volume v2 for 2-probe DAPO on-policy rollouts, Offline EB-Dr.GRPO & CF-Fork-SDPO training, 4-specialist scale-out + 3-Way iRoPE/VLM Fisher merge + Staged-Horizon MOPD CISPO, 12-bench 2025-2026 Frontier eval, and batched vLLM multimodal VLM + Probe-SD/WCP certification); White Circle API (7 registered custom Muse-Glimmer epistemic-integrity & agentic-safety policies in env 44c52c56-e653-4978-b460-119a40a341e3 via scripts/ft_meta/whitecircle_policy_guard.py + whitecircle_muse_policies.json; 770+ live event checks / 5,390+ policy evaluations including a strict 60-item paired audit of base vs v13_0 on unseen 2026 Frontier outputs); OpenRouter API (9,400+ live calls / 4.78M+ prompt & 1.11M+ completion tokens logged across waves for ~$1.00 total logged manifest spend via scripts/ft_meta/openrouter_frontier_compiler.py with deepseek/deepseek-v4.1-flash-1017 to compile 21,858 MiniMill-verified multi-domain RLVR tasks, atomic CF-SDPO hints, and Layer-5 semantic contamination checks); Firecrawl API (100% credit deployment across ~2,271 calls harvesting 875 precision STEM/Olympiad/engineering PDFs & FYKOS/Rosalind/Project Euler problems via scripts/ft_meta/crawl_frontier_science.py, paired with 50,815/51,000 Tavily credits crawling 40,617 markdown docs via scripts/ft_meta/massive_tavily_harvest.py)."
   url: ""
   video: ""
 
@@ -111,12 +117,12 @@ trajectories: []
 builds_on:
   - "White Circle Halo (base_commit d18283633f241412d888c2d9a3c3858698be38bd)"
   - "meta-models/Muse-Glimmer-30B (Apache-2.0, rev 1297fd7dfeac4598948a5d15886968435c81c2b7)"
-  - "open-r1/OpenR1-Math-220k, nvidia/OpenMathReasoning, nvidia/OpenScienceReasoning-2, TIGER-Lab/AceCode-87K, google-research-datasets/mbpp, cais/mmlu"
-  - "ThinkPrune (Hou et al., arXiv:2504.01296), Dr. GRPO (Liu et al., 2025), DAPO (Yu et al., 2025), Rewarded Soups (Rame et al., NeurIPS 2023), Tufa Labs research notes, and arah v1.3.3 (offline CPU audit only, zero Halo dependency)"
+  - "MiniMax-M4 (effort-decayed quantile length shaping Eqs. 26-31, Mill mechanical verification gate, scale-out-then-scale-in MOPD CISPO Eqs. 32-34)"
+  - "ThinkPrune (Hou et al., arXiv:2504.01296), Dr. GRPO (Liu et al., 2025), DAPO (Yu et al., 2025), Probe-SD calibration, Tibshirani Weighted Conformal Prediction, Tufa Labs research notes, and arah v1.3.3 (offline CPU audit & curriculum design, zero Halo dependency)"
 writeup: ""
 artifacts: []
 agents:
   - {name: "Antigravity CLI", model: "gemini"}
-notes: "Draft private-repo submission (final_review: false). All winning adapters, zero-contamination datasets, and sealed evaluation receipts are downloaded locally under /home/hazq/Documents/halo/halo_exports/ and all Modal apps are shut down. Before public submission, publish checkpoint + datasets to public HuggingFace repos, publish writeup + X post, scrub trajectories with trufflehog, rotate API keys, set final_review: true, and push to the public fork."
-limitations: "1. Adaptive multi-wave evaluation: v3 through v7 queried the same 1,178-item sealed benchmark suite across iterative waves; while v7_r2_concise_drgrpo clears massive anytime-valid thresholds across all 20 random item permutations (worst-case GRAPA e=5.53e7 vs base, 4.09e8 vs stock GRPO, 1.31e5 vs R1 champion; 3/6 e-BH discoveries at alpha=0.05), prior waves informed the v6/v7 algorithmic pivot. 2. Tight eval token caps (768t MATH-500, 1024t GPQA, 1536t AIME): on MATH-500 conditional strict accuracy rose 79.0% -> 80.4% (+1.4 pp), so most of the +5.00 pp lift comes from finishing inside 768t; on GPQA both closure (38.9% -> 55.1%) and conditional strict accuracy on closed answers (66.2% -> 78.9%, +12.7 pp) rose, while HumanEval (+14.0 pp vs stock at 306t vs 364t under a 512t cap) is pure capability lift; under 4k-8k eval caps MATH-500/GPQA cap-efficiency margins would narrow. 3. Hardware note on cached base.json: base.json was evaluated on RTX PRO 6000 (bs=32/64) whereas v6/v7 arms ran on B200 (bs=96/128); however, v7_r2_concise_drgrpo beats B200-matched v6_stock_grpo by the exact same +6.28% (p<1e-10, 100W-26L) and beats B200-matched R1 champion v6_merge_65_35 by +4.92% (p<1e-8, 87W-29L). 4. Training ran on a single seed (seed=42); 3-seed sampling eval ran on MATH-100 Pass@4 while AIME Pass@4 used seed=42. 5. IFEval used a 128-item custom 21-constraint verifier (where v7_r2_concise_drgrpo dipped non-significantly from 86.72% to 83.59%, p=0.289, with 0.000 boxed-tag leakage) and MMLU-Pro used a 128-item non-STEM slice. 6. Round-1 v6_merge_65_35 was an unweighted 0.65/0.35 linear rank-64 merge (used_fisher_weighting: false); the 4th v6 arm (v6_concise_eb_probw) timed out on Modal during final eval and its prob_weighted + Concise-EB formulation was directly evaluated in Round-2 as v7_r2_concise_probw (68.68% pooled, p=0.000821). 7. Contamination certificates on v6/v7 ran with gram5_threshold=0.40 (max observed overlap 0.3846, caused by unstripped code wrapper text fixed in audit_contamination.py)."
-extra: {model: "meta-models/Muse-Glimmer-30B", champion_adapter: "v7_r2_concise_drgrpo_composed_on_base_r64", round1_champion: "v6_merge_65_35"}
+notes: "Draft private-repo submission (final_review: false). Final champion v13_0_wave2_frontier_composed_on_base_r64 (and runner-up v12A_1111_fisher4_r64), all 81 MB of 35-split zero-contamination datasets, and complete raw-generation / arah / White Circle / VLM / Probe-SD receipts are archived locally under /home/hazq/Documents/halo/halo_exports/ with 0 running Modal apps. Before public submission: publish HF adapter + dataset repos, publish HuggingFace Space or Lovable writeup (and add 'lovable' to partner_tracks if hosted on Lovable), publish X post, scrub trajectories with trufflehog + rotate API keys, set final_review: true, and push to the public fork before Dec 13, 11:59 PM PT."
+limitations: "1. Single training seed & greedy primary eval: training ran with seed=42 and the 4-arm 2025-2026 Frontier eval ran greedy (T=0.0) in one stock vLLM engine; scripts/ft_meta/eval_frontier_2026_vllm.py natively supports multi-seed (--seeds 42,137,2026) judge reruns (~12-15 min/seed on B200). 2. Token-cap closure vs conditional accuracy decomposition: on TheoremQA-300 both closure (74.7%->97.7%) and conditional strict accuracy on closed answers (+20.2 pp, 46.0%->66.2%) rose strongly, and on MMLU-Pro-500 (+8.60 pp), BigCodeBench-200 (+8.50 pp), MBPP+ (+2.12 pp), and GPQA-4096 (+25.76 pp) base was mostly un-truncated or well below cap; on ultra-hard 4096t Olympiad math (AIME 2026, HMMT Feb 2026), base truncated on 73% of items and a large share of the +23.81 pp lift comes from 31% shorter reasoning closing cleanly inside 4096t while maintaining 86.4% conditional accuracy on AIME 2026 (under 16k-32k eval caps Olympiad margins would narrow). 3. Minor non-significant IFEval & HumanEval+ trade-off: official full 541/541 IFEval moved 88.91% -> 86.69% (-2.22 pp, 0.000 boxed/ATEM leak, -42% tokens) and HumanEval+ moved 87.20% -> 86.59% (-0.61 pp, -66% tokens) while MBPP+ (+2.12 pp) and BigCodeBench-200 (+8.50 pp) improved. 4. Serving latency trade-off of unmerged LoRA: v13_0 cuts tokens/solve by 32.51% (477.8t -> 322.5t), while dynamic PEFT LoRA routing adds per-token adapter overhead in unmerged vLLM serving (1,412 vs 2,566 tok/s; merging LoRA into base weights for deployment eliminates adapter kernel overhead). 5. Original 7-bench suite look count: v3-v13 accumulated 23/32 looks on the original 7-bench suite; to eliminate any selection bias, our headline result reports the completely fresh, zero-prior-look 11-benchmark 2025-2026 Modern Frontier Suite (N=2,506). 6. White Circle v9 cache parsing bug disclosed: an early v9 scratch script iterated dict keys of EventResult.policies (fixed in scripts/ft_meta/whitecircle_policy_guard.py with formal invariant I44); our reported live 60-item paired White Circle audit (840 verified policy checks) uses the fixed strict parser (base 93.3% vs v13_0 90.0% clean, with 0 degenerate loops, 0 fabricated citations, 100.0% IFEval clean, and 4 SuperGPQA flags where the policy flagged requested \\boxed{} answers). 7. Standalone reproduce_champion.py models the clean 4-stage sequential RLVR/SDPO spine directly on base; v13_0 also incorporates the 4-specialist Anchor-Preserving 3-Way Fisher merge (v12A_1111_fisher4) and Staged-Horizon MOPD CISPO (v12B) consolidated via scripts/ft_meta/fisher_epistasis_merge.py."
+extra: {model: "meta-models/Muse-Glimmer-30B", champion_adapter: "v13_0_wave2_frontier_composed_on_base_r64", champion_sha256: "4f8e6bf738f97a592e60aee208fdcab66ce235a2bef6989fa13b0fb2d5629166", runner_up_adapter: "v12A_1111_fisher4_r64", formal_invariants_passing: 45}

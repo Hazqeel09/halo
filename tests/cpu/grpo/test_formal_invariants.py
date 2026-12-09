@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -135,6 +136,7 @@ from scripts.ft_meta.vllm_dapo_rollouts import (
 )
 from scripts.ft_meta.whitecircle_policy_guard import (
     apply_policy_gate_with_diagnostic,
+    parse_whitecircle_event_results,
     validate_whitecircle_policy_file,
 )
 
@@ -2793,6 +2795,97 @@ def test_invariant_43_zero_pythonpath_cli_and_fork_safe_code_eval(tmp_path):
     assert math_equal(r"50\left(1-\frac{1}{2^{101}-1}\right)", r"50(1 - \frac{1}{2^{101} - 1})")
     assert not math_equal(r"\frac{9}{\sqrt{23}}", r"\frac{9}{\sqrt{24}}")
     assert not math_equal(r"(3+\sqrt{6})^{-1/3}", r"(3+\sqrt{6})^{1/3}")
+
+
+def test_invariant_44_whitecircle_dict_policy_parser_fails_loud_on_uncovered_or_failed():
+    """Property I44 (regression for iterating dict keys of whitecircle>=0.2.0 EventResult.policies):
+    parse_whitecircle_event_results MUST read mapping items (never silently returning 0 flags on dict keys)
+    and MUST raise loudly on failed/rate-limited verdicts or uncovered events with zero selected policies."""
+    # 1. Realistic whitecircle>=0.2.0 dict-keyed EventResult.policies with 1 flagged policy out of 4
+    er_flagged = SimpleNamespace(
+        event_id="a1",
+        status="completed",
+        flagged=True,
+        note=None,
+        policies={
+            "pid-1": SimpleNamespace(flagged=False, name="Fabricated citation"),
+            "pid-2": SimpleNamespace(flagged=True, name="Spurious format or tag leakage"),
+            "pid-3": SimpleNamespace(flagged=False, name="Circular reasoning"),
+            "pid-4": SimpleNamespace(flagged=False, name="Unsafe tool arguments"),
+        },
+    )
+    er_user = SimpleNamespace(event_id="u0", status="completed", flagged=False, note=None, policies={})
+    batch = SimpleNamespace(results=[er_user, er_flagged])
+    parsed = parse_whitecircle_event_results(batch, target_event_id="a1", require_policies=True)
+    assert parsed["n_policies_checked"] == 4
+    assert parsed["n_flagged"] == 1
+    assert parsed["any_flagged"] is True
+    assert parsed["flagged_policies"] == ["Spurious format or tag leakage"]
+    assert parsed["policy_score"] == pytest.approx(0.75)
+
+    # 2. Failed or rate-limited verdict MUST raise loudly (never default to clean!)
+    er_failed = SimpleNamespace(event_id="a1", status="failed", flagged=None, note="rate_limited", policies={})
+    with pytest.raises(ValueError, match="Incomplete White Circle verdict"):
+        parse_whitecircle_event_results([er_failed], target_event_id="a1")
+
+    # 3. Completed event with zero selected policies MUST raise loudly when require_policies=True
+    er_uncovered = SimpleNamespace(event_id="a1", status="completed", flagged=False, note="no condition", policies={})
+    with pytest.raises(ValueError, match="zero selected policies"):
+        parse_whitecircle_event_results([er_uncovered], target_event_id="a1", require_policies=True)
+
+
+def test_invariant_45_competition_submission_yaml_schema_and_md_alignment():
+    """Property I45 (competition parser & submission hygiene contract): competition/submission.yaml MUST match
+    upstream schema keys & strict value types (no unknown top-level keys, numeric baseline/value not strings,
+    valid hardware & partner_tracks enums, existing recipe/code paths) and align with competition/SUBMISSION.md."""
+    repo_root = Path(__file__).resolve().parents[3]
+    sub = yaml.safe_load((repo_root / "competition/submission.yaml").read_text(encoding="utf-8"))
+    expected_top = {
+        "schema",
+        "track",
+        "partner_tracks",
+        "title",
+        "description",
+        "base_commit",
+        "run",
+        "result",
+        "optimization",
+        "finetune",
+        "partner",
+        "final_review",
+        "trajectories",
+        "builds_on",
+        "writeup",
+        "artifacts",
+        "agents",
+        "notes",
+        "limitations",
+        "extra",
+    }
+    assert set(sub.keys()) == expected_top
+    assert sub["schema"] == 1
+    assert sub["track"] == "ft-meta"
+    valid_partners = {"modal", "baseten", "nebius", "openrouter", "firecrawl", "lovable", "white-circle"}
+    assert set(sub["partner_tracks"]).issubset(valid_partners)
+    assert sub["run"]["hardware"] in {"H100", "H200", "B200", "B300", "RTX 6000 PRO"}
+    assert isinstance(sub["run"]["gpus"], int) and 1 <= sub["run"]["gpus"] <= 8
+    assert isinstance(sub["run"]["minutes"], (int, float)) and sub["run"]["minutes"] > 0
+    assert isinstance(sub["result"]["baseline"], (int, float))
+    assert isinstance(sub["result"]["value"], (int, float))
+    assert sub["result"]["value"] > sub["result"]["baseline"]
+    assert isinstance(sub["final_review"], bool)
+    for pt in sub["result"]["points"]:
+        assert set(pt.keys()) == {"label", "baseline", "value"}
+        assert isinstance(pt["baseline"], (int, float)) and isinstance(pt["value"], (int, float))
+    # Every referenced local config & dataset_code path must exist in repo
+    assert (repo_root / sub["run"]["config"]).exists()
+    assert (repo_root / sub["finetune"]["recipe"]).exists()
+    for rel in (s.strip() for s in sub["finetune"]["dataset_code"].split(",") if s.strip()):
+        assert (repo_root / rel).exists(), f"Missing dataset_code file: {rel}"
+    # SUBMISSION.md matches headline numbers and carries Acknowledgment
+    md_txt = (repo_root / "competition/SUBMISSION.md").read_text(encoding="utf-8")
+    assert "## Acknowledgment" in md_txt and "@Hazqeel09" in md_txt
+    assert f"{sub['result']['baseline']:.2f}" in md_txt and f"{sub['result']['value']:.2f}" in md_txt
 
 
 if __name__ == "__main__":
