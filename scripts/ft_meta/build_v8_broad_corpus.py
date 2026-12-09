@@ -134,7 +134,10 @@ _ATEM_PARAM_RE = re.compile(
 _BOXED_OR_ATEM_LEAK_RE = re.compile(r"\\boxed\{|<atem:", flags=re.IGNORECASE)
 _CITATION_RE = re.compile(r"\[doc_(\d+)\]", flags=re.IGNORECASE)
 _ABSTAIN_RE = re.compile(
-    r"\b(?:insufficient evidence|cannot be determined|not supported by the provided documents|not stated in the documents|cannot answer from the provided)\b",
+    r"\b(?:insufficient\s+(?:evidence|information)|cannot\s+(?:be\s+determined|(?:answer|verify|determine)\s+from)"
+    r"|not\s+(?:supported\s+by|stated\s+in|provided\s+in)\s+the\s+(?:provided\s+|supplied\s+)?documents"
+    r"|(?:do|does)\s+not\s+(?:contain|provide|include|state)\s+(?:enough\s+|sufficient\s+)?(?:evidence|information|data)"
+    r"|unanswerable)\b",
     flags=re.IGNORECASE,
 )
 

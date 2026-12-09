@@ -564,6 +564,112 @@ def compute_james_stein_group_advantages(
     return advs, shrinkage
 
 
+EFFORT_LEVEL_INDEX: dict[str, float] = {
+    "low": 0.0,
+    "medium": 1.0,
+    "high": 2.0,
+    "xhigh": 3.0,
+    "max": 4.0,
+}
+
+
+def effort_decay_coeff(
+    effort: str | float,
+    *,
+    k0: float = 0.15,
+    tau: float = 1.0,
+    b_min: float = 0.0,
+) -> float:
+    """MiniMax-M4 Eq. 26 effort-dependent efficiency coefficient ``k(b) = k0 * exp(-(b - b_min) / tau)``."""
+    if not math.isfinite(k0) or k0 < 0.0:
+        raise ValueError(f"k0 must be finite and >= 0, got {k0}")
+    if not math.isfinite(tau) or tau <= 0.0:
+        raise ValueError(f"tau must be finite and > 0, got {tau}")
+    b = EFFORT_LEVEL_INDEX[effort.strip().lower()] if isinstance(effort, str) else float(effort)
+    if not math.isfinite(b):
+        raise ValueError(f"effort level must be finite, got {effort!r}")
+    return float(k0 * math.exp(-max(0.0, b - float(b_min)) / float(tau)))
+
+
+def _infer_interaction_turns(comp: Any) -> float:
+    """Infer interaction turn count from a completion (Muse ``<atem:invoke`` / ``<|eom|>`` / multi-message count)."""
+    if isinstance(comp, list) and comp and isinstance(comp[0], dict):
+        tool_calls = sum(len(m.get("tool_calls") or []) for m in comp if isinstance(m, dict))
+        text_all = "\n".join(str(m.get("content") or "") for m in comp if isinstance(m, dict))
+        atem_invokes = text_all.count("<atem:invoke")
+        return float(max(len(comp), 1 + tool_calls + atem_invokes))
+    text, _ = _completion_to_text_and_think(comp)
+    return float(1 + text.count("<atem:invoke"))
+
+
+def apply_effort_quantile_efficiency_penalty(
+    rewards_by_group: Sequence[Sequence[float]],
+    completions_by_group: Sequence[Sequence[Any]],
+    efforts_by_group: Sequence[str | float],
+    *,
+    k0: float = 0.15,
+    tau: float = 1.0,
+    length_norm: float = 1024.0,
+    turn_weight: float = 0.5,
+    turn_norm: float = 4.0,
+    quantile_rho: float = 0.25,
+    c_max: float = 0.20,
+    outcome_dominant: bool = True,
+    lengths_by_group: Sequence[Sequence[float]] | None = None,
+    turns_by_group: Sequence[Sequence[float]] | None = None,
+    raw_rewards_by_group: Sequence[Sequence[float]] | None = None,
+) -> list[list[float]]:
+    """MiniMax-M4 Sec. 6.2.3 (Eqs. 26-31) effort-dependent, group-relative lower-quantile joint token+turn penalty.
+
+    Applies ``r_eff = -min(c_max_eff, k(b) * ([l - Q_rho(l)]_+ / L_norm + gamma * [n - Q_rho(n)]_+ / N_norm))`` per
+    group. When ``outcome_dominant=True`` and discrete outcome tiers exist, ``c_max_eff`` is capped strictly below the
+    minimum tier gap so ``min_{R=1} R_tilde > max_{R=0} R_tilde`` holds unconditionally.
+    """
+    if not (0.0 <= quantile_rho <= 1.0):
+        raise ValueError(f"quantile_rho must be in [0, 1], got {quantile_rho}")
+    if length_norm <= 0.0 or turn_norm <= 0.0 or turn_weight < 0.0 or c_max < 0.0:
+        raise ValueError("Efficiency penalty scales must be positive and weights/caps non-negative.")
+    if len(efforts_by_group) != len(rewards_by_group) or len(completions_by_group) != len(rewards_by_group):
+        raise ValueError("rewards_by_group, completions_by_group, and efforts_by_group must have equal length.")
+
+    ref_groups = raw_rewards_by_group if raw_rewards_by_group is not None else rewards_by_group
+    tier_gap = _detect_outcome_tier_gap(ref_groups) if outcome_dominant else None
+    c_cap = float(c_max)
+    if tier_gap is not None:
+        # Strict margin (< 0.5 * tier_gap) guarantees min_{R=high} R~ > max_{R=low} R~ even stacked with debiasing.
+        c_cap = min(c_cap, 0.25 * float(tier_gap))
+
+    out: list[list[float]] = []
+    for g_idx, (rews, comps, eff) in enumerate(
+        zip(rewards_by_group, completions_by_group, efforts_by_group, strict=True)
+    ):
+        r_list = [float(x) for x in rews]
+        if len(r_list) < 2 or k0 == 0.0 or c_cap == 0.0:
+            out.append(r_list)
+            continue
+        kb = effort_decay_coeff(eff, k0=k0, tau=tau)
+        if lengths_by_group is not None:
+            lens = np.asarray(lengths_by_group[g_idx], dtype=np.float64)
+        else:
+            lens = np.asarray([float(len(_completion_to_text_and_think(c)[0])) for c in comps], dtype=np.float64)
+        if turns_by_group is not None:
+            turns = np.asarray(turns_by_group[g_idx], dtype=np.float64)
+        else:
+            turns = np.asarray([_infer_interaction_turns(c) for c in comps], dtype=np.float64)
+        q_len = float(np.quantile(lens, quantile_rho))
+        q_turn = float(np.quantile(turns, quantile_rho))
+        shaped: list[float] = []
+        for r_val, l_val, n_val in zip(r_list, lens, turns, strict=True):
+            raw_pen = kb * (
+                max(0.0, float(l_val) - q_len) / float(length_norm)
+                + float(turn_weight) * max(0.0, float(n_val) - q_turn) / float(turn_norm)
+            )
+            pen = min(c_cap, raw_pen)
+            shaped.append(float(r_val - pen))
+        out.append(shaped)
+    return out
+
+
 def apply_token_mass_balance(
     advantages_by_group: Sequence[Sequence[float]],
     completions_by_group: Sequence[Sequence[Any]],

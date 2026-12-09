@@ -138,6 +138,77 @@ def pg_token_weights(
     return effective_mask.to(torch.float32)
 
 
+@torch.no_grad()
+def mopd_clipped_token_advantages(
+    expert_logps: torch.Tensor,
+    rollout_logps: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    clip_low: float = 2.0,
+    clip_high: float = 2.0,
+    max_horizon_tokens: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """MiniMax-M4 Sec. 6.3 (Eqs. 32-33 & Staged Horizon Expansion) clipped sampled-token MOPD advantages.
+
+    Computes ``A_t = clip(log pi_E(y_t|x,y_<t) - log pi_roll(y_t|x,y_<t), -clip_low, clip_high)`` without centering
+    or variance normalization, and zeros drifted tail positions beyond ``max_horizon_tokens`` during prefix stages.
+    """
+    if clip_low <= 0.0 or clip_high <= 0.0:
+        raise ValueError(f"clip_low and clip_high must be > 0, got ({clip_low}, {clip_high})")
+    active = mask.to(torch.bool)
+    if max_horizon_tokens is not None:
+        if max_horizon_tokens < 1:
+            raise ValueError(f"max_horizon_tokens must be >= 1, got {max_horizon_tokens}")
+        pos = torch.arange(active.size(1), device=active.device).unsqueeze(0)
+        active = active & (pos < int(max_horizon_tokens))
+    delta = (expert_logps.detach() - rollout_logps.detach()).float()
+    adv = delta.clamp(min=-float(clip_low), max=float(clip_high))
+    return torch.where(active, adv, torch.zeros_like(adv)), active
+
+
+def mopd_cispo_loss(
+    policy_logps: torch.Tensor,
+    rollout_logps: torch.Tensor,
+    expert_logps: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    is_clip: float = 2.0,
+    adv_clip_low: float = 2.0,
+    adv_clip_high: float = 2.0,
+    max_horizon_tokens: int | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """MiniMax-M4 Sec. 6.3 Eq. 34 sampled-token Multi-Teacher On-Policy Distillation (MOPD) CISPO loss.
+
+    Optimizes ``-(1 / sum(m)) * sum(m * sg[min(exp(log pi - log pi_roll), is_clip)] * A_t * log pi)`` so large
+    importance ratios are one-sided capped without differentiating through the IS weight, eliminating 202K-vocab
+    logit materialization while keeping drifted tail tokens masked out during staged horizon expansion.
+    """
+    if is_clip <= 0.0:
+        raise ValueError(f"is_clip must be > 0, got {is_clip}")
+    adv, active = mopd_clipped_token_advantages(
+        expert_logps,
+        rollout_logps,
+        mask,
+        clip_low=adv_clip_low,
+        clip_high=adv_clip_high,
+        max_horizon_tokens=max_horizon_tokens,
+    )
+    with torch.no_grad():
+        log_ratio = (policy_logps.detach() - rollout_logps.detach()).float().clamp(max=20.0)
+        is_weight = torch.exp(log_ratio).clamp(max=float(is_clip))
+    active_f = active.to(torch.float32)
+    denom = active_f.sum().clamp(min=1.0)
+    per_tok = -(is_weight * adv * policy_logps.float()) * active_f
+    loss = per_tok.sum() / denom
+    mean_gap = ((expert_logps.detach() - rollout_logps.detach()).float() * active_f).sum() / denom
+    metrics = {
+        "mopd_mean_logprob_gap": mean_gap.detach(),
+        "mopd_active_tokens": active_f.sum().detach(),
+        "mopd_clipped_adv_mean": (adv * active_f).sum().detach() / denom,
+    }
+    return loss, metrics
+
+
 def offline_token_objective(
     token_logps: torch.Tensor,
     token_logps_unclamped: torch.Tensor,

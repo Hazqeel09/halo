@@ -21,6 +21,7 @@ from typing import Any
 from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date
 from scripts.ft_meta.build_v8_broad_corpus import is_text_self_contained
 from scripts.ft_meta.eval_glimmer_suite import run_python_script
+from scripts.ft_meta.mill_verifier_gate import run_minimill_gate
 
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_COMPILER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
@@ -326,6 +327,17 @@ def compile_textbook_rl_item(
     ok, _reason = validate_compiled_verifier_item(parsed, auditor=auditor)
     if not ok:
         return None
+    # MiniMax-M4 Sec. 6.1 MiniMill Mechanical Gate BEFORE stripping reference_code: Ref x2 == 1, No-op == 0,
+    # single-requirement traps == 0 (FP suppression), valid alternatives == 1 (FN suppression), zero answer leak.
+    mill_cand = {
+        "verifier": parsed["verifier"],
+        "problem": str(parsed["problem"]).strip(),
+        "answer": str(parsed.get("answer") or "").strip(),
+        "tests": list(parsed.get("tests") or []),
+        "reference_solution": str(parsed.get("reference_code") or "").strip(),
+    }
+    if not run_minimill_gate(mill_cand, timeout_sec=2.5).passed:
+        return None
     # Strip reference_code before storing final RLVR prompt (kept strictly for verification, never off-policy SFT!).
     return {
         "domain": domain,
@@ -339,6 +351,7 @@ def compile_textbook_rl_item(
         "post_cutoff_verified": is_post_cutoff_date(published_date),
         "split_group": f"web_url:{hashlib.sha256(source_url.encode('utf-8')).hexdigest()[:16]}",
         "compiler_model": model,
+        "minimill_verified": True,
     }
 
 

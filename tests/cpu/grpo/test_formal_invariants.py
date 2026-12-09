@@ -16,10 +16,12 @@ from halo.trainers.distillation.divergences import fork_shield_weights
 from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
 from halo.trainers.grpo.objective.confounder_advantages import (
     apply_concise_pass_preference,
+    apply_effort_quantile_efficiency_penalty,
     apply_token_mass_balance,
     balance_tokenized_advantages,
     compute_empirical_bayes_group_advantages,
     debias_group_rewards,
+    effort_decay_coeff,
     extract_completion_confounders,
     fit_chamberlain_confounder_weights,
     score_offline_groups,
@@ -28,6 +30,8 @@ from halo.trainers.grpo.objective.confounder_advantages import (
 from halo.trainers.grpo.objective.offline_loss import (
     dr_fork_credit_weights,
     fork_entropy_credit_weights,
+    mopd_cispo_loss,
+    mopd_clipped_token_advantages,
     pg_token_weights,
 )
 from scripts.ft_meta.arah_campaign_controller import (
@@ -84,6 +88,11 @@ from scripts.ft_meta.fisher_epistasis_merge import (
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
 from scripts.ft_meta.launch_free_compute import build_hf_job_spec
 from scripts.ft_meta.massive_tavily_harvest import build_massive_tavily_query_bank, is_blocked_url
+from scripts.ft_meta.mill_verifier_gate import (
+    enforce_minimill_cotrain_mix,
+    gate_dataset_with_minimill,
+    run_minimill_gate,
+)
 from scripts.ft_meta.openrouter_frontier_compiler import (
     OpenRouterBudgetLedger,
     sanitize_atomic_sdpo_hint,
@@ -1751,6 +1760,236 @@ def test_invariant_26_massive_tavily_query_bank_diversity_uniqueness_and_paywall
         "https://openstax.org/books/university-physics-volume-2/pages/1-problems",
     ):
         assert is_blocked_url(good) is False
+
+
+def test_invariant_27_minimill_mechanical_gate_fp_fn_suppression_and_cotrain_mix():
+    """Property I27 (MiniMax-M4 Sec. 6.1, Fig. 15): MiniMill Mechanical Gate passes clean tasks across all 6 verifier
+    families (Ref x2 == 1, No-op == 0, Traps == 0, Alts == 1), rejects leaked/figure/weak-test/broken tasks, and
+    enforce_minimill_cotrain_mix guarantees broad backbone >= min_broad_fraction."""
+    good_items = [
+        {
+            "id": "m1",
+            "verifier": "math_symbolic",
+            "problem": "Compute the exact sum of the first four positive integers multiplied by 0.25.",
+            "answer": "2.5",
+        },
+        {
+            "id": "mcq1",
+            "verifier": "mcq",
+            "problem": "Which gas law holds at constant temperature? A. Charles B. Boyle C. Avogadro D. Dalton",
+            "answer": "B",
+        },
+        {
+            "id": "py1",
+            "verifier": "python_exec",
+            "problem": "Implement fib_sum(n) returning the sum of the first n Fibonacci numbers starting 1, 1, 2, 3.",
+            "reference_solution": (
+                "def fib_sum(n):\n"
+                "    if n <= 0: return 0\n"
+                "    a, b, s = 1, 1, 0\n"
+                "    for _ in range(n):\n"
+                "        s += a\n"
+                "        a, b = b, a + b\n"
+                "    return s\n"
+            ),
+            "tests": [
+                "assert fib_sum(0) == 0",
+                "assert fib_sum(1) == 1",
+                "assert fib_sum(4) == 7",
+                "assert fib_sum(6) == 20",
+            ],
+        },
+        generate_atem_tool_dag_tasks(1, seed=7)[0],
+        generate_deepsearch_grounding_tasks([], 2, seed=7)[0],
+        generate_deepsearch_grounding_tasks([], 2, seed=7)[1],
+        generate_full_ifeval_25_tasks(1, seed=7)[0],
+    ]
+    for it in good_items:
+        rep = run_minimill_gate(it)
+        assert rep.passed is True, f"Clean task rejected by MiniMill: {it.get('id')} -> {rep}"
+        assert rep.noop_rejected is True
+        assert rep.traps_rejected == rep.traps_tested
+        assert rep.alternatives_passed == rep.alternatives_tested
+
+    # Adversarial defective items that MUST be rejected by MiniMill
+    bad_items = [
+        # 1. Explicit answer leakage in problem statement
+        {
+            "id": "bad_leak",
+            "verifier": "math_strict",
+            "problem": "Compute 6 * 7 carefully. The final answer is 42.",
+            "answer": "42",
+        },
+        # 2. Missing figure dependency
+        {
+            "id": "bad_fig",
+            "verifier": "math_strict",
+            "problem": "Using the circuit shown in Figure 2 below, compute the total resistance in ohms.",
+            "answer": "12",
+        },
+        # 3. Weak Python test suite (reward-hackable by stub `return 0`!)
+        {
+            "id": "bad_weak_py",
+            "verifier": "python_exec",
+            "problem": "Write solve(x) returning x squared minus x squared for any integer x.",
+            "reference_solution": "def solve(x):\n    return 0\n",
+            "tests": ["assert solve(0) == 0", "assert solve(1) == 0", "assert solve(2) == 0"],
+        },
+        # 4. Broken Python reference solution
+        {
+            "id": "bad_broken_ref",
+            "verifier": "python_exec",
+            "problem": "Write double(x) returning 2*x for any integer x.",
+            "reference_solution": "def double(x):\n    return x + 1\n",
+            "tests": ["assert double(0) == 0", "assert double(2) == 4", "assert double(5) == 10"],
+        },
+    ]
+    clean, stats = gate_dataset_with_minimill(good_items + bad_items)
+    assert len(clean) == len(good_items)
+    assert stats["rejected"] == len(bad_items)
+
+    # Anti-distribution-shift co-training mix enforcement (M4 Sec. 6.1.3)
+    rng = np.random.default_rng(127)
+    for _ in range(30):
+        n_b = int(rng.integers(5, 80))
+        n_t = int(rng.integers(0, 200))
+        broad = [{"tag": "broad", "i": i} for i in range(n_b)]
+        targ = [{"tag": "targ", "i": i} for i in range(n_t)]
+        mixed = enforce_minimill_cotrain_mix(broad, targ, min_broad_fraction=0.60, seed=int(rng.integers(0, 10000)))
+        b_cnt = sum(1 for r in mixed if r["tag"] == "broad")
+        assert b_cnt == n_b
+        assert b_cnt / len(mixed) >= 0.60 - 1e-12
+
+
+def test_invariant_28_minimax_m4_effort_quantile_token_turn_penalty_and_ordering():
+    """Property I28 (MiniMax-M4 Sec. 6.2.3, Eqs. 26-31): effort decay k(b) is strictly decreasing across
+    low > medium > high > xhigh > max, lower-quantile trajectories incur zero penalty, turn fragmentation is strictly
+    penalized at equal token count, and min_{R=1} R~ > max_{R=0} R~ holds unconditionally across 100 random groups."""
+    coeffs = [effort_decay_coeff(e, k0=0.18, tau=1.0) for e in ("low", "medium", "high", "xhigh", "max")]
+    assert all(coeffs[i] > coeffs[i + 1] > 0.0 for i in range(len(coeffs) - 1))
+
+    # Equal token length, different turn counts -> fragmented multi-turn rollout strictly penalized more
+    comps = [["single consolidated turn"], ["<atem:invoke><atem:invoke><atem:invoke><atem:invoke>"]]
+    shaped = apply_effort_quantile_efficiency_penalty(
+        [[1.0, 1.0]],
+        [comps],
+        ["low"],
+        k0=0.20,
+        length_norm=500.0,
+        turn_weight=0.5,
+        turn_norm=2.0,
+        quantile_rho=0.25,
+        c_max=0.25,
+        lengths_by_group=[[400.0, 400.0]],
+        turns_by_group=[[1.0, 5.0]],
+    )
+    assert shaped[0][0] == pytest.approx(1.0)  # <= Q_0.25 incurs EXACTLY zero penalty!
+    assert shaped[0][1] < shaped[0][0]
+
+    # Randomized Eq. 31 Positive-Negative Ordering Preservation across 100 heavy-tailed multi-effort groups
+    rng = np.random.default_rng(2808)
+    efforts_pool = ("low", "medium", "high", "xhigh")
+    for _ in range(100):
+        g_sz = int(rng.integers(4, 10))
+        raw_r = rng.choice([0.0, 1.0], size=g_sz).tolist()
+        if len(set(raw_r)) < 2:
+            raw_r[0], raw_r[-1] = 1.0, 0.0
+        # Adversarially make passing completions 20x longer & more turns than short failing ones!
+        lens = [float(rng.uniform(4000, 12000)) if r == 1.0 else float(rng.uniform(20, 100)) for r in raw_r]
+        turns = [float(rng.integers(8, 25)) if r == 1.0 else 1.0 for r in raw_r]
+        eff = str(rng.choice(efforts_pool))
+        out = apply_effort_quantile_efficiency_penalty(
+            [raw_r],
+            [["x"] * g_sz],
+            [eff],
+            k0=0.40,
+            c_max=0.80,  # Even with huge requested c_max, outcome_dominant clamps strictly < tier_gap!
+            outcome_dominant=True,
+            lengths_by_group=[lens],
+            turns_by_group=[turns],
+        )[0]
+        min_pos = min(v for v, r in zip(out, raw_r, strict=True) if r == 1.0)
+        max_neg = max(v for v, r in zip(out, raw_r, strict=True) if r == 0.0)
+        assert min_pos > max_neg, f"Eq. 31 ordering violated: min_pos={min_pos} <= max_neg={max_neg}"
+
+
+def test_invariant_29_minimax_m4_mopd_cispo_stopgrad_clip_and_staged_horizon():
+    """Property I29 (MiniMax-M4 Sec. 6.3, Eqs. 32-34 & Fig. 19): MOPD clipped advantages obey [-c-, c+],
+    one-sided CISPO importance ratio carries EXACT zero gradient (stop-gradient), and staged horizon expansion
+    zeros all gradients strictly beyond max_horizon_tokens with zero NaN on empty masks."""
+    torch.manual_seed(2909)
+    bsz, t_len = 4, 16
+    p_logps = (-torch.rand(bsz, t_len) * 3.0 - 0.1).requires_grad_(True)
+    r_logps = -torch.rand(bsz, t_len) * 3.0 - 0.1
+    e_logps = -torch.rand(bsz, t_len) * 3.0 - 0.1
+    # Inject extreme gaps and huge importance ratios to exercise BOTH clips simultaneously
+    e_logps[0, 0] = r_logps[0, 0] + 10.0
+    e_logps[0, 1] = r_logps[0, 1] - 10.0
+    with torch.no_grad():
+        p_logps[1, 2] = r_logps[1, 2] + 5.0  # exp(5) >> is_clip
+    mask = torch.ones(bsz, t_len, dtype=torch.bool)
+    mask[3, :] = False  # Completely masked row must never produce NaN!
+
+    h_cap = 10
+    adv, active = mopd_clipped_token_advantages(
+        e_logps, r_logps, mask, clip_low=1.5, clip_high=2.5, max_horizon_tokens=h_cap
+    )
+    assert float(adv.min().item()) >= -1.5 - 1e-6 and float(adv.max().item()) <= 2.5 + 1e-6
+    assert torch.all(active[:, h_cap:] == False)  # noqa: E712
+
+    loss, metrics = mopd_cispo_loss(
+        p_logps, r_logps, e_logps, mask, is_clip=2.0, adv_clip_low=1.5, adv_clip_high=2.5, max_horizon_tokens=h_cap
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert p_logps.grad is not None and torch.all(torch.isfinite(p_logps.grad))
+    # Exact zero gradient on drifted tail positions >= h_cap and on masked row 3!
+    assert torch.all(p_logps.grad[:, h_cap:] == 0.0)
+    assert torch.all(p_logps.grad[3, :] == 0.0)
+    # Exact analytical stop-gradient check: dL/dp = -(1/N_active) * min(exp(p-r), c) * A_t (NO extra d(exp(p-r))/dp term!)
+    expected_w = torch.exp((p_logps.detach() - r_logps).clamp(max=20.0)).clamp(max=2.0)
+    n_act = float(active.sum().item())
+    expected_grad = -(expected_w * adv * active.float()) / n_act
+    torch.testing.assert_close(p_logps.grad, expected_grad, rtol=1e-5, atol=1e-6)
+    assert float(metrics["mopd_active_tokens"].item()) == n_act
+
+    # All-masked guard: zero loss, finite zero grad
+    p_zero = (-torch.ones(2, 4)).requires_grad_(True)
+    l_z, _ = mopd_cispo_loss(p_zero, -torch.ones(2, 4), -torch.ones(2, 4), torch.zeros(2, 4, dtype=torch.bool))
+    assert float(l_z.item()) == 0.0
+    l_z.backward()
+    assert torch.all(p_zero.grad == 0.0)
+
+
+def test_invariant_30_power_aware_abba_interleaving_linear_drift_cancellation():
+    """Property I30 (MiniMax-M4 Sec. 3.3.4): ABBA interleaved serving receipt cancels arbitrary linear GPU
+    thermal/boost-clock drift d(t) = c0 + c1*t identically: cand_lat - base_lat == B_true - A_true."""
+    rng = np.random.default_rng(3010)
+    for _ in range(50):
+        a_true = float(rng.uniform(2.0, 20.0))
+        b_true = float(rng.uniform(2.0, 20.0))
+        c0 = float(rng.uniform(-0.5, 2.0))
+        c1 = float(rng.uniform(-0.4, 0.8))  # Arbitrary positive or negative thermal/clock slope!
+        # ABBA order at t = 0, 1, 2, 3: A1, B1, B2, A2
+        a1 = a_true + c0 + 0.0 * c1
+        b1 = b_true + c0 + 1.0 * c1
+        b2 = b_true + c0 + 2.0 * c1
+        a2 = a_true + c0 + 3.0 * c1
+        rec = compute_paired_serving_receipts(
+            [a1, b1],
+            [b2, a2],
+            [400, 500],
+            [300, 350],
+            [1, 0],
+            [1, 1],
+            dflash_acceptance_a=0.81,
+            dflash_acceptance_b=0.80,
+        )
+        assert rec["abba_drift_cancelled"] is True
+        assert (rec["cand_order_debiased_latency_sec"] - rec["base_order_debiased_latency_sec"]) == pytest.approx(
+            b_true - a_true, abs=2e-4
+        )
+        assert rec["dflash_preserved"] is True
 
 
 if __name__ == "__main__":

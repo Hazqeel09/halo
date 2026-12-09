@@ -198,9 +198,17 @@ def compute_paired_serving_receipts(
     tot_tok_b = int(sum(tokens_b))
     tot_sol_a = int(sum(solved_a))
     tot_sol_b = int(sum(solved_b))
-    mean_lat_a = 0.5 * (float(np.mean(latencies_ab_sec)) + float(np.mean(latencies_ba_sec)))
+    mean_lat_all = 0.5 * (float(np.mean(latencies_ab_sec)) + float(np.mean(latencies_ba_sec)))
     tok_per_solve_a = float(tot_tok_a) / max(1, tot_sol_a)
     tok_per_solve_b = float(tot_tok_b) / max(1, tot_sol_b)
+    # Power-aware ABBA interleaving (MiniMax-M4 Sec. 3.3.4): when latencies_ab=[A1, B1] and latencies_ba=[B2, A2],
+    # base=(A1+A2)/2 and cand=(B1+B2)/2 cancel arbitrary linear thermal/frequency drift d(t)=c0+c1*t identically!
+    abba_exact = len(latencies_ab_sec) == 2 and len(latencies_ba_sec) == 2
+    base_lat = 0.5 * (float(latencies_ab_sec[0]) + float(latencies_ba_sec[1])) if abba_exact else None
+    cand_lat = 0.5 * (float(latencies_ab_sec[1]) + float(latencies_ba_sec[0])) if abba_exact else None
+    lat_ratio = (cand_lat / max(base_lat, 1e-9)) if (base_lat is not None and cand_lat is not None) else None
+    base_tps = (float(tot_tok_a) / max(base_lat, 1e-9)) if base_lat is not None else None
+    cand_tps = (float(tot_tok_b) / max(cand_lat, 1e-9)) if cand_lat is not None else None
     return {
         "n_items": n,
         "base_solved": tot_sol_a,
@@ -208,7 +216,13 @@ def compute_paired_serving_receipts(
         "base_tokens_per_solve": round(tok_per_solve_a, 2),
         "cand_tokens_per_solve": round(tok_per_solve_b, 2),
         "tokens_per_solve_reduction_pct": round(100.0 * (1.0 - tok_per_solve_b / max(tok_per_solve_a, 1e-9)), 2),
-        "order_debiased_mean_latency_sec": round(mean_lat_a, 4),
+        "order_debiased_mean_latency_sec": round(mean_lat_all, 4),
+        "abba_drift_cancelled": abba_exact,
+        "base_order_debiased_latency_sec": round(base_lat, 4) if base_lat is not None else None,
+        "cand_order_debiased_latency_sec": round(cand_lat, 4) if cand_lat is not None else None,
+        "latency_ratio_cand_over_base": round(lat_ratio, 4) if lat_ratio is not None else None,
+        "base_tok_per_sec": round(base_tps, 2) if base_tps is not None else None,
+        "cand_tok_per_sec": round(cand_tps, 2) if cand_tps is not None else None,
         "dflash_acceptance_base": dflash_acceptance_a,
         "dflash_acceptance_cand": dflash_acceptance_b,
         "dflash_preserved": (
