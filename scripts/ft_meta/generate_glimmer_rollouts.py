@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,11 @@ import torch
 from datasets import load_dataset
 from transformers import AutoModelForImageTextToText, AutoTokenizer
 
-from scripts.ft_meta.eval_glimmer_suite import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REV,
     DEFAULT_TEMPLATE,

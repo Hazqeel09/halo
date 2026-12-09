@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -19,13 +20,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date
-from scripts.ft_meta.build_v8_broad_corpus import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date  # noqa: E402
+from scripts.ft_meta.build_v8_broad_corpus import (  # noqa: E402
     CreditBudgetLedger,
     _extract_doc_snippet_from_markdown,
     is_text_self_contained,
 )
-from scripts.ft_meta.crawl_frontier_science import (
+from scripts.ft_meta.crawl_frontier_science import (  # noqa: E402
     extract_fykos_problems,
     extract_verifiable_items,
     firecrawl_scrape,

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -18,10 +19,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date
-from scripts.ft_meta.build_v8_broad_corpus import is_text_self_contained
-from scripts.ft_meta.eval_glimmer_suite import run_python_script
-from scripts.ft_meta.mill_verifier_gate import run_minimill_gate
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date  # noqa: E402
+from scripts.ft_meta.build_v8_broad_corpus import is_text_self_contained  # noqa: E402
+from scripts.ft_meta.eval_glimmer_suite import run_python_script  # noqa: E402
+from scripts.ft_meta.mill_verifier_gate import run_minimill_gate  # noqa: E402
 
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_COMPILER_MODEL = "deepseek/deepseek-v4.1-flash-1017"

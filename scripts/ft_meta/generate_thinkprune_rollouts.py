@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -16,9 +17,13 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForImageTextToText, AutoTokenizer
 
-from scripts.ft_meta.audit_contamination import ContaminationAuditor
-from scripts.ft_meta.build_v5_rlvr_prompts import verify_rlvr_completion
-from scripts.ft_meta.eval_glimmer_suite import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.audit_contamination import ContaminationAuditor  # noqa: E402
+from scripts.ft_meta.build_v5_rlvr_prompts import verify_rlvr_completion  # noqa: E402
+from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REV,
     DEFAULT_TEMPLATE,

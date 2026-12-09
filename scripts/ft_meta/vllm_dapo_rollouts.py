@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -18,9 +19,13 @@ from typing import Any
 import numpy as np
 import torch
 
-from scripts.ft_meta.build_v8_broad_corpus import verify_v8_completion
-from scripts.ft_meta.eval_glimmer_suite import parse_muse_generation
-from scripts.ft_meta.probe_sd_calibrator import format_cf_sdpo_teacher_prompt
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.build_v8_broad_corpus import verify_v8_completion  # noqa: E402
+from scripts.ft_meta.eval_glimmer_suite import parse_muse_generation  # noqa: E402
+from scripts.ft_meta.probe_sd_calibrator import format_cf_sdpo_teacher_prompt  # noqa: E402
 
 MUSE_EFFORT_BUDGETS: dict[str, int] = {
     "low": 768,

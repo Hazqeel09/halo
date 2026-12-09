@@ -2780,6 +2780,12 @@ def test_invariant_43_zero_pythonpath_cli_and_fork_safe_code_eval(tmp_path):
     loaded = load_frontier_suite(["ifeval_541"], cache_json=cache_p)
     assert loaded["ifeval_541"] == [{"key": 1, "prompt": "hi"}]
 
+    # Every executable CLI in scripts/ft_meta/ importing scripts.* MUST carry a repo-root sys.path bootstrap
+    for py_f in sorted((repo_root / "scripts/ft_meta").glob("*.py")):
+        py_txt = py_f.read_text(encoding="utf-8")
+        if '__name__ == "__main__"' in py_txt and "from scripts." in py_txt:
+            assert "sys.path" in py_txt, f"CLI {py_f.name} imports scripts.* without repo-root sys.path guard"
+
     # Nested LaTeX Olympiad equivalence (sqrt inside frac, braced negative exponents, rationalized radicals)
     assert math_equal(r"\frac{9}{\sqrt{23}}", r"\frac{9 \sqrt{23}}{23}")
     assert math_equal(r"\frac{7\sqrt{3}}{3}", r"\frac{7}{3}\sqrt{3}")

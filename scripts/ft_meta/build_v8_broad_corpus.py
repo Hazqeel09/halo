@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -20,7 +21,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from scripts.ft_meta.audit_contamination import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.audit_contamination import (  # noqa: E402
     MUSE_GLIMMER_KNOWLEDGE_CUTOFF,
     ContaminationAuditor,
     extract_row_text,
@@ -28,13 +33,13 @@ from scripts.ft_meta.audit_contamination import (
     is_post_cutoff_date,
     sha256_norm,
 )
-from scripts.ft_meta.crawl_frontier_science import (
+from scripts.ft_meta.crawl_frontier_science import (  # noqa: E402
     extract_fykos_problems,
     extract_verifiable_items,
     firecrawl_scrape,
     tavily_search,
 )
-from scripts.ft_meta.eval_glimmer_suite import (
+from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     SUPPORTED_IFEVAL_IDS,
     extract_boxed,
     extract_python_code,

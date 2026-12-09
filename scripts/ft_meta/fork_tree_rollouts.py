@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,7 +22,11 @@ import torch
 from datasets import load_dataset
 from transformers import AutoModelForImageTextToText, AutoTokenizer
 
-from scripts.ft_meta.eval_glimmer_suite import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REV,
     DEFAULT_TEMPLATE,

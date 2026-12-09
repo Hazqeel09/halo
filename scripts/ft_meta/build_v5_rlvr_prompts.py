@@ -11,6 +11,7 @@ import hashlib
 import json
 import random
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,13 @@ try:
 except ImportError:
     load_dataset = None  # type: ignore[assignment]
 
-from scripts.ft_meta.audit_contamination import ContaminationAuditor
-from scripts.ft_meta.build_v4_effort_rft_dataset import strip_markdown_noise
-from scripts.ft_meta.eval_glimmer_suite import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.audit_contamination import ContaminationAuditor  # noqa: E402
+from scripts.ft_meta.build_v4_effort_rft_dataset import strip_markdown_noise  # noqa: E402
+from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     extract_boxed,
     extract_mcq_letter,
     extract_python_code,
