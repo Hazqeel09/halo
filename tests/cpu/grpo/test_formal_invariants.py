@@ -2439,5 +2439,23 @@ def test_invariant_35_unicode_line_separator_jsonl_safety_and_v9_cf_sdpo_yaml_co
     assert cfg["max_length"] >= 12288
 
 
+def test_invariant_36_self_contained_rejects_external_table_and_excerpt_references():
+    """Property I36 (regression for real compiled prompts referencing missing external tables/excerpts):
+    is_text_self_contained MUST reject 'Using Table 8', 'in Table 7.2', 'from problem 1', and 'in the excerpt'
+    while preserving genuine self-contained STEM equations and IFEval 'SECTION 1' prompts."""
+    for bad in (
+        "Using Table 8, compute the ratio of the mean revenue in the JEA to the mean revenue in the AV.",
+        "Using the fixed basket in Table 7.2 (4 cones and 2 sodas), compute the CPI for 2023.",
+        "In the excerpt, each coroutine counts from 0 to 9. How many lock transitions occur?",
+        "Using the psychrometric data from problem 1, compute the cooling load in kJ/s.",
+    ):
+        assert is_text_self_contained(bad) is False, f"Failed to reject external-ref prompt: {bad!r}"
+    for good in (
+        "Outline Precision Agriculture with at least 2 sections labeled 'SECTION 1' and 'SECTION 2'.",
+        "The nominal discount rate is 12% and inflation is 4%. Using the Fisher equation (1 + R) = (1 + r)(1 + h), find r.",
+    ):
+        assert is_text_self_contained(good) is True, f"Falsely rejected self-contained prompt: {good!r}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

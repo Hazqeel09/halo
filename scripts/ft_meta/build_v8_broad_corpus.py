@@ -116,7 +116,14 @@ V8_TAVILY_STREAMS: dict[str, tuple[str, ...]] = {
 }
 
 _VISUAL_DEPENDENCY_RE = re.compile(
-    r"(?:<img\b|\.png\b|\.jpg\b|\.svg\b|\.gif\b|\b(?:in the|shown in|see|refer to)\s+(?:the\s+)?(?:figure|diagram|graph|chart|plot|circuit|table|illustration)\b|\bshown below\b)",
+    r"(?:<img\b|\.png\b|\.jpg\b|\.svg\b|\.gif\b"
+    r"|\b(?:in the|shown in|see|refer to|using|from|per)\s+(?:the\s+)?"
+    r"(?:figure|fig\.?|diagram|graph|chart|plot|circuit|table|illustration)\b"
+    r"|\b(?:table|fig(?:ure)?\.?)\s+[a-z]?\d+(?:\.[0-9]+)?\b"
+    r"|\b(?:from|in|see)\s+appendix\s+[a-z0-9]+\b"
+    r"|\b(?:from|in)\s+(?:problem|exercise|example)\s+\d+\b"
+    r"|\b(?:in|from|according to|stated in)\s+the\s+(?:excerpt|paper|article|textbook)\b"
+    r"|\bshown below\b)",
     flags=re.IGNORECASE,
 )
 _ATEM_BLOCK_RE = re.compile(
