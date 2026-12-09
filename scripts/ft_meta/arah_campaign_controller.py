@@ -333,7 +333,16 @@ def run_post_version_arah_audit(
         "primary_failure_mode": str(fa.primary_mode) if fa.primary_mode is not None else None,
         "prescribed_levers": list(fa.prescribed_levers),
         "failure_slices": [
-            {"feature": str(getattr(s, "feature", "")), "error_rate": round(float(getattr(s, "error_rate", 0.0)), 4)}
+            {
+                "slice_id": str(s.slice_id),
+                "predicate": str(s.detector.predicate_expr),
+                "category": s.detector.category_value,
+                "slice_size": int(s.slice_size),
+                "error_rate": round(float(s.slice_error_rate), 4),
+                "error_lift": round(float(s.error_lift), 4),
+                "adjusted_p_value": round(float(s.adjusted_p_value), 6),
+                "prescribed_levers": list(s.prescribed_levers),
+            }
             for s in list(fa.slices)[:5]
         ],
         "arbitrage_oracle": arb_summary,

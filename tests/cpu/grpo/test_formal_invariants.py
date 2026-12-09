@@ -2581,5 +2581,28 @@ def test_invariant_38_anchor_index_preserves_anchor_and_projects_only_deltas(tmp
         fisher_pareto_merge_lora([p_anc, p_d1], [1.0, 0.5], tmp_path / "bad_anc", anchor_index=2)
 
 
+def test_invariant_39_arah_failure_slices_surface_real_slice_metrics():
+    """Property I39 (regression for silent getattr(s, 'feature'/'error_rate') masking real arah FailureSlice fields):
+    run_post_version_arah_audit MUST populate real non-empty predicate, category, slice_size, positive error_rate,
+    and positive error_lift for high-error benchmark groups."""
+    if not Path("/home/hazq/Documents/arah/src").exists():
+        pytest.skip("local arah source not present in this environment")
+
+    # Construct 3 benchmark groups: 'hard_math' has 70% error, 'easy_code' has 5% error, 'mid_sci' has 20% error
+    base = [1] * 40 + [1] * 40 + [1] * 40
+    cand = [0] * 28 + [1] * 12 + [0] * 2 + [1] * 38 + [0] * 8 + [1] * 32
+    labels = ["hard_math"] * 40 + ["easy_code"] * 40 + ["mid_sci"] * 40
+    rep = run_post_version_arah_audit(
+        version_name="i39_probe", baseline_outcomes=base, candidate_outcomes=cand, group_labels=labels
+    )
+    slices = rep["failure_slices"]
+    assert len(slices) >= 1
+    top = slices[0]
+    assert top["predicate"] and top["category"] == "hard_math"
+    assert top["slice_size"] == 40
+    assert top["error_rate"] == pytest.approx(0.70, abs=1e-3)
+    assert top["error_lift"] > 1.5
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
