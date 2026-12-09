@@ -126,7 +126,14 @@ class OfflineGRPOConfig(
         default=1.0,
         metadata={
             "help": "L2 ridge penalty (> 0) for split-level Chamberlain confounder debiasing. Refused off its "
-            "default when confounder_debias is false."
+            "default when confounder_debias is false or confounder_auto_ridge is true."
+        },
+    )
+    confounder_auto_ridge: bool = field(
+        default=False,
+        metadata={
+            "help": "Select Chamberlain ridge penalty via exact single-SVD Golub-Heath-Wahba LOO-PRESS. "
+            "Refused when confounder_debias is false."
         },
     )
     confounder_outcome_dominant: bool = field(
@@ -150,6 +157,13 @@ class OfflineGRPOConfig(
             "help": "Minimum empirical-Bayes prior pseudo-count M (>= 0) for James-Stein / Beta-Binomial group "
             "baseline shrinkage (0 = pure normal James-Stein; > 0 enables Beta-Binomial MoM on [0, 1] rewards "
             "with minimum shrinkage floor G / (G + M)). Refused off its default when james_stein_baseline is false."
+        },
+    )
+    james_stein_std_free: bool = field(
+        default=False,
+        metadata={
+            "help": "Omit noisy per-group std division in empirical-Bayes advantages (Dr. GRPO / Tufa Labs Appendix "
+            "A2: A = r - mu_EB). Refused when james_stein_baseline is false."
         },
     )
     teacher_tiebreak_weight: float = field(
@@ -263,6 +277,13 @@ class OfflineGRPOConfig(
                 "Offline GRPO with confounder_debias off",
                 self,
                 "confounder_ridge_alpha",
+                "confounder_auto_ridge",
+            )
+        elif self.confounder_auto_ridge:
+            reject_non_default_args(
+                "Offline GRPO with confounder_auto_ridge on (LOO-PRESS selects the ridge penalty automatically)",
+                self,
+                "confounder_ridge_alpha",
             )
         if self.james_stein_baseline:
             reject_non_default_args(
@@ -275,6 +296,7 @@ class OfflineGRPOConfig(
                 "Offline GRPO with james_stein_baseline off",
                 self,
                 "james_stein_prior_strength",
+                "james_stein_std_free",
             )
         if self.fork_entropy_quantile == 0.0:
             reject_non_default_args(

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,65 @@ from typing import Any
 import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
+
+_LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
+
+
+def is_muse_nope_layer(module_key: str, *, num_layers: int = 52) -> bool:
+    """Exact Muse-Glimmer-30B global NoPE stride rule: every 4th layer counted back from the last (13/52 layers)."""
+    m = _LAYER_INDEX_RE.search(module_key)
+    if m is None:
+        return False
+    layer_idx = int(m.group(1))
+    return 0 <= layer_idx < num_layers and ((num_layers - 1 - layer_idx) % 4 == 0)
+
+
+def project_lora_nullspace(
+    b_mat: torch.Tensor,
+    a_mat: torch.Tensor,
+    *,
+    protected_fisher: torch.Tensor | None = None,
+    protected_basis: torch.Tensor | None = None,
+    damping: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project a LoRA delta ``B @ A`` into the orthogonal / low-curvature subspace of protected capabilities (e.g.
+    VLM Perception-Bridge or NoPE reasoning layers) in O(d_out * r * k) without materializing ``[d_out, d_in]``.
+
+    * Hard orthogonal projection (``protected_basis`` ``[d_out, k]``): ``B_perp = (I - Q Q^T) B`` so ``Q^T (B_perp A) = 0``
+      identically (zero first-order interference, idempotent, Frobenius non-expansive).
+    * Soft Fisher damping (``protected_fisher`` ``[d_out]``, ``damping > 0``): scales channel ``c`` by
+      ``1 / (1 + damping * F_norm[c])`` in ``(0, 1]`` (scale-invariant, strictly reduces quadratic Fisher curvature).
+    """
+    if not math.isfinite(damping) or damping < 0.0:
+        raise ValueError(f"damping must be finite and >= 0, got {damping}")
+    bf = b_mat.to(torch.float64)
+    d_out = int(bf.shape[0])
+    if protected_basis is not None:
+        basis = protected_basis.to(torch.float64)
+        if basis.ndim == 1:
+            basis = basis.unsqueeze(1)
+        if basis.ndim != 2 or int(basis.shape[0]) != d_out or not torch.all(torch.isfinite(basis)):
+            raise ValueError(f"protected_basis must be finite 2-D with d_out={d_out}, got {tuple(basis.shape)}")
+        if basis.shape[1] > 0:
+            # Thin SVD to retain only linearly independent non-zero directions cleanly (handles rank-deficient bases!)
+            u_b, s_b, _ = torch.linalg.svd(basis, full_matrices=False)
+            tol = max(1e-12, float(s_b[0].item()) * 1e-10) if s_b.numel() > 0 else 1e-12
+            q_orth = u_b[:, s_b > tol]
+            if q_orth.shape[1] > 0:
+                bf = bf - q_orth @ (q_orth.T @ bf)
+    if protected_fisher is not None and damping > 0.0:
+        ft = protected_fisher.to(torch.float64)
+        if not torch.all(torch.isfinite(ft)):
+            raise ValueError("protected_fisher contains non-finite values")
+        fc = ft.clamp(min=0.0).mean(dim=-1) if ft.ndim == 2 else ft.clamp(min=0.0)
+        if fc.ndim != 1 or int(fc.shape[0]) != d_out:
+            raise ValueError(f"protected_fisher must reduce to 1-D length {d_out}, got {tuple(fc.shape)}")
+        mean_fc = float(fc.mean().item())
+        if mean_fc > 1e-18:
+            f_norm = fc / mean_fc
+            gamma = 1.0 / (1.0 + float(damping) * f_norm)
+            bf = bf * gamma.view(-1, 1)
+    return bf.to(b_mat.dtype).contiguous(), a_mat.contiguous()
 
 
 def walsh_hadamard_epistasis(subset_scores: Mapping[tuple[int, ...], float], n_experts: int) -> dict[str, Any]:
@@ -157,12 +217,13 @@ def fisher_pareto_merge_lora(
     fisher_paths: Sequence[str | Path | None] | None = None,
     target_rank: int | None = None,
     fisher_floor: float = 0.0,
+    protected_fisher_path: str | Path | None = None,
+    nullspace_damping: float = 0.0,
+    nope_layer_boost: float = 1.0,
+    num_layers: int = 52,
 ) -> dict[str, Any]:
-    """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting + exact thin-SVD compression.
-
-    Preserves the exact PEFT safetensors key schema (e.g. 728 tensors for Muse-Glimmer-30B) and ``adapter_config.json``
-    so the merged adapter loads cleanly in stock PEFT and vLLM ``--enable-lora``.
-    """
+    """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting, NoPE-layer boost, VLM/reasoning
+    protected Fisher null-space damping, and exact thin-SVD compression (100% stock PEFT / vLLM servable)."""
     if len(adapter_dirs) != len(weights) or not adapter_dirs:
         raise ValueError("adapter_dirs and weights must be non-empty sequences of equal length.")
     if not (0.0 <= fisher_floor <= 1.0):
@@ -171,10 +232,17 @@ def fisher_pareto_merge_lora(
         raise ValueError(f"All merge weights must be finite, got {list(weights)}")
     if target_rank is not None and int(target_rank) < 1:
         raise ValueError(f"target_rank must be >= 1 when specified, got {target_rank}")
+    if not math.isfinite(nullspace_damping) or nullspace_damping < 0.0:
+        raise ValueError(f"nullspace_damping must be finite and >= 0, got {nullspace_damping}")
+    if not math.isfinite(nope_layer_boost) or nope_layer_boost <= 0.0:
+        raise ValueError(f"nope_layer_boost must be finite and > 0, got {nope_layer_boost}")
+    if nullspace_damping > 0.0 and protected_fisher_path is None:
+        raise ValueError("nullspace_damping > 0 requires protected_fisher_path.")
 
     paths = [Path(d) for d in adapter_dirs]
     configs = [json.loads((p / "adapter_config.json").read_text(encoding="utf-8")) for p in paths]
     states = [load_file(str(p / "adapter_model.safetensors")) for p in paths]
+    protected_fisher = load_file(str(protected_fisher_path)) if protected_fisher_path is not None else None
     fishers: list[dict[str, torch.Tensor] | None] = []
     if fisher_paths is not None:
         if len(fisher_paths) != len(paths):
@@ -208,6 +276,8 @@ def fisher_pareto_merge_lora(
     merged: dict[str, torch.Tensor] = {}
     retained_energies: list[float] = []
     n_fisher_weighted = 0
+    n_nullspace_protected = 0
+    n_nope_boosted = 0
 
     for a_key in a_keys:
         b_key = a_key[: -len(".lora_A.weight")] + ".lora_B.weight"
@@ -216,8 +286,14 @@ def fisher_pareto_merge_lora(
 
         a_list = [st[a_key] for st in states]
         b_list = [st[b_key] for st in states]
+        layer_mult = (
+            nope_layer_boost if (nope_layer_boost != 1.0 and is_muse_nope_layer(a_key, num_layers=num_layers)) else 1.0
+        )
+        if layer_mult != 1.0:
+            n_nope_boosted += 1
         scales = [
-            float(w) * _adapter_scale(cfg, int(cfg["r"])) / out_scale for w, cfg in zip(weights, configs, strict=True)
+            float(w) * layer_mult * _adapter_scale(cfg, int(cfg["r"])) / out_scale
+            for w, cfg in zip(weights, configs, strict=True)
         ]
 
         # Scale-invariant diagonal Fisher-Pareto row weighting on lora_B output channels when provided:
@@ -255,6 +331,11 @@ def fisher_pareto_merge_lora(
             n_fisher_weighted += 1
 
         b_new, a_new, ret = _svd_compress_low_rank_sum(b_list, a_list, scales, out_r, row_weights=row_weights)
+        if protected_fisher is not None and nullspace_damping > 0.0 and b_key in protected_fisher:
+            b_new, a_new = project_lora_nullspace(
+                b_new, a_new, protected_fisher=protected_fisher[b_key], damping=nullspace_damping
+            )
+            n_nullspace_protected += 1
         merged[a_key] = a_new.contiguous()
         merged[b_key] = b_new.contiguous()
         retained_energies.append(ret)
@@ -281,4 +362,6 @@ def fisher_pareto_merge_lora(
         "min_svd_energy_retained": float(np.min(retained_energies)) if retained_energies else 1.0,
         "used_fisher_weighting": n_fisher_weighted > 0,
         "n_fisher_weighted_modules": n_fisher_weighted,
+        "n_nullspace_protected_modules": n_nullspace_protected,
+        "n_nope_boosted_modules": n_nope_boosted,
     }

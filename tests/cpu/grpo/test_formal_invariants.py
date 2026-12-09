@@ -22,10 +22,28 @@ from halo.trainers.grpo.objective.confounder_advantages import (
     extract_completion_confounders,
     fit_chamberlain_confounder_weights,
     score_offline_groups,
+    select_ridge_alpha_loo_press,
 )
 from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights, pg_token_weights
-from scripts.ft_meta.audit_contamination import ContaminationAuditor, normalize_for_audit
+from scripts.ft_meta.audit_contamination import (
+    ContaminationAuditor,
+    extract_structural_skeletons,
+    is_post_cutoff_date,
+    normalize_for_audit,
+)
 from scripts.ft_meta.build_v4_effort_rft_dataset import make_glimmer_row, split_think_trace, strip_markdown_noise
+from scripts.ft_meta.build_v8_broad_corpus import (
+    CreditBudgetLedger,
+    compute_calibration_metrics,
+    generate_atem_tool_dag_tasks,
+    generate_deepsearch_grounding_tasks,
+    generate_formal_logic_sat_tasks,
+    generate_full_ifeval_21_tasks,
+    is_text_self_contained,
+    split_disjoint_train_dev_val,
+    verify_split_isolation,
+    verify_v8_completion,
+)
 from scripts.ft_meta.crawl_frontier_science import (
     extract_fykos_problems,
     extract_verifiable_items,
@@ -35,6 +53,8 @@ from scripts.ft_meta.eval_glimmer_suite import certify_paired, extract_boxed, ma
 from scripts.ft_meta.fisher_epistasis_merge import (
     _svd_compress_low_rank_sum,
     fisher_pareto_merge_lora,
+    is_muse_nope_layer,
+    project_lora_nullspace,
     walsh_hadamard_epistasis,
 )
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
@@ -945,6 +965,249 @@ def test_invariant_15_fisher_merge_eckart_young_rslora_and_math_audit_hardening(
     aud_short = ContaminationAuditor([("MATH-500:test", "Find the smallest prime factor of 2025.")])
     res_short = aud_short.check_text("Please find the smallest prime factor of 2025 today.", gram5_threshold=0.35)
     assert res_short["contaminated"] is True and res_short["max_gram5_containment"] == pytest.approx(1.0)
+
+
+def test_invariant_16_loo_press_exact_parity_domain_stratified_and_std_free_eb():
+    """Property I16: single-SVD Golub-Heath-Wahba LOO-PRESS matches brute-force N-fold ridge refitting to < 1e-10,
+    domain-stratified EB completely isolates hard STEM from easy IF pass rates, and std-free EB preserves strict
+    outcome dominance without 1/std variance amplification."""
+    rng = np.random.default_rng(2026)
+    alphas = (1e-2, 0.25, 1.0, 5.0, 25.0)
+    # 1. Exact single-SVD LOO-PRESS parity vs brute-force N-fold refit across 20 random (incl. collinear) matrices
+    for trial in range(20):
+        n = int(rng.integers(18, 36))
+        z = rng.normal(0.0, 1.0, size=(n, 4))
+        if trial % 3 == 0:
+            z[:, 3] = 0.98 * z[:, 0] + rng.normal(0.0, 0.05, size=n)
+        true_b = rng.normal(0.0, 1.0, size=4)
+        r = z @ true_b + rng.normal(0.0, 0.4, size=n)
+        best_a, best_mse = select_ridge_alpha_loo_press(z, r, alphas=alphas)
+
+        bf_best_a, bf_best_mse = alphas[0], float("inf")
+        for lam in alphas:
+            errs = []
+            for i in range(n):
+                z_m = np.delete(z, i, axis=0)
+                r_m = np.delete(r, i)
+                b_m = np.linalg.solve(z_m.T @ z_m + lam * np.eye(4), z_m.T @ r_m)
+                errs.append(float(r[i] - z[i] @ b_m))
+            mse = float(np.mean(np.square(errs)))
+            if mse < bf_best_mse - 1e-15:
+                bf_best_mse = mse
+                bf_best_a = lam
+        assert best_a == pytest.approx(bf_best_a, rel=1e-12)
+        assert best_mse == pytest.approx(bf_best_mse, rel=1e-9, abs=1e-10)
+
+    # 2. Domain-stratified EB isolation: changing easy IF pass rate MUST leave hard AIME advantages bit-identical!
+    hard_aime = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    easy_if_a = [[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0]]
+    easy_if_b = [[1.0, 1.0, 1.0, 1.0]] * 4
+    doms = ["aime"] * 4 + ["ifeval"] * 4
+    adv_a, _, _ = compute_empirical_bayes_group_advantages(
+        hard_aime + easy_if_a, prior_strength=1.0, domains_by_group=doms, std_free=True
+    )
+    adv_b, _, _ = compute_empirical_bayes_group_advantages(
+        hard_aime + easy_if_b, prior_strength=1.0, domains_by_group=doms, std_free=True
+    )
+    for g_a, g_b in zip(adv_a[:4], adv_b[:4], strict=True):
+        assert g_a == pytest.approx(g_b, abs=1e-12)
+    # Global (non-stratified) EB would have shifted hard AIME baselines when easy IF changed!
+    glob_a, _, _ = compute_empirical_bayes_group_advantages(hard_aime + easy_if_a, prior_strength=1.0, std_free=True)
+    glob_b, _, _ = compute_empirical_bayes_group_advantages(hard_aime + easy_if_b, prior_strength=1.0, std_free=True)
+    assert glob_a[0][0] != pytest.approx(glob_b[0][0], abs=1e-4)
+
+    # 3. Std-free EB + auto-ridge end-to-end outcome dominance + config fail-loud guards
+    comps = [[f"short {g}", f"long {g} " + "w " * 50, f"bad {g} " + "z " * 120, f"bad2 {g}"] for g in range(12)]
+    rews = [[1.0, 1.0, 0.0, 0.0] for _ in range(6)] + [[0.0, 0.0, 0.0, 1.0] for _ in range(6)]
+    adv_sf, diag_sf = score_offline_groups(
+        comps,
+        rews,
+        advantage_method="quantile_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha="auto",
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        james_stein_std_free=True,
+        domains_by_group=["math"] * 6 + ["science"] * 6,
+    )
+    assert diag_sf.selected_ridge_alpha is not None and diag_sf.selected_ridge_alpha > 0.0
+    assert diag_sf.domain_stratified_eb is True and diag_sf.std_free_eb is True
+    for r_g, a_g in zip(rews, adv_sf, strict=True):
+        assert all(abs(x) <= 1.5 for x in a_g)  # No 1/std explosion!
+        pos_a = [a for r, a in zip(r_g, a_g, strict=True) if r == 1.0]
+        neg_a = [a for r, a in zip(r_g, a_g, strict=True) if r == 0.0]
+        assert min(pos_a) > max(neg_a)
+
+    with pytest.raises(ValueError, match="confounder_debias"):
+        OfflineGRPOConfig(output_dir="/tmp/t", confounder_debias=False, confounder_auto_ridge=True)
+    with pytest.raises(ValueError, match="confounder_auto_ridge"):
+        OfflineGRPOConfig(
+            output_dir="/tmp/t", confounder_debias=True, confounder_auto_ridge=True, confounder_ridge_alpha=2.0
+        )
+    with pytest.raises(ValueError, match="james_stein_baseline"):
+        OfflineGRPOConfig(output_dir="/tmp/t", james_stein_baseline=False, james_stein_std_free=True)
+
+
+def test_invariant_17_muse_nope_stride_and_nullspace_lora_orthogonality_theorems(tmp_path):
+    """Property I17: exact Muse-Glimmer 13/52 NoPE layer stride rule, hard orthogonal null-space projection
+    (zero first-order interference Q^T dW_perp = 0, idempotence, Frobenius non-expansiveness), and scale-invariant
+    soft Fisher curvature reduction integrated into stock-PEFT merging."""
+    nope_layers = [
+        i
+        for i in range(52)
+        if is_muse_nope_layer(f"base_model.model.language_model.layers.{i}.self_attn.q_proj.lora_A.weight")
+    ]
+    assert nope_layers == [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]
+    assert len(nope_layers) == 13
+
+    torch.manual_seed(909)
+    for _ in range(30):
+        d_out, d_in, r = 20, 16, 4
+        b = torch.randn(d_out, r, dtype=torch.float64)
+        a = torch.randn(r, d_in, dtype=torch.float64)
+        # Include rank-deficient protected basis (duplicated column) to prove SVD robustness
+        q_raw = torch.randn(d_out, 3, dtype=torch.float64)
+        q_def = torch.cat([q_raw, q_raw[:, :1] * 2.5], dim=1)
+        b_p, a_p = project_lora_nullspace(b, a, protected_basis=q_def)
+        dw = b @ a
+        dw_p = b_p @ a_p
+        # 1. Exact orthogonality: Q^T dW_perp == 0
+        assert float((q_def.T @ dw_p).norm().item()) < 1e-11
+        # 2. Exact idempotence: P(P(dW)) == P(dW)
+        b_p2, a_p2 = project_lora_nullspace(b_p, a_p, protected_basis=q_def)
+        torch.testing.assert_close(b_p2 @ a_p2, dw_p, rtol=1e-11, atol=1e-11)
+        # 3. Frobenius non-expansiveness: ||dW_perp||_F <= ||dW||_F
+        assert float(dw_p.norm().item()) <= float(dw.norm().item()) + 1e-11
+
+    # Soft Fisher curvature damping: scale-invariant, strictly decreases Fisher curvature, leaves F=0 channels intact
+    d_out, d_in, r = 16, 12, 4
+    b0, a0 = torch.randn(d_out, r), torch.randn(r, d_in)
+    f_prot = torch.zeros(d_out)
+    f_prot[:8] = torch.rand(8) + 1.0  # Channels 0..7 protected (VLM/NoPE); channels 8..15 free (F == 0)
+    b_s1, a_s1 = project_lora_nullspace(b0, a0, protected_fisher=f_prot, damping=2.0)
+    b_s2, a_s2 = project_lora_nullspace(b0, a0, protected_fisher=f_prot * 1e7, damping=2.0)
+    torch.testing.assert_close(b_s1 @ a_s1, b_s2 @ a_s2, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close((b_s1 @ a_s1)[8:], (b0 @ a0)[8:], rtol=1e-6, atol=1e-6)
+    curv_before = float((f_prot.double() * (b0.double() @ a0.double()).pow(2).sum(dim=1)).sum().item())
+    curv_after = float((f_prot.double() * (b_s1.double() @ a_s1.double()).pow(2).sum(dim=1)).sum().item())
+    assert curv_after < curv_before
+
+    # End-to-end stock-PEFT merge with protected_fisher_path + nope_layer_boost
+    k_a_nope = "base_model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight"
+    k_b_nope = "base_model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight"
+    k_a_swa = "base_model.model.language_model.layers.2.self_attn.q_proj.lora_A.weight"
+    k_b_swa = "base_model.model.language_model.layers.2.self_attn.q_proj.lora_B.weight"
+    p_e = tmp_path / "e_nope"
+    p_e.mkdir()
+    (p_e / "adapter_config.json").write_text(json.dumps({"r": r, "lora_alpha": 8}), encoding="utf-8")
+    save_file({k_a_nope: a0, k_b_nope: b0, k_a_swa: a0, k_b_swa: b0}, str(p_e / "adapter_model.safetensors"))
+    pf_path = tmp_path / "vlm_fisher.safetensors"
+    save_file({k_b_nope: f_prot, k_b_swa: f_prot}, str(pf_path))
+    rep = fisher_pareto_merge_lora(
+        [p_e],
+        [1.0],
+        tmp_path / "m_nope",
+        protected_fisher_path=pf_path,
+        nullspace_damping=1.5,
+        nope_layer_boost=1.25,
+    )
+    assert rep["n_nope_boosted_modules"] == 1 and rep["n_nullspace_protected_modules"] == 2
+    with pytest.raises(ValueError, match="protected_fisher_path"):
+        fisher_pareto_merge_lora([p_e], [1.0], tmp_path / "m_bad", nullspace_damping=1.0)
+
+
+def test_invariant_18_layer4_skeleton_firewall_and_v8_broad_corpus_verifiers():
+    """Property I18: Layer-4 anti-paraphrase numeric & code-signature skeletons catch heavily reworded leaks without
+    false positives; all v8 broad-corpus generators, atomic Fork-SDPO verifiers, calibration metrics, credit budget
+    caps, and cluster-disjoint Train/Dev-Val isolation invariants hold strictly."""
+    # 1. Layer-4 anti-paraphrase skeleton catches completely reworded math (incl. comma normalization) & renamed-arg code
+    sealed = [
+        ("AIME25:test", "Compute the remainder when 1,000^3 + 17*2025 + 3/4 + 144 is divided by 97."),
+        ("HumanEval:test", "def has_close_elements(numbers: list[float], threshold: float) -> bool:\n    pass"),
+    ]
+    aud = ContaminationAuditor(sealed)
+    reworded_math = "Evaluate modulo 97 the integer expression 1000^3 plus 17 times 2025 plus 3/4 plus 144."
+    r_math = aud.check_text(reworded_math, gram5_threshold=0.35)
+    assert r_math["contaminated"] is True and r_math["skeleton_match"] is True
+    assert r_math["exact_match"] is False and r_math["span13_match"] is False
+
+    reworded_code = "Implement:\ndef has_close_elements(arr, eps):\n    return False"
+    r_code = aud.check_text(reworded_code, gram5_threshold=0.35)
+    assert r_code["contaminated"] is True and r_code["skeleton_match"] is True
+
+    # Generic prose with 2026 + trivial numbers MUST NOT trigger skeleton false positive
+    num_sk, _ = extract_structural_skeletons("In 2026, complete steps 1, 2, and 3 cleanly.")
+    assert num_sk is None
+    assert aud.check_text("In 2026, complete steps 1, 2, and 3 cleanly.")["contaminated"] is False
+    assert is_post_cutoff_date("2026-01-05") is True
+    assert is_post_cutoff_date("2026-01-04") is False
+    assert is_post_cutoff_date("2025-12-31") is False
+
+    # 2. Credit budget cap ledger + visual-dependency filter
+    ledger = CreditBudgetLedger(max_tavily_credits=4, max_firecrawl_credits=2)
+    assert ledger.can_spend_tavily(2)
+    ledger.record_tavily("q1", 3, cost=2)
+    ledger.record_tavily("q2", 2, cost=2)
+    assert not ledger.can_spend_tavily(2)
+    ledger.record_firecrawl("https://a", cached=True, cost=1)
+    assert ledger.firecrawl_used == 0 and ledger.cache_hits == 1
+    assert not is_text_self_contained("As shown in the diagram below, compute the voltage across R1.")
+    assert is_text_self_contained("Compute the exact thermal resistance of a 2.5 cm copper rod of area 4 cm^2.")
+
+    # 3. v8 broad streams + atomic rich-feedback verifiers (ATEM, Formal Logic, DeepSearch, IFEval-21, Probe-SD ECE)
+    atem_rows = generate_atem_tool_dag_tasks(24, seed=7)
+    rec_item = atem_rows[0]
+    spec0 = json.loads(rec_item["answer"])["expected_calls"][0]
+    good_atem = (
+        f'<atem:function_calls>\n<atem:invoke name="{spec0["name"]}">\n'
+        f'<atem:parameter name="target_id">{spec0["required"]["target_id"]}</atem:parameter>\n'
+        f'<atem:parameter name="limit">{spec0["required"]["limit"]}</atem:parameter>\n'
+        f'<atem:parameter name="confirm">true</atem:parameter>\n'
+        f"</atem:invoke>\n</atem:function_calls>"
+    )
+    assert verify_v8_completion(rec_item, "", good_atem) == (1.0, "OK")
+    r_bad, diag_bad = verify_v8_completion(rec_item, "", good_atem.replace("<atem:function_calls>", ""))
+    assert r_bad == 0.0 and "ToolError" in diag_bad
+    r_leak, diag_leak = verify_v8_completion(rec_item, "", good_atem + " \\boxed{1}")
+    assert r_leak == 0.0 and "LeakError" in diag_leak
+
+    logic_rows = generate_formal_logic_sat_tasks(20, seed=9)
+    assert len(logic_rows) == 20
+    assert verify_v8_completion(logic_rows[0], "", f"Therefore \\boxed{{{logic_rows[0]['answer']}}}.") == (1.0, "OK")
+    assert verify_v8_completion(logic_rows[0], "", "No box here")[0] == 0.0
+
+    ds_rows = generate_deepsearch_grounding_tasks([], 24, seed=11)
+    unans = ds_rows[0]  # i % 4 == 0 -> unanswerable
+    ans_row = ds_rows[1]
+    ans_spec = json.loads(ans_row["answer"])
+    assert verify_v8_completion(unans, "", "Insufficient evidence in the provided documents.") == (1.0, "OK")
+    assert verify_v8_completion(unans, "", "The deficit was 42 MW [doc_1].")[0] == 0.0
+    good_ds = f"Recorded output was {ans_spec['required_facts'][0]} [{ans_spec['required_docs'][0]}]."
+    assert verify_v8_completion(ans_row, "", good_ds) == (1.0, "OK")
+    assert verify_v8_completion(ans_row, "", good_ds + " [doc_99]")[0] == 0.0  # Hallucinated citation rejected!
+
+    if_rows = generate_full_ifeval_21_tasks(28, seed=13)
+    if_json_row = [r for r in if_rows if "json_format" in r["answer"]][0]
+    assert verify_v8_completion(if_json_row, "", '{"risk": "quench", "mitigation": "dump heater"}') == (1.0, "OK")
+    r_if_leak, d_if_leak = verify_v8_completion(if_json_row, "", '{"risk": "x", "mitigation": "y"} \\boxed{1}')
+    assert r_if_leak == 0.0 and "LeakError" in d_if_leak
+
+    # Probe-SD calibration metrics exactness
+    cal_perf = compute_calibration_metrics([0.0, 0.0, 1.0, 1.0], [0, 0, 1, 1])
+    assert cal_perf["ece"] == pytest.approx(0.0) and cal_perf["brier"] == pytest.approx(0.0)
+    cal_over = compute_calibration_metrics([0.95, 0.95, 0.95, 0.95], [1, 0, 0, 0])
+    assert cal_over["ece"] == pytest.approx(0.70, abs=1e-6)
+    with pytest.raises(ValueError, match="probabilities"):
+        compute_calibration_metrics([1.2], [1])
+
+    # Cluster-disjoint Train / Dev-Val isolation across all streams combined
+    combined = atem_rows + logic_rows + ds_rows + if_rows
+    tr, dv = split_disjoint_train_dev_val(combined, dev_val_fraction=0.20, seed=2026)
+    iso = verify_split_isolation(tr, dv)
+    assert iso["isolated"] is True and iso["shared_exact_hashes"] == 0 and not iso["shared_split_groups"]
+    assert iso["skeleton_leaks"] == 0 and len(tr) > 0 and len(dv) > 0
 
 
 if __name__ == "__main__":

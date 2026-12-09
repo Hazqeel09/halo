@@ -39,6 +39,9 @@ class DebiasDiagnostics:
     teacher_tiebreak_applied: bool = False
     concise_pass_applied: bool = False
     token_balance_neg_scale: float = 1.0
+    selected_ridge_alpha: float | None = None
+    domain_stratified_eb: bool = False
+    std_free_eb: bool = False
 
 
 def _completion_to_text_and_think(completion: Any) -> tuple[str, int]:
@@ -119,6 +122,46 @@ def _detect_outcome_tier_gap(rewards_by_group: Sequence[Sequence[float]]) -> flo
     return None
 
 
+_LOO_PRESS_ALPHA_GRID: tuple[float, ...] = (1e-3, 1e-2, 1e-1, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0)
+
+
+def select_ridge_alpha_loo_press(
+    z_all: np.ndarray,
+    r_all: np.ndarray,
+    *,
+    alphas: Sequence[float] = _LOO_PRESS_ALPHA_GRID,
+) -> tuple[float, float]:
+    """Exact single-SVD Golub-Heath-Wahba LOO-PRESS ridge penalty selection (inspired by ``arah.cap.sweetspot``).
+
+    Computes one thin SVD ``Z = U S V^T`` and evaluates the exact leave-one-out residual ``(r_i - r_hat_i) / (1 - h_ii)``
+    with ``h_ii = sum_j (s_j^2 / (s_j^2 + alpha)) * U_ij^2`` for every ``alpha`` in O(1) SVD.
+    Returns ``(best_alpha, best_loo_mse)``.
+    """
+    if not alphas or any(not math.isfinite(float(a)) or float(a) <= 0.0 for a in alphas):
+        raise ValueError("alphas must be a non-empty sequence of finite positive floats.")
+    z = np.asarray(z_all, dtype=np.float64)
+    r = np.asarray(r_all, dtype=np.float64)
+    if z.ndim != 2 or r.ndim != 1 or z.shape[0] != r.shape[0] or z.shape[0] < 2:
+        raise ValueError(f"Expected Z [N, d] and r [N] with N >= 2, got Z={z.shape}, r={r.shape}")
+    u, s, _ = np.linalg.svd(z, full_matrices=False)
+    s2 = s * s
+    u_sq = u * u
+    ut_r = u.T @ r
+    best_alpha = float(alphas[0])
+    best_mse = float("inf")
+    for alpha in alphas:
+        lam = float(alpha)
+        filt = s2 / (s2 + lam)
+        r_hat = u @ (filt * ut_r)
+        h_diag = np.clip(u_sq @ filt, 0.0, 1.0 - 1e-12)
+        loo_resid = (r - r_hat) / (1.0 - h_diag)
+        mse = float(np.mean(loo_resid * loo_resid))
+        if mse < best_mse - 1e-15:
+            best_mse = mse
+            best_alpha = lam
+    return best_alpha, best_mse
+
+
 def _solve_nnls_ridge(gram: np.ndarray, rhs: np.ndarray) -> np.ndarray:
     """Exact active-set global minimizer of strictly convex ``0.5 * b^T G b - rhs^T b`` subject to ``b >= 0``.
 
@@ -148,10 +191,10 @@ def _solve_nnls_ridge(gram: np.ndarray, rhs: np.ndarray) -> np.ndarray:
 def _fit_chamberlain_system(
     rewards_by_group: Sequence[Sequence[float]],
     z_by_group: Sequence[np.ndarray],
-    ridge_alpha: float = 1.0,
+    ridge_alpha: float | str = 1.0,
     *,
     non_negative: bool = False,
-) -> tuple[np.ndarray, int, float]:
+) -> tuple[np.ndarray, int, float, float]:
     """Pooled within-prompt fixed-effects ridge (unconstrained or exact NNLS-ridge ``beta >= 0``)."""
     z_tilde_parts: list[np.ndarray] = []
     r_tilde_parts: list[np.ndarray] = []
@@ -166,50 +209,48 @@ def _fit_chamberlain_system(
         within_dof += g - 1
 
     n_feat = len(_CONFOUNDER_NAMES)
+    fallback_alpha = 1.0 if ridge_alpha == "auto" else float(ridge_alpha)
     if not z_tilde_parts or within_dof <= n_feat:
-        return np.zeros(n_feat, dtype=np.float64), within_dof, 0.0
+        return np.zeros(n_feat, dtype=np.float64), within_dof, 0.0, fallback_alpha
 
     z_all = np.vstack(z_tilde_parts)
     r_all = np.concatenate(r_tilde_parts)
     r_var = float(np.dot(r_all, r_all))
     if r_var <= 1e-12:
-        return np.zeros(n_feat, dtype=np.float64), within_dof, 0.0
+        return np.zeros(n_feat, dtype=np.float64), within_dof, 0.0, fallback_alpha
 
+    if ridge_alpha == "auto":
+        alpha_val, _ = select_ridge_alpha_loo_press(z_all, r_all)
+    else:
+        alpha_val = float(ridge_alpha)
     gram = z_all.T @ z_all
-    gram[np.arange(n_feat), np.arange(n_feat)] += float(ridge_alpha)
+    gram[np.arange(n_feat), np.arange(n_feat)] += alpha_val
     rhs = z_all.T @ r_all
     beta = _solve_nnls_ridge(gram, rhs) if non_negative else np.linalg.solve(gram, rhs)
     resid = r_all - (z_all @ beta)
     var_removed = max(0.0, 1.0 - float(np.dot(resid, resid)) / r_var)
-    return beta, within_dof, var_removed
+    return beta, within_dof, var_removed, alpha_val
 
 
 def fit_chamberlain_confounder_weights(
     rewards_by_group: Sequence[Sequence[float]],
     z_by_group: Sequence[np.ndarray],
-    ridge_alpha: float = 1.0,
+    ridge_alpha: float | str = 1.0,
 ) -> tuple[np.ndarray, int, float]:
     """Pooled within-prompt fixed-effects ridge ``(Z_tilde^T Z_tilde + alpha I)^-1 Z_tilde^T r_tilde``."""
-    return _fit_chamberlain_system(rewards_by_group, z_by_group, ridge_alpha=ridge_alpha, non_negative=False)
+    beta, dof, vr, _ = _fit_chamberlain_system(
+        rewards_by_group, z_by_group, ridge_alpha=ridge_alpha, non_negative=False
+    )
+    return beta, dof, vr
 
 
-def debias_group_rewards(
+def _apply_chamberlain_residuals(
     rewards_by_group: Sequence[Sequence[float]],
     z_by_group: Sequence[np.ndarray],
-    *,
-    ridge_alpha: float = 1.0,
-    outcome_dominant: bool = True,
-) -> tuple[list[list[float]], np.ndarray, int, float, float | None]:
-    """Remove pooled within-prompt confounder bias while enforcing strict outcome dominance when tiered."""
-    tier_gap = _detect_outcome_tier_gap(rewards_by_group) if outcome_dominant else None
-    bound = (_OUTCOME_DOMINANCE_FRACTION * tier_gap) if tier_gap is not None else None
-    # On discrete/tiered verifiable RLVR, truncation & overthinking make failing rollouts longer (negative unconstrained
-    # beta). Exact NNLS-ridge (beta >= 0) prevents both verbosity-reward inversion and collinear variance explosion.
-    use_nnls = outcome_dominant and tier_gap is not None
-    effective_beta, within_dof, effective_var_removed = _fit_chamberlain_system(
-        rewards_by_group, z_by_group, ridge_alpha=ridge_alpha, non_negative=use_nnls
-    )
-
+    effective_beta: np.ndarray,
+    bound: float | None,
+) -> list[list[float]]:
+    """Subtract bounded within-prompt confounder residuals ``-(Z_tilde @ effective_beta)`` from each group."""
     cleaned: list[list[float]] = []
     for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
         r_arr = np.asarray(rewards, dtype=np.float64)
@@ -219,10 +260,26 @@ def debias_group_rewards(
         z_tilde = z_mat - np.mean(z_mat, axis=0, keepdims=True)
         delta = -(z_tilde @ effective_beta)
         if bound is not None and bound > 0.0:
-            # Smoothly bound per-completion adjustment strictly inside (-0.25*gap, +0.25*gap) so a higher-tier
-            # (passing) rollout can never fall below a lower-tier (failing) rollout.
             delta = bound * np.tanh(delta / bound)
         cleaned.append((r_arr + delta).tolist())
+    return cleaned
+
+
+def debias_group_rewards(
+    rewards_by_group: Sequence[Sequence[float]],
+    z_by_group: Sequence[np.ndarray],
+    *,
+    ridge_alpha: float | str = 1.0,
+    outcome_dominant: bool = True,
+) -> tuple[list[list[float]], np.ndarray, int, float, float | None]:
+    """Remove pooled within-prompt confounder bias while enforcing strict outcome dominance when tiered."""
+    tier_gap = _detect_outcome_tier_gap(rewards_by_group) if outcome_dominant else None
+    bound = (_OUTCOME_DOMINANCE_FRACTION * tier_gap) if tier_gap is not None else None
+    use_nnls = outcome_dominant and tier_gap is not None
+    effective_beta, within_dof, effective_var_removed, _ = _fit_chamberlain_system(
+        rewards_by_group, z_by_group, ridge_alpha=ridge_alpha, non_negative=use_nnls
+    )
+    cleaned = _apply_chamberlain_residuals(rewards_by_group, z_by_group, effective_beta, bound)
     return cleaned, effective_beta, within_dof, effective_var_removed, tier_gap
 
 
@@ -336,19 +393,16 @@ def apply_teacher_tiebreak(
     return out
 
 
-def compute_empirical_bayes_group_advantages(
-    rewards_by_group: Sequence[Sequence[float]],
+def _compute_eb_subset(
+    group_arrays: list[np.ndarray],
+    ref_groups: Sequence[Sequence[float]],
+    multi_idx: list[int],
     *,
-    best_completion_emphasis: float | str = 0.0,
-    prior_strength: float = 0.0,
-    raw_rewards_by_group: Sequence[Sequence[float]] | None = None,
-) -> tuple[list[list[float]], float, str]:
-    """Positive-part James-Stein or Beta-Binomial empirical-Bayes shrinkage of group baselines across a split."""
-    group_arrays = [np.asarray(g, dtype=np.float64) for g in rewards_by_group]
-    multi_idx = [i for i, arr in enumerate(group_arrays) if arr.size >= 2]
-    if not multi_idx:
-        return [np.zeros_like(arr).tolist() for arr in group_arrays], 1.0, "none"
-
+    best_completion_emphasis: float | str,
+    prior_strength: float,
+    std_free: bool,
+) -> tuple[dict[int, list[float]], float, str]:
+    """Core James-Stein / Beta-Binomial empirical-Bayes computation over one stratum of multi-item groups."""
     means = np.asarray([float(np.mean(group_arrays[i])) for i in multi_idx], dtype=np.float64)
     variances = np.asarray([float(np.var(group_arrays[i], ddof=1)) for i in multi_idx], dtype=np.float64)
     sizes = np.asarray([float(group_arrays[i].size) for i in multi_idx], dtype=np.float64)
@@ -356,13 +410,10 @@ def compute_empirical_bayes_group_advantages(
     n_groups = means.size
     grand_mean = float(np.mean(means))
 
-    ref_groups = raw_rewards_by_group if raw_rewards_by_group is not None else rewards_by_group
     ref_vals = np.concatenate([np.asarray(ref_groups[i], dtype=np.float64) for i in multi_idx])
     is_unit_verifier = bool(np.min(ref_vals) >= -1e-6 and np.max(ref_vals) <= 1.0 + 1e-6)
 
     if prior_strength > 0.0 and is_unit_verifier and n_groups >= 2:
-        # Exact Beta-Binomial Law-of-Total-Variance method-of-moments concentration M = alpha + beta on raw [0, 1]
-        # verifier outcomes, floored by prior_strength so zero-variance binary groups keep calibrated shrinkage.
         raw_means = np.asarray([float(np.mean(ref_groups[i])) for i in multi_idx], dtype=np.float64)
         mu = float(np.clip(np.mean(raw_means), 1e-6, 1.0 - 1e-6))
         bernoulli_var = mu * (1.0 - mu)
@@ -398,15 +449,17 @@ def compute_empirical_bayes_group_advantages(
         pooled_std = math.sqrt(max(float(np.mean(variances)), 0.0))
 
     std_floor = max(0.5 * pooled_std, STD_EPS)
-
-    out: list[list[float]] = [np.zeros_like(arr).tolist() for arr in group_arrays]
+    mapped: dict[int, list[float]] = {}
     for pos, idx in enumerate(multi_idx):
         arr = group_arrays[idx]
         shrink_i = float(per_group_shrinkage[pos])
         baseline = grand_mean + shrink_i * (float(means[pos]) - grand_mean)
-        group_std = math.sqrt(max(float(variances[pos]), 0.0))
-        denom = max(group_std, std_floor) + STD_EPS
-        adv = (arr - baseline) / denom
+        if std_free:
+            adv = arr - baseline
+        else:
+            group_std = math.sqrt(max(float(variances[pos]), 0.0))
+            denom = max(group_std, std_floor) + STD_EPS
+            adv = (arr - baseline) / denom
         if best_completion_emphasis == "auto":
             pop_std = float(np.std(arr))
             factor = 3.0 + 2.0 * pop_std / (1.0 + pop_std)
@@ -414,7 +467,88 @@ def compute_empirical_bayes_group_advantages(
             factor = float(best_completion_emphasis)
         if factor > 1.0:
             adv[(arr == np.max(arr)) & (adv > 0.0)] *= factor
-        out[idx] = np.clip(adv, -10.0, 10.0).tolist()
+        mapped[idx] = np.clip(adv, -10.0, 10.0).tolist()
+    return mapped, mean_shrinkage, eb_mode
+
+
+def compute_empirical_bayes_group_advantages(
+    rewards_by_group: Sequence[Sequence[float]],
+    *,
+    best_completion_emphasis: float | str = 0.0,
+    prior_strength: float = 0.0,
+    raw_rewards_by_group: Sequence[Sequence[float]] | None = None,
+    domains_by_group: Sequence[str] | None = None,
+    std_free: bool = False,
+) -> tuple[list[list[float]], float, str]:
+    """Positive-part James-Stein or Beta-Binomial empirical-Bayes shrinkage of group baselines across a split.
+
+    When ``domains_by_group`` is given, shrinkage is fit strictly within each domain stratum (pooling singleton strata
+    with ``< 2`` multi-item groups into a shared fallback stratum) so hard STEM prompts are never shrunk toward easy
+    non-STEM pass rates. When ``std_free=True`` (Dr. GRPO / Tufa Labs Appendix A2), omits noisy ``1 / group_std``.
+    """
+    group_arrays = [np.asarray(g, dtype=np.float64) for g in rewards_by_group]
+    multi_idx = [i for i, arr in enumerate(group_arrays) if arr.size >= 2]
+    if not multi_idx:
+        return [np.zeros_like(arr).tolist() for arr in group_arrays], 1.0, "none"
+
+    ref_groups = raw_rewards_by_group if raw_rewards_by_group is not None else rewards_by_group
+    out: list[list[float]] = [np.zeros_like(arr).tolist() for arr in group_arrays]
+
+    if domains_by_group is None:
+        mapped, mean_shrinkage, eb_mode = _compute_eb_subset(
+            group_arrays,
+            ref_groups,
+            multi_idx,
+            best_completion_emphasis=best_completion_emphasis,
+            prior_strength=prior_strength,
+            std_free=std_free,
+        )
+        for idx, vals in mapped.items():
+            out[idx] = vals
+        return out, mean_shrinkage, eb_mode
+
+    if len(domains_by_group) != len(rewards_by_group):
+        raise ValueError(
+            f"domains_by_group has {len(domains_by_group)} entries but rewards has {len(rewards_by_group)} groups."
+        )
+    by_domain: dict[str, list[int]] = {}
+    for idx in multi_idx:
+        by_domain.setdefault(str(domains_by_group[idx]), []).append(idx)
+    strata: list[list[int]] = []
+    singleton_pool: list[int] = []
+    for dom in sorted(by_domain):
+        idxs = by_domain[dom]
+        if len(idxs) >= 2:
+            strata.append(idxs)
+        else:
+            singleton_pool.extend(idxs)
+    if len(singleton_pool) >= 2:
+        strata.append(singleton_pool)
+    elif singleton_pool:
+        if strata:
+            strata[0].extend(singleton_pool)
+        else:
+            strata.append(singleton_pool)
+
+    weighted_shrink = 0.0
+    total_count = 0
+    modes: set[str] = set()
+    for stratum in strata:
+        mapped, s_val, m_name = _compute_eb_subset(
+            group_arrays,
+            ref_groups,
+            stratum,
+            best_completion_emphasis=best_completion_emphasis,
+            prior_strength=prior_strength,
+            std_free=std_free,
+        )
+        for idx, vals in mapped.items():
+            out[idx] = vals
+        weighted_shrink += s_val * len(stratum)
+        total_count += len(stratum)
+        modes.add(m_name)
+    mean_shrinkage = weighted_shrink / max(total_count, 1)
+    eb_mode = next(iter(modes)) if len(modes) == 1 else "stratified_mixed"
     return out, mean_shrinkage, eb_mode
 
 
@@ -531,10 +665,12 @@ def score_offline_groups(
     advantage_method: str,
     best_completion_emphasis: float | str,
     confounder_debias: bool,
-    confounder_ridge_alpha: float,
+    confounder_ridge_alpha: float | str,
     confounder_outcome_dominant: bool,
     james_stein_baseline: bool,
     james_stein_prior_strength: float = 0.0,
+    james_stein_std_free: bool = False,
+    domains_by_group: Sequence[str] | None = None,
     teacher_scores_by_group: Sequence[Sequence[float]] | None = None,
     teacher_tiebreak_weight: float = 0.0,
     concise_pass_weight: float = 0.0,
@@ -558,15 +694,17 @@ def score_offline_groups(
     var_removed = 0.0
     raw_tier_gap = _detect_outcome_tier_gap(raw_rewards) if confounder_outcome_dominant else None
     tier_gap: float | None = None
+    selected_alpha: float | None = None
 
     if confounder_debias:
         z_by_group = extract_completion_confounders(completions_by_group)
-        working_rewards, betas, within_dof, var_removed, tier_gap = debias_group_rewards(
-            working_rewards,
-            z_by_group,
-            ridge_alpha=confounder_ridge_alpha,
-            outcome_dominant=confounder_outcome_dominant,
+        tier_gap = raw_tier_gap
+        bound = (_OUTCOME_DOMINANCE_FRACTION * tier_gap) if tier_gap is not None else None
+        use_nnls = confounder_outcome_dominant and tier_gap is not None
+        betas, within_dof, var_removed, selected_alpha = _fit_chamberlain_system(
+            working_rewards, z_by_group, ridge_alpha=confounder_ridge_alpha, non_negative=use_nnls
         )
+        working_rewards = _apply_chamberlain_residuals(working_rewards, z_by_group, betas, bound)
 
     teacher_applied = False
     if teacher_tiebreak_weight > 0.0:
@@ -608,6 +746,8 @@ def score_offline_groups(
             best_completion_emphasis=best_completion_emphasis,
             prior_strength=james_stein_prior_strength,
             raw_rewards_by_group=raw_rewards,
+            domains_by_group=domains_by_group,
+            std_free=james_stein_std_free,
         )
     else:
         advantages = [compute_group_advantages(g, advantage_method, best_completion_emphasis) for g in working_rewards]
@@ -630,5 +770,8 @@ def score_offline_groups(
         teacher_tiebreak_applied=teacher_applied,
         concise_pass_applied=concise_applied,
         token_balance_neg_scale=neg_scale,
+        selected_ridge_alpha=selected_alpha,
+        domain_stratified_eb=bool(james_stein_baseline and domains_by_group is not None),
+        std_free_eb=bool(james_stein_baseline and james_stein_std_free),
     )
     return advantages, diagnostics

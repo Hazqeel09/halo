@@ -277,30 +277,40 @@ def tokenize_offline_splits(
                 if teacher_tiebreak_weight > 0.0 and "teacher_scores" in dataset.column_names
                 else None
             )
+            raw_domains = dataset["domain"] if "domain" in dataset.column_names else None
             if args.drop_degenerate_groups:
                 kept_indices = [i for i, rews in enumerate(raw_rewards) if len(rews) >= 2 and max(rews) != min(rews)]
                 active_comps = [raw_completions[i] for i in kept_indices]
                 active_rews = [raw_rewards[i] for i in kept_indices]
                 active_teacher = [raw_teacher[i] for i in kept_indices] if raw_teacher is not None else None
+                active_domains = [str(raw_domains[i]) for i in kept_indices] if raw_domains is not None else None
             else:
                 kept_indices = list(range(num_groups_in))
                 active_comps = raw_completions
                 active_rews = raw_rewards
                 active_teacher = raw_teacher
+                active_domains = [str(d) for d in raw_domains] if raw_domains is not None else None
             advantages_by_group: list[list[float]] = [[] for _ in range(num_groups_in)]
             if kept_indices:
                 # Defer token-mass balancing until post-tokenization so we conserve EXACT post-truncation supervised
                 # token mass rather than an approximate pre-tokenization character length proxy.
+                ridge_arg: float | str = (
+                    "auto"
+                    if getattr(args, "confounder_auto_ridge", False)
+                    else getattr(args, "confounder_ridge_alpha", 1.0)
+                )
                 scored, diag = score_offline_groups(
                     active_comps,
                     active_rews,
                     advantage_method=args.advantage_method,
                     best_completion_emphasis=args.best_completion_emphasis,
                     confounder_debias=getattr(args, "confounder_debias", False),
-                    confounder_ridge_alpha=getattr(args, "confounder_ridge_alpha", 1.0),
+                    confounder_ridge_alpha=ridge_arg,
                     confounder_outcome_dominant=getattr(args, "confounder_outcome_dominant", True),
                     james_stein_baseline=getattr(args, "james_stein_baseline", False),
                     james_stein_prior_strength=float(getattr(args, "james_stein_prior_strength", 0.0)),
+                    james_stein_std_free=bool(getattr(args, "james_stein_std_free", False)),
+                    domains_by_group=active_domains,
                     teacher_scores_by_group=active_teacher,
                     teacher_tiebreak_weight=teacher_tiebreak_weight,
                     concise_pass_weight=concise_pass_weight,
