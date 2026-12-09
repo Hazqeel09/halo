@@ -90,9 +90,10 @@ def extract_completion_confounders(completions_by_group: Sequence[Sequence[Any]]
         raw_groups.append(rows)
     if not raw_groups:
         return []
-    stacked = np.vstack([g for g in raw_groups if g.shape[0] > 0])
-    if stacked.shape[0] == 0:
+    non_empty = [g for g in raw_groups if g.shape[0] > 0]
+    if not non_empty:
         return raw_groups
+    stacked = np.vstack(non_empty)
     mean = np.mean(stacked, axis=0)
     std = np.std(stacked, axis=0)
     safe_std = np.where(std > 1e-12, std, 1.0)

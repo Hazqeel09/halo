@@ -7,6 +7,7 @@ GRAPA e-values, exact two-sided McNemar tests, and 10,000-resample paired bootst
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -25,7 +26,13 @@ def e_bh_discoveries(e_values: Mapping[str, float], *, alpha: float = 0.05) -> d
         raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
     if not e_values:
         return {"alpha": alpha, "n_tests": 0, "discoveries": [], "thresholds": {}}
-    ordered = sorted(((k, float(v)) for k, v in e_values.items()), key=lambda kv: kv[1], reverse=True)
+    validated: list[tuple[str, float]] = []
+    for k, v in e_values.items():
+        fv = float(v)
+        if not math.isfinite(fv) or fv < 0.0:
+            raise ValueError(f"e-value for {k!r} must be finite and >= 0, got {v}")
+        validated.append((k, fv))
+    ordered = sorted(validated, key=lambda kv: kv[1], reverse=True)
     m = len(ordered)
     k_star = 0
     thresholds: dict[str, float] = {}
@@ -50,6 +57,8 @@ class HoldoutGuard:
     def __init__(self, ledger_path: str | Path, *, max_sealed_queries: int = 4, alpha: float = 0.05) -> None:
         if max_sealed_queries < 1:
             raise ValueError(f"max_sealed_queries must be >= 1, got {max_sealed_queries}")
+        if not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+            raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
         self.ledger_path = Path(ledger_path)
         self.max_sealed_queries = int(max_sealed_queries)
         self.alpha = float(alpha)

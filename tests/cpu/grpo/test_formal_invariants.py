@@ -516,5 +516,41 @@ def test_invariant_10_rlvr_truncation_never_rewards_bloat_and_concise_pass_domin
         OfflineGRPOConfig(output_dir="/tmp/t", concise_pass_weight=0.25)
 
 
+def test_invariant_11_empty_groups_and_holdout_guard_edge_cases(tmp_path):
+    """Property I11: empty completion groups never crash confounder stacking, and HoldoutGuard / e-BH reject invalid
+    alpha, NaN, and negative e-values cleanly."""
+    # Empty completion groups inside non-empty batch must not raise np.vstack([]) ValueError
+    z_empty = extract_completion_confounders([[], []])
+    assert len(z_empty) == 2
+    assert all(z.shape == (0, 4) for z in z_empty)
+    advs_empty, diag_empty = score_offline_groups(
+        [[], []],
+        [[], []],
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=1.0,
+        concise_pass_weight=0.15,
+        token_balance_neg_ratio=0.65,
+    )
+    assert advs_empty == [[], []]
+    assert diag_empty.n_completions == 0
+
+    # HoldoutGuard and e_bh_discoveries must reject invalid alpha, NaN, Inf, and negative e-values fail-fast
+    with pytest.raises(ValueError, match="alpha"):
+        HoldoutGuard(tmp_path / "bad.jsonl", max_sealed_queries=4, alpha=0.0)
+    with pytest.raises(ValueError, match="alpha"):
+        HoldoutGuard(tmp_path / "bad.jsonl", max_sealed_queries=4, alpha=1.2)
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        e_bh_discoveries({"math": float("nan"), "code": 5.0}, alpha=0.05)
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        e_bh_discoveries({"math": -1.0, "code": 5.0}, alpha=0.05)
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        e_bh_discoveries({"math": float("inf")}, alpha=0.05)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

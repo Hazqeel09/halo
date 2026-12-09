@@ -351,7 +351,7 @@ def tokenize_offline_splits(
                     pos_mass += max(1.0, float(len(c_ids))) * inv_g * adv_val
                 else:
                     eff_len = sum(1 for tid in c_ids if tid not in stop_ids) if exclude_neg_stop else len(c_ids)
-                    neg_mass += max(1.0, float(eff_len)) * inv_g * (-adv_val)
+                    neg_mass += (float(eff_len) if exclude_neg_stop else max(1.0, float(eff_len))) * inv_g * (-adv_val)
             if neg_mass > token_balance_neg_ratio * pos_mass and neg_mass > 1e-12:
                 neg_scale = 0.0 if pos_mass <= 1e-12 else float((token_balance_neg_ratio * pos_mass) / neg_mass)
                 balanced_adv = [a * neg_scale if a < 0.0 else a for a in adv_col]
