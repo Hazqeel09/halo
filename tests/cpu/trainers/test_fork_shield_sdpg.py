@@ -564,5 +564,40 @@ def test_conformal_martingale_governor_stationary_vs_collapse_and_microbatch_inv
     assert gov_nan.damping == pytest.approx(1.0)
 
 
+def test_unused_wrong_row_loss_is_skipped_when_positive_only_or_unweighted():
+    """Regression guard: neither online SDPG (opd_positive_advantage_only=True) nor offline self-distillation
+    (confidence_weights=None) computes wasted full-vocab alt_loss_fn when wrong-row routing is inactive."""
+    called = False
+
+    def _forbidden_wrong_loss(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("wrong_loss must not be invoked when wrong-row routing is inactive")
+
+    # 1. Offline self-distillation with confidence_weights=None (both full-logits and chunked)
+    batch = _self_distill_batch(confidence_weights=None)
+    for chunked in (False, True):
+        trainer = _self_distill_trainer(_student(peft=False), quantile=0.65, floor=0.0, wrong_loss="forward_kl")
+        trainer.sdpg_wrong_loss_fn = _forbidden_wrong_loss
+        _run_self_distill_step(trainer, batch, chunked=chunked)
+    assert not called
+
+    # 2. Online SDPG with opd_positive_advantage_only=True (both full-logits and chunked)
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG, attn_implementation="eager")).train()
+    inputs = _online_sdpg_inputs()
+    for chunked in (False, True):
+        trainer, _ = _online_sdpg_trainer(model, chunked=chunked, batch_size=3, positive_only=True, quantile=0.5)
+        trainer.sdpg = SDPGArguments(
+            sdpg_beta_base=0.5,
+            sdpg_temperature=1.2,
+            sdpg_fork_shield_quantile=0.5,
+            sdpg_fork_wrong_loss="forward_kl",
+        )
+        trainer.sdpg_wrong_loss_fn = _forbidden_wrong_loss
+        trainer._compute_loss(model, dict(inputs))
+    assert not called
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

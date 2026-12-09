@@ -11,17 +11,19 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from halo.configs.grpo_offline import OfflineGRPOConfig
+from halo.trainers.distillation.divergences import fork_shield_weights
 from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
 from halo.trainers.grpo.objective.confounder_advantages import (
     apply_concise_pass_preference,
     apply_token_mass_balance,
+    balance_tokenized_advantages,
     compute_empirical_bayes_group_advantages,
     debias_group_rewards,
     extract_completion_confounders,
     fit_chamberlain_confounder_weights,
     score_offline_groups,
 )
-from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights
+from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights, pg_token_weights
 from scripts.ft_meta.audit_contamination import ContaminationAuditor, normalize_for_audit
 from scripts.ft_meta.build_v4_effort_rft_dataset import make_glimmer_row, split_think_trace, strip_markdown_noise
 from scripts.ft_meta.crawl_frontier_science import (
@@ -30,7 +32,11 @@ from scripts.ft_meta.crawl_frontier_science import (
     strip_project_euler_html,
 )
 from scripts.ft_meta.eval_glimmer_suite import certify_paired, extract_boxed, math_equal
-from scripts.ft_meta.fisher_epistasis_merge import fisher_pareto_merge_lora, walsh_hadamard_epistasis
+from scripts.ft_meta.fisher_epistasis_merge import (
+    _svd_compress_low_rank_sum,
+    fisher_pareto_merge_lora,
+    walsh_hadamard_epistasis,
+)
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
 
 
@@ -578,6 +584,367 @@ def test_invariant_11_empty_groups_and_holdout_guard_edge_cases(tmp_path):
     )
     assert normalize_for_audit(v6_code) == "def foo(x): return x + 1"
     assert extract_boxed("Therefore the final answer is 3.14159.") == "3.14159"
+
+
+def _scalar_reference_fork_shield(
+    h_stu: torch.Tensor,
+    h_tea: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    quantile: float,
+    min_drop: float = 0.0,
+    floor: float = 0.0,
+    row_apply_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    active = mask.to(torch.bool)
+    weights = active.to(torch.float32)
+    shielded = torch.zeros_like(active)
+    hs = h_stu.detach().float()
+    ht = h_tea.detach().float()
+    eligible = (
+        torch.ones(active.size(0), dtype=torch.bool, device=active.device)
+        if row_apply_mask is None
+        else row_apply_mask.to(dtype=torch.bool, device=active.device)
+    )
+    for row in range(active.size(0)):
+        if not bool(eligible[row]):
+            continue
+        row_active = active[row]
+        count = int(row_active.sum())
+        if count < 2:
+            continue
+        row_h = hs[row, row_active]
+        thr = torch.quantile(row_h, quantile)
+        is_high = row_active & ((hs[row] > thr) if thr <= row_h.min() else (hs[row] >= thr))
+        is_col = is_high & ((hs[row] - ht[row]) > min_drop)
+        if int(is_col.sum()) >= count and floor == 0.0:
+            min_idx = row_active.nonzero(as_tuple=False).squeeze(-1)[row_h.argmin()]
+            is_col[min_idx] = False
+        shielded[row] = is_col
+        weights[row] = torch.where(is_col, torch.full_like(weights[row], float(floor)), weights[row])
+    act_c = active.sum(dtype=torch.float32)
+    sh_c = shielded.sum(dtype=torch.float32)
+    ex_m = active & ~shielded
+    ex_c = ex_m.sum(dtype=torch.float32)
+    zero = act_c.new_tensor(0.0)
+    return weights, {
+        "opd_fork_shield_frac": sh_c / act_c.clamp(min=1.0),
+        "opd_fork_h_stu": hs[shielded].mean() if int(sh_c) > 0 else zero,
+        "opd_fork_h_tea": ht[shielded].mean() if int(sh_c) > 0 else zero,
+        "opd_exec_h_stu": hs[ex_m].mean() if int(ex_c) > 0 else zero,
+    }
+
+
+def test_invariant_12_exact_nnls_ridge_kkt_optimality_and_multitier_dominance():
+    """Property I12 (regression for collinear post-hoc clamp variance explosion): exact NNLS-ridge guarantees beta >= 0,
+    zero KKT violation, non-increasing residual variance, strict objective dominance over post-hoc max(beta, 0), and
+    zero pass/fail ordering inversions across 2..8 discrete and bimodal reward tiers."""
+    rng = np.random.default_rng(2026)
+    # 1. Explicit collinear counterexample where post-hoc max(beta, 0) explodes residual variance (> 1.0x r_var)
+    z_col, r_col = [], []
+    for _ in range(50):
+        z0 = rng.normal(0.0, 1.0, size=4)
+        z3 = 0.96 * z0 + rng.normal(0.0, 0.28, size=4)
+        z_mat = np.column_stack([z0, rng.normal(0.0, 1.0, size=4), rng.normal(0.0, 1.0, size=4), z3])
+        r = (-0.6 * z0 + 0.35 * z3 + rng.normal(0.0, 0.05, size=4) > 0.0).astype(float)
+        z_col.append(z_mat)
+        r_col.append(r.tolist())
+    raw_b, _, _ = fit_chamberlain_confounder_weights(r_col, z_col, ridge_alpha=0.5)
+    _, nnls_b, _, nnls_vr, _ = debias_group_rewards(r_col, z_col, ridge_alpha=0.5, outcome_dominant=True)
+    zt = np.vstack([z - z.mean(axis=0, keepdims=True) for z in z_col])
+    rt = np.concatenate([np.asarray(r) - np.mean(r) for r in r_col])
+    r_var = float(np.dot(rt, rt))
+    gram = zt.T @ zt + 0.5 * np.eye(4)
+    rhs = zt.T @ rt
+    posthoc_b = np.maximum(raw_b, 0.0)
+    posthoc_obj = 0.5 * float(np.dot(rt - zt @ posthoc_b, rt - zt @ posthoc_b)) + 0.25 * float(
+        np.dot(posthoc_b, posthoc_b)
+    )
+    nnls_obj = 0.5 * float(np.dot(rt - zt @ nnls_b, rt - zt @ nnls_b)) + 0.25 * float(np.dot(nnls_b, nnls_b))
+    assert np.all(nnls_b >= -1e-12)
+    assert nnls_obj <= posthoc_obj + 1e-12
+    assert float(np.dot(rt - zt @ nnls_b, rt - zt @ nnls_b)) <= r_var + 1e-12
+    assert nnls_vr >= 0.0
+    grad = gram @ nnls_b - rhs
+    for j in range(4):
+        if nnls_b[j] > 1e-10:
+            assert abs(grad[j]) < 1e-9
+        else:
+            assert grad[j] >= -1e-9
+
+    # 2. Multi-tier outcome dominance across 100 random 2..8-tier splits under full EB-CGRPO + teacher + concise
+    for _trial in range(100):
+        n_tiers = int(rng.choice([2, 3, 4, 5, 8]))
+        tiers = np.linspace(0.0, float(rng.choice([1.0, 5.0, 50.0])), n_tiers)
+        n_g = int(rng.integers(5, 14))
+        comps, rews, tscores = [], [], []
+        for _ in range(n_g):
+            g = int(rng.integers(2, 7))
+            r_g = rng.choice(tiers, size=g).tolist()
+            c_g = [("tok " * int(rng.integers(1, 300))) for _ in range(g)]
+            t_g = rng.normal(0.0, 15.0, size=g).tolist()
+            comps.append(c_g)
+            rews.append(r_g)
+            tscores.append(t_g)
+        w_t = float(rng.uniform(0.0, 0.10))
+        w_c = float(rng.uniform(0.0, 0.20 - w_t))
+        advs, _ = score_offline_groups(
+            comps,
+            rews,
+            advantage_method="z_norm",
+            best_completion_emphasis=float(rng.choice([0.0, 2.0])),
+            confounder_debias=True,
+            confounder_ridge_alpha=1.0,
+            confounder_outcome_dominant=True,
+            james_stein_baseline=True,
+            james_stein_prior_strength=float(rng.choice([0.0, 0.5, 2.0])),
+            teacher_scores_by_group=tscores if w_t > 0 else None,
+            teacher_tiebreak_weight=w_t,
+            concise_pass_weight=w_c,
+            token_balance_neg_ratio=float(rng.choice([0.0, 0.65, 1.0])),
+        )
+        for r_g, a_g in zip(rews, advs, strict=True):
+            for i in range(len(r_g)):
+                for j in range(len(r_g)):
+                    if r_g[i] > r_g[j] + 1e-9:
+                        assert a_g[i] > a_g[j]
+
+
+def test_invariant_13_post_tokenization_balance_and_pg_token_weights_conservation():
+    """Property I13 (regression for group_rows grpo/empty/stop-only bugs & negative_exclude_eos x fork_entropy
+    mean-1 violation): post-tokenization balance obeys exact conservation across dapo/dr_grpo/grpo, and
+    pg_token_weights excludes negative stops BEFORE mean-1 fork normalization so row weight sums equal eff_len."""
+    rng = np.random.default_rng(314)
+    stop_set = frozenset({2, 3})
+    for loss_type in ("dapo", "dr_grpo", "grpo"):
+        for use_stop in (False, True):
+            stops = stop_set if use_stop else frozenset()
+            for _trial in range(30):
+                n_rows = int(rng.integers(3, 18))
+                advs = rng.normal(loc=-0.3, scale=1.2, size=n_rows).tolist()
+                g_sizes = rng.integers(1, 9, size=n_rows).tolist()
+                c_ids = []
+                for idx in range(n_rows):
+                    if idx == 0:
+                        c_ids.append([])  # Empty completion -> 0 mass
+                    elif idx == 1:
+                        c_ids.append([2, 3])  # Stop-only completion -> 0 negative mass when stop excluded
+                    else:
+                        ln = int(rng.integers(2, 24))
+                        c_ids.append(rng.integers(4, 50, size=ln).tolist() + [3, 2])
+                ratio = float(rng.uniform(0.2, 1.2))
+                bal, sc, pos_m, neg_m = balance_tokenized_advantages(
+                    advs, c_ids, g_sizes, max_neg_ratio=ratio, loss_type=loss_type, stop_ids=stops
+                )
+                assert 0.0 <= sc <= 1.0 + 1e-12
+                _, _, pos_after, neg_after = balance_tokenized_advantages(
+                    bal, c_ids, g_sizes, max_neg_ratio=ratio, loss_type=loss_type, stop_ids=stops
+                )
+                assert pos_after == pytest.approx(pos_m, rel=1e-12, abs=1e-12)
+                assert neg_after <= ratio * pos_after + 1e-7
+                for a0, a1 in zip(advs, bal, strict=True):
+                    if a0 > 0.0:
+                        assert a1 == pytest.approx(a0, rel=1e-12)
+                    elif a0 < 0.0:
+                        assert a1 == pytest.approx(a0 * sc, rel=1e-12)
+
+    # Zero-length negative row in apply_token_mass_balance contributes 0 mass (and negative length is rejected)
+    bal_z, sc_z = apply_token_mass_balance(
+        [[1.0, -50.0]], [["ok", ""]], max_neg_ratio=0.5, lengths_by_group=[[4.0, 0.0]]
+    )
+    assert sc_z == pytest.approx(1.0)
+    assert bal_z == [[1.0, -50.0]]
+    with pytest.raises(ValueError, match="lengths_by_group"):
+        apply_token_mass_balance([[1.0, -1.0]], [["a", "b"]], max_neg_ratio=0.5, lengths_by_group=[[4.0, -1.0]])
+
+    # Exact row-mean-1 & eff_len sum conservation for pg_token_weights with negative_exclude_eos + fork_entropy
+    torch.manual_seed(77)
+    stop_t = torch.tensor([2, 3], dtype=torch.long)
+    for _trial in range(60):
+        bsz, seq = int(torch.randint(2, 8, (1,)).item()), int(torch.randint(4, 24, (1,)).item())
+        ids = torch.randint(4, 40, (bsz, seq))
+        ids[:, -1] = 2  # EOS at end
+        ids[0, -2] = 3  # </think> / <|eom|>
+        mask = torch.ones(bsz, seq, dtype=torch.long)
+        mask[-1, :] = 0  # 0-active-token row -> must never emit NaN
+        adv = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(bsz)])
+        ent = torch.randn(bsz, seq)
+        ent[:, -1] = 100.0  # Adversarial high-entropy EOS trying to steal the fork slot on negative rows!
+        w = pg_token_weights(ids, mask, adv, ent, fork_entropy_quantile=0.75, fork_entropy_boost=2.0, stop_ids=stop_t)
+        assert w is not None and torch.isfinite(w).all()
+        neg_stop = (adv < 0).unsqueeze(1) & torch.isin(ids, stop_t)
+        eff = mask.bool() & ~neg_stop
+        assert (w[neg_stop] == 0.0).all()
+        assert (w[~mask.bool()] == 0.0).all()
+        for b in range(bsz):
+            n_eff = int(eff[b].sum())
+            if n_eff > 0:
+                assert w[b, eff[b]].mean().item() == pytest.approx(1.0, abs=1e-5)
+                assert w[b].sum().item() == pytest.approx(float(n_eff), abs=1e-4)
+            if adv[b] > 0 and mask[b, -1] == 1:
+                assert w[b, -1].item() > 0.0  # Positive stop tokens stay protected!
+
+
+def test_invariant_14_conformal_martingale_ville_validity_and_vectorized_fork_shield_parity():
+    """Property I14 (regression for LOO warmup supermartingale violation & fork_shield host-sync loop):
+    strictly post-warmup mid-rank ConformalMartingaleGovernor satisfies Ville's inequality across continuous,
+    heavy-tail, constant, and discrete-tie nulls while retaining collapse power; vectorized fork_shield_weights
+    matches scalar reference across 80 adversarial batches with zero NaN on inactive Inf."""
+    rng = np.random.default_rng(12345)
+    alpha = 0.05
+    for dist_kind in ("normal", "heavy_tail", "discrete_ties"):
+        n_mc = 400
+        exceed = 0
+        final_ms = []
+        for _ in range(n_mc):
+            gov = ConformalMartingaleGovernor(alpha=alpha, warmup_steps=2)
+            for t in range(45):
+                if dist_kind == "normal":
+                    x = float(rng.normal(0.5, 0.1))
+                elif dist_kind == "heavy_tail":
+                    x = float(rng.standard_cauchy())
+                else:
+                    x = float(rng.choice([0.0, 1.0], p=[0.85, 0.15]))
+                gov.observe(t, x)
+            gov.flush()
+            final_ms.append(math.exp(min(gov.log_m, 50.0)))
+            if gov.log_max_m >= gov.log_threshold:
+                exceed += 1
+        assert exceed / float(n_mc) <= 0.075, f"{dist_kind}: Type-I rate {exceed / n_mc:.4f} exceeded Ville bound"
+        assert float(np.mean(final_ms)) <= 1.20, (
+            f"{dist_kind}: E[M_T]={np.mean(final_ms):.3f} violated supermartingale"
+        )
+
+    # Constant stationary series MUST hold exact log_m == 0.0 and damping == 1.0 forever
+    gov_const = ConformalMartingaleGovernor(alpha=0.05, warmup_steps=3)
+    for t in range(40):
+        gov_const.observe(t, 0.75)
+    gov_const.flush()
+    assert gov_const.log_m == pytest.approx(0.0, abs=1e-12)
+    assert gov_const.damping == pytest.approx(1.0, abs=1e-12)
+
+    # Vectorized zero-host-sync fork_shield_weights parity across 80 random edge-case batches
+    torch.manual_seed(321)
+    for trial in range(80):
+        b = int(torch.randint(1, 8, (1,)).item())
+        t = int(torch.randint(1, 32, (1,)).item())
+        hs = torch.randn(b, t) * (5.0 if trial % 5 == 0 else 1.0)
+        ht = hs - torch.randn(b, t) * 1.5
+        if trial % 4 == 0:
+            hs[0] = 2.0
+        if trial % 6 == 0:
+            hs = hs.round()
+        m = torch.zeros(b, t, dtype=torch.long)
+        for r_i in range(b):
+            n_a = 0 if (trial % 7 == 0 and r_i == 0) else int(torch.randint(1, t + 1, (1,)).item())
+            m[r_i, torch.randperm(t)[:n_a]] = 1
+        row_m = None if trial % 3 == 0 else (torch.rand(b) > 0.4)
+        q = float(torch.empty(1).uniform_(0.0, 0.95).item())
+        md = float(torch.empty(1).uniform_(-2.0, 1.0).item())
+        fl = 0.0 if trial % 2 == 0 else float(torch.empty(1).uniform_(0.05, 0.5).item())
+        w_vec, m_vec = fork_shield_weights(hs, ht, m, quantile=q, min_drop=md, floor=fl, row_apply_mask=row_m)
+        w_ref, m_ref = _scalar_reference_fork_shield(
+            hs, ht, m, quantile=q, min_drop=md, floor=fl, row_apply_mask=row_m
+        )
+        torch.testing.assert_close(w_vec, w_ref, rtol=1e-5, atol=1e-5)
+        for k in m_ref:
+            torch.testing.assert_close(m_vec[k], m_ref[k], rtol=1e-5, atol=1e-5)
+    # Inactive Inf positions must never poison metrics with 0 * inf = NaN
+    hs_inf = torch.tensor([[1.0, 2.0, float("inf")]])
+    ht_inf = torch.tensor([[0.1, 0.2, float("inf")]])
+    w_inf, m_inf = fork_shield_weights(
+        hs_inf, ht_inf, torch.tensor([[1, 1, 0]]), quantile=0.5, min_drop=0.0, floor=0.0
+    )
+    assert torch.isfinite(w_inf).all() and all(torch.isfinite(v).all() for v in m_inf.values())
+
+
+def test_invariant_15_fisher_merge_eckart_young_rslora_and_math_audit_hardening(tmp_path):
+    """Property I15 (regressions for Fisher validation/rslora/modules_to_save, math_equal monomial false positives &
+    scientific notation, certify_paired binary check, and short-item 5-gram contamination bypass)."""
+    # 1. Exact Eckart-Young Frobenius optimality of _svd_compress_low_rank_sum vs dense full-matrix SVD
+    torch.manual_seed(19)
+    for _ in range(25):
+        d_out, d_in = int(torch.randint(12, 28, (1,)).item()), int(torch.randint(12, 28, (1,)).item())
+        b1, a1 = torch.randn(d_out, 5), torch.randn(5, d_in)
+        b2, a2 = torch.randn(d_out, 5), torch.randn(5, d_in)
+        dense = 0.6 * (b1.double() @ a1.double()) + 0.4 * (b2.double() @ a2.double())
+        b_m, a_m, ret = _svd_compress_low_rank_sum([b1, b2], [a1, a2], [0.6, 0.4], target_rank=4)
+        u, s, vh = torch.linalg.svd(dense, full_matrices=False)
+        best_r4 = (u[:, :4] * s[:4]) @ vh[:4, :]
+        err_ours = float((dense - b_m.double() @ a_m.double()).norm().item())
+        err_opt = float((dense - best_r4).norm().item())
+        assert err_ours == pytest.approx(err_opt, rel=1e-4, abs=1e-5)
+        assert ret == pytest.approx(float((s[:4] ** 2).sum() / (s**2).sum()), rel=1e-6)
+
+    # 2. Mixed use_rslora + mixed ranks + modules_to_save weighted average + strict fail-loud validations
+    d_out, d_in = 12, 10
+    a1, b1 = torch.randn(4, d_in), torch.randn(d_out, 4)
+    a2, b2 = torch.randn(6, d_in), torch.randn(d_out, 6)
+    head1, head2 = torch.ones(4, 4) * 2.0, torch.ones(4, 4) * 6.0
+    p1, p2 = tmp_path / "rslora_1", tmp_path / "rslora_2"
+    p1.mkdir()
+    p2.mkdir()
+    (p1 / "adapter_config.json").write_text(
+        json.dumps({"r": 4, "lora_alpha": 8, "use_rslora": True}), encoding="utf-8"
+    )
+    (p2 / "adapter_config.json").write_text(
+        json.dumps({"r": 6, "lora_alpha": 12, "use_rslora": False}), encoding="utf-8"
+    )
+    save_file(
+        {"m.lora_A.weight": a1, "m.lora_B.weight": b1, "extra.weight": head1}, str(p1 / "adapter_model.safetensors")
+    )
+    save_file(
+        {"m.lora_A.weight": a2, "m.lora_B.weight": b2, "extra.weight": head2}, str(p2 / "adapter_model.safetensors")
+    )
+    out_mix = tmp_path / "merged_mix"
+    rep_mix = fisher_pareto_merge_lora([p1, p2], [0.75, 0.25], out_mix, target_rank=10)
+    assert rep_mix["mean_svd_energy_retained"] == pytest.approx(1.0, abs=1e-8)
+    assert rep_mix["used_fisher_weighting"] is False and rep_mix["n_fisher_weighted_modules"] == 0
+    st_mix = load_file(str(out_mix / "adapter_model.safetensors"))
+    out_scale = 8.0 / math.sqrt(10.0)
+    want_dw = 0.75 * (8.0 / math.sqrt(4.0)) * (b1 @ a1) + 0.25 * (12.0 / 6.0) * (b2 @ a2)
+    torch.testing.assert_close(
+        out_scale * (st_mix["m.lora_B.weight"] @ st_mix["m.lora_A.weight"]), want_dw, rtol=1e-4, atol=1e-4
+    )
+    torch.testing.assert_close(st_mix["extra.weight"], torch.ones(4, 4) * 3.0)
+
+    # Validation refusals: partial fisher_paths, target_rank <= 0, NaN Fisher, wrong Fisher shape, bad lora_alpha
+    f_good = tmp_path / "fg.safetensors"
+    f_nan = tmp_path / "fnan.safetensors"
+    f_badshape = tmp_path / "fbad.safetensors"
+    save_file({"m.lora_B.weight": torch.ones(d_out)}, str(f_good))
+    save_file({"m.lora_B.weight": torch.tensor([float("nan")] + [1.0] * (d_out - 1))}, str(f_nan))
+    save_file({"m.lora_B.weight": torch.ones(d_out + 3)}, str(f_badshape))
+    with pytest.raises(ValueError, match="every adapter or all None"):
+        fisher_pareto_merge_lora([p1, p2], [0.5, 0.5], tmp_path / "o1", fisher_paths=[f_good, None])
+    with pytest.raises(ValueError, match="target_rank"):
+        fisher_pareto_merge_lora([p1, p2], [0.5, 0.5], tmp_path / "o2", target_rank=0)
+    with pytest.raises(ValueError, match="Non-finite Fisher"):
+        fisher_pareto_merge_lora([p1, p2], [0.5, 0.5], tmp_path / "o3", fisher_paths=[f_good, f_nan])
+    with pytest.raises(ValueError, match="channel vector"):
+        fisher_pareto_merge_lora([p1, p2], [0.5, 0.5], tmp_path / "o4", fisher_paths=[f_good, f_badshape])
+
+    # 3. math_equal rejects algebraic monomial traps while keeping genuine SI units and scientific notation
+    for bad_pred, gold in (
+        ("2i", "2"),
+        ("42x", "42"),
+        ("3pi", "3"),
+        ("5e", "5"),
+        ("7n", "7"),
+        ("2s", "2"),
+        ("x = 2s", "2"),
+    ):
+        assert not math_equal(bad_pred, gold), f"math_equal falsely accepted {bad_pred!r} == {gold!r}"
+    assert math_equal("1e-5 + x", "0.00001 + x")
+    assert math_equal("x = 2 s", "2")
+    assert math_equal(r"9.8\,\text{m/s^2}", "9.8")
+    with pytest.raises(ValueError, match="binary 0/1"):
+        certify_paired([0, 2], [0, 1])
+
+    # 4. Short-item 5-gram containment catches paraphrased 7-word sealed items (no longer bypassed!)
+    aud_short = ContaminationAuditor([("MATH-500:test", "Find the smallest prime factor of 2025.")])
+    res_short = aud_short.check_text("Please find the smallest prime factor of 2025 today.", gram5_threshold=0.35)
+    assert res_short["contaminated"] is True and res_short["max_gram5_containment"] == pytest.approx(1.0)
 
 
 if __name__ == "__main__":

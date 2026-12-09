@@ -232,8 +232,13 @@ def fisher_pareto_merge_lora(
                     raise ValueError(f"Non-finite Fisher weight detected for {b_key}")
                 f_stack.append(ft.clamp(min=0.0))
             f_norm: list[torch.Tensor] = []
+            d_out = int(b_list[0].shape[0])
             for ft in f_stack:
                 fc = ft.mean(dim=-1) if ft.ndim == 2 else ft
+                if fc.ndim != 1 or int(fc.shape[0]) != d_out:
+                    raise ValueError(
+                        f"Fisher tensor for {b_key} must reduce to 1-D channel vector of length {d_out}, got {tuple(fc.shape)}"
+                    )
                 mean_fc = float(fc.mean().item())
                 normed = (fc / mean_fc) if mean_fc > 1e-18 else torch.ones_like(fc)
                 if fisher_floor > 0.0:

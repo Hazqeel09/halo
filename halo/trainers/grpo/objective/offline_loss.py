@@ -55,7 +55,8 @@ def fork_entropy_credit_weights(
     frac = (desc_pos - lo_idx.to(torch.float32)).unsqueeze(1)
     v_lo = sorted_desc.gather(1, lo_idx.unsqueeze(1))
     v_hi = sorted_desc.gather(1, hi_idx.unsqueeze(1))
-    thr = v_lo + frac * (v_hi - v_lo)  # [B, 1]
+    # Guard (-inf) - (-inf) = NaN on 0-active-token rows where lo_idx == hi_idx == 0.
+    thr = torch.where(lo_idx.unsqueeze(1) == hi_idx.unsqueeze(1), v_lo, v_lo + frac * (v_hi - v_lo))
     row_min = sorted_desc.gather(1, max_idx.unsqueeze(1))  # [B, 1], smallest active entropy in row
     use_strict = thr <= row_min
     is_fork = active & torch.where(use_strict, ent > thr, ent >= thr)
@@ -64,6 +65,33 @@ def fork_entropy_credit_weights(
     norm_w = torch.where(active, w_raw / mean_w.clamp(min=1e-9), torch.zeros_like(w_raw))
     has_two = (n_active >= 2).unsqueeze(1)
     return torch.where(has_two, norm_w, weights)
+
+
+@torch.no_grad()
+def pg_token_weights(
+    completion_ids: torch.Tensor,
+    completion_mask: torch.Tensor,
+    advantages: torch.Tensor,
+    entropies: torch.Tensor | None,
+    *,
+    fork_entropy_quantile: float = 0.0,
+    fork_entropy_boost: float = 1.0,
+    stop_ids: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Combined per-token PG weights: excludes negative-row stop tokens BEFORE mean-1 fork-entropy normalization so
+    active non-stop tokens preserve exact mean 1.0 and exact row sum equal to ``eff_len``."""
+    exclude_eos = stop_ids is not None and stop_ids.numel() > 0
+    if fork_entropy_quantile <= 0.0 and not exclude_eos:
+        return None
+    effective_mask = completion_mask.to(torch.bool)
+    if exclude_eos:
+        neg_stop = (advantages < 0).unsqueeze(1) & torch.isin(completion_ids, stop_ids)
+        effective_mask = effective_mask & ~neg_stop
+    if fork_entropy_quantile > 0.0 and entropies is not None:
+        return fork_entropy_credit_weights(
+            entropies, effective_mask, quantile=fork_entropy_quantile, boost=fork_entropy_boost
+        )
+    return effective_mask.to(torch.float32)
 
 
 def offline_token_objective(

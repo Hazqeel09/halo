@@ -64,10 +64,10 @@ from halo.trainers.grpo.objective.offline_loss import (
     LOSS_TYPES,
     PG_FORMULATIONS,
     clamp_negative_advantage_logps,
-    fork_entropy_credit_weights,
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
+    pg_token_weights,
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
@@ -526,26 +526,22 @@ class OfflineGRPOTrainer(
     ) -> torch.Tensor | None:
         quantile = float(getattr(self.args, "fork_entropy_quantile", 0.0))
         exclude_eos = bool(getattr(self.args, "negative_exclude_eos", False)) and bool(self._stop_token_ids)
-        if quantile <= 0.0 and not exclude_eos:
-            return None
-        if quantile > 0.0 and entropies is not None:
-            weights = fork_entropy_credit_weights(
-                entropies,
-                completion_mask,
-                quantile=quantile,
-                boost=float(getattr(self.args, "fork_entropy_boost", 1.0)),
-            )
-        else:
-            weights = completion_mask.to(torch.float32)
+        stop_ids = None
         if exclude_eos:
             if self._stop_ids_tensor is None or self._stop_ids_tensor.device != completion_ids.device:
                 self._stop_ids_tensor = torch.tensor(
                     sorted(self._stop_token_ids), dtype=completion_ids.dtype, device=completion_ids.device
                 )
-            is_stop = torch.isin(completion_ids, self._stop_ids_tensor)
-            neg_stop = (advantages < 0).unsqueeze(1) & is_stop
-            weights = torch.where(neg_stop, torch.zeros_like(weights), weights)
-        return weights
+            stop_ids = self._stop_ids_tensor
+        return pg_token_weights(
+            completion_ids,
+            completion_mask,
+            advantages,
+            entropies,
+            fork_entropy_quantile=quantile,
+            fork_entropy_boost=float(getattr(self.args, "fork_entropy_boost", 1.0)),
+            stop_ids=stop_ids,
+        )
 
     @property
     def _scores_full_logits(self) -> bool:

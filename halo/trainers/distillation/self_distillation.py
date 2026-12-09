@@ -361,7 +361,14 @@ class DistributedSelfDistillationTrainer(
                 )
 
         # The reference's tensors ride in a closure: as forward arguments FSDP2 would cast them to the student's dtype.
-        student_terms = functools.partial(self._projected_student_terms, model=model, reference=reference, reuse=reuse)
+        use_wrong_loss = confidence_weights is not None and self.sdpg.sdpg_fork_shield_quantile > 0.0
+        student_terms = functools.partial(
+            self._projected_student_terms,
+            model=model,
+            reference=reference,
+            reuse=reuse,
+            use_wrong_loss=use_wrong_loss,
+        )
         # Keyword arguments only: the wrapper's forward pre-hooks read the batch, the no-image refusal included.
         terms = self._redirect_hidden_state_forward(
             model,
@@ -389,15 +396,12 @@ class DistributedSelfDistillationTrainer(
             opd_per_token = per_token(terms[1])
             if self.sdpg.sdpg_fork_shield_quantile > 0.0:
                 row_apply = None if confidence_weights is None else (confidence_weights > 0)
-                wrong_fn = self._wrong_row_loss_fn()
-                if wrong_fn is not None:
+                wrong_fn = self._wrong_row_loss_fn() if use_wrong_loss else None
+                if wrong_fn is not None and row_apply is not None:
                     wrong_per_token = per_token(terms[2])
                     h_stu_tok = per_token(terms[3])
                     h_tea_tok = per_token(terms[4])
-                    if row_apply is not None:
-                        opd_per_token = torch.where(
-                            row_apply.to(torch.bool).unsqueeze(1), opd_per_token, wrong_per_token
-                        )
+                    opd_per_token = torch.where(row_apply.to(torch.bool).unsqueeze(1), opd_per_token, wrong_per_token)
                 else:
                     h_stu_tok = per_token(terms[2])
                     h_tea_tok = per_token(terms[3])
@@ -421,6 +425,7 @@ class DistributedSelfDistillationTrainer(
         model: torch.nn.Module,
         reference: ProjectedTarget | None,
         reuse: bool,
+        use_wrong_loss: bool = False,
         hard_labels: torch.Tensor,
         positions: torch.Tensor,
         teacher_inputs: dict | None,
@@ -452,7 +457,7 @@ class DistributedSelfDistillationTrainer(
                     head.project,
                     teacher_rows,
                     track_entropies=self.sdpg.sdpg_fork_shield_quantile > 0.0,
-                    alt_loss_fn=(self._wrong_row_loss_fn() if self.sdpg.sdpg_fork_shield_quantile > 0.0 else None),
+                    alt_loss_fn=(self._wrong_row_loss_fn() if use_wrong_loss else None),
                 )
             )
         if reference is not None:
@@ -571,7 +576,7 @@ class DistributedSelfDistillationTrainer(
             if row_apply_mask is not None
             else (None if sample_weights is None else (sample_weights > 0))
         )
-        if wrong_fn is not None:
+        if wrong_fn is not None and row_apply is not None:
             per_row, wrong_row, h_stu_row, h_tea_row = token_divergence_and_entropies(
                 loss_fn,
                 student_logits[:, :-1][student_mask],
@@ -580,9 +585,8 @@ class DistributedSelfDistillationTrainer(
                 alt_loss_fn=wrong_fn,
             )
             per_token = per_row.new_zeros(student_mask.shape).masked_scatter(student_mask, per_row)
-            if row_apply is not None:
-                wrong_token = wrong_row.new_zeros(student_mask.shape).masked_scatter(student_mask, wrong_row)
-                per_token = torch.where(row_apply.to(torch.bool).unsqueeze(1), per_token, wrong_token)
+            wrong_token = wrong_row.new_zeros(student_mask.shape).masked_scatter(student_mask, wrong_row)
+            per_token = torch.where(row_apply.to(torch.bool).unsqueeze(1), per_token, wrong_token)
         else:
             per_row, h_stu_row, h_tea_row = token_divergence_and_entropies(
                 loss_fn,

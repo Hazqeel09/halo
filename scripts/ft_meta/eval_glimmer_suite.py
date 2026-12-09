@@ -98,7 +98,28 @@ def _clean_math(text: str | None) -> str:
     return s.replace(" ", "").rstrip(".")
 
 
-def _parse_numeric_value(s: str, *, allow_trailing_units: bool = False) -> float | None:
+_MULTI_CHAR_SI_UNITS = (
+    "kg|mg|cm|mm|km|um|nm|ms|us|ns|min|hr|yr|kN|MN|kJ|MJ|eV|keV|MeV|GeV|TeV|kW|MW|mW|Pa|kPa|MPa|GPa|atm|bar|"
+    "Hz|kHz|MHz|GHz|mV|kV|mA|uA|mC|uC|uF|nF|pF|mH|uH|mT|uT|mol|mmol|rad|sr|deg|Ohm|ohm|mL|ly|pc|AU|amu|Da|"
+    "cal|kcal|erg|dyn|Wb|lm|lx|Bq|Gy|Sv"
+)
+_SINGLE_CHAR_SI_UNITS = "m|s|g|N|J|W|V|A|C|F|H|T|K|L|h"
+_ANY_SI_UNIT = f"(?:{_MULTI_CHAR_SI_UNITS}|{_SINGLE_CHAR_SI_UNITS})"
+_UNIT_EXP = r"(?:\^\{?[+-]?\d\}?)?"
+_COMPOUND_OR_MULTI_UNIT_RE = re.compile(
+    rf"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\^?\\circ|°|%|"
+    rf"(?:{_MULTI_CHAR_SI_UNITS}){_UNIT_EXP}(?:/{_ANY_SI_UNIT}{_UNIT_EXP})?|"
+    rf"(?:{_SINGLE_CHAR_SI_UNITS}){_UNIT_EXP}/{_ANY_SI_UNIT}{_UNIT_EXP})"
+)
+_EXPLICIT_SEP_UNIT_RE = re.compile(
+    rf"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:{_ANY_SI_UNIT}{_UNIT_EXP}(?:/{_ANY_SI_UNIT}{_UNIT_EXP})?)"
+)
+_RAW_UNIT_SEP_RE = re.compile(r"\d(?:\^\{?[+-]?\d+\}?)?(?:\s|\\,|\\;|\\:|\\!|\\text\{|\\mathrm\{)+[a-zA-Z]")
+
+
+def _parse_numeric_value(
+    s: str, *, allow_trailing_units: bool = False, has_explicit_unit_sep: bool = False
+) -> float | None:
     """Parse a clean numeric or LaTeX scientific-notation string (e.g. ``4.86\\cdot10^{4}``) into float64."""
     t = s.replace("\\%", "").rstrip("%").replace(",", "").strip()
     if not t:
@@ -116,12 +137,11 @@ def _parse_numeric_value(s: str, *, allow_trailing_units: bool = False) -> float
     except ValueError:
         pass
     if allow_trailing_units:
-        # Match a pure number followed ONLY by a physical unit suffix (e.g. "m/s", "kg", "s", "cm^2", "^\circ"),
-        # rejecting algebraic expressions with "+", "-", "*", "=" or extra terms like "4.5x+1".
-        m = re.fullmatch(
-            r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\^?\\circ|°|%|[a-zA-Z]{1,6}(?:/[a-zA-Z]{1,6})?(?:\^\{?[+-]?\d\}?)?)",
-            t,
-        )
+        # Match ONLY validated SI/physics units (never math variables like x, i, e, n, pi!). Single-letter SI units
+        # (m, s, g, ...) require an explicit separator (space, \,, \text{}, \mathrm{}) in the raw prediction.
+        m = _COMPOUND_OR_MULTI_UNIT_RE.fullmatch(t)
+        if m is None and has_explicit_unit_sep:
+            m = _EXPLICIT_SEP_UNIT_RE.fullmatch(t)
         if m:
             try:
                 val = float(m.group(1))
@@ -147,7 +167,8 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
         return True
     fg = _parse_numeric_value(cg, allow_trailing_units=False)
     if fg is not None:
-        fp = _parse_numeric_value(cp, allow_trailing_units=True)
+        has_sep = bool(pred and _RAW_UNIT_SEP_RE.search(pred))
+        fp = _parse_numeric_value(cp, allow_trailing_units=True, has_explicit_unit_sep=has_sep)
         if fp is not None and abs(fp - fg) <= rel_tol * max(1.0, abs(fg)):
             return True
     if sp is not None:
@@ -159,7 +180,8 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
                 e2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", e2)
                 e2 = e2.replace("\\cdot", "*").replace("\\times", "*").replace("\\pi", "pi").replace("^", "**")
                 # Insert implicit multiplication (e.g. 2pi -> 2*pi, 3sqrt(2) -> 3*sqrt(2), 2(x+1) -> 2*(x+1))
-                e2 = re.sub(r"(\d)([a-zA-Z(])", r"\1*\2", e2)
+                # without corrupting scientific notation like 1e-5 or 4.86e4.
+                e2 = re.sub(r"(\d)(?![eE][+-]?\d)([a-zA-Z(])", r"\1*\2", e2)
                 e2 = re.sub(r"(\))(\d|[a-zA-Z(])", r"\1*\2", e2)
                 return sp.sympify(e2)
 
@@ -463,6 +485,8 @@ def certify_paired(
         raise ValueError(
             f"outcomes_a {a.shape} and outcomes_b {b.shape} must be non-empty 1-D arrays of equal length."
         )
+    if not (np.all((a == 0) | (a == 1)) and np.all((b == 0) | (b == 1))):
+        raise ValueError("outcomes_a and outcomes_b must contain strictly binary 0/1 indicators.")
     n = int(a.size)
     if item_ids is not None:
         if len(item_ids) != n or len(set(item_ids)) != n:

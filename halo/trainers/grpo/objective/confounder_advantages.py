@@ -119,12 +119,40 @@ def _detect_outcome_tier_gap(rewards_by_group: Sequence[Sequence[float]]) -> flo
     return None
 
 
-def fit_chamberlain_confounder_weights(
+def _solve_nnls_ridge(gram: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Exact active-set global minimizer of strictly convex ``0.5 * b^T G b - rhs^T b`` subject to ``b >= 0``.
+
+    For ``d = 4`` confounders (``2^4 = 16`` active subsets), checks the unconstrained solution first and otherwise
+    evaluates every feasible active set in closed form, guaranteeing exact KKT optimality and residual reduction.
+    """
+    d = gram.shape[0]
+    unconstrained = np.linalg.solve(gram, rhs)
+    if np.all(unconstrained >= 0.0):
+        return unconstrained
+    best_obj = 0.0
+    best_beta = np.zeros(d, dtype=np.float64)
+    for mask in range(1, 1 << d):
+        active = [i for i in range(d) if (mask >> i) & 1]
+        b_sub = np.linalg.solve(gram[np.ix_(active, active)], rhs[active])
+        if np.any(b_sub < -1e-12):
+            continue
+        b = np.zeros(d, dtype=np.float64)
+        b[active] = np.maximum(b_sub, 0.0)
+        obj = 0.5 * float(b @ (gram @ b)) - float(np.dot(rhs, b))
+        if obj < best_obj:
+            best_obj = obj
+            best_beta = b
+    return best_beta
+
+
+def _fit_chamberlain_system(
     rewards_by_group: Sequence[Sequence[float]],
     z_by_group: Sequence[np.ndarray],
     ridge_alpha: float = 1.0,
+    *,
+    non_negative: bool = False,
 ) -> tuple[np.ndarray, int, float]:
-    """Pooled within-prompt fixed-effects ridge ``(Z_tilde^T Z_tilde + alpha I)^-1 Z_tilde^T r_tilde``."""
+    """Pooled within-prompt fixed-effects ridge (unconstrained or exact NNLS-ridge ``beta >= 0``)."""
     z_tilde_parts: list[np.ndarray] = []
     r_tilde_parts: list[np.ndarray] = []
     within_dof = 0
@@ -149,11 +177,20 @@ def fit_chamberlain_confounder_weights(
 
     gram = z_all.T @ z_all
     gram[np.arange(n_feat), np.arange(n_feat)] += float(ridge_alpha)
-    beta = np.linalg.solve(gram, z_all.T @ r_all)
-    fitted = z_all @ beta
-    resid = r_all - fitted
+    rhs = z_all.T @ r_all
+    beta = _solve_nnls_ridge(gram, rhs) if non_negative else np.linalg.solve(gram, rhs)
+    resid = r_all - (z_all @ beta)
     var_removed = max(0.0, 1.0 - float(np.dot(resid, resid)) / r_var)
     return beta, within_dof, var_removed
+
+
+def fit_chamberlain_confounder_weights(
+    rewards_by_group: Sequence[Sequence[float]],
+    z_by_group: Sequence[np.ndarray],
+    ridge_alpha: float = 1.0,
+) -> tuple[np.ndarray, int, float]:
+    """Pooled within-prompt fixed-effects ridge ``(Z_tilde^T Z_tilde + alpha I)^-1 Z_tilde^T r_tilde``."""
+    return _fit_chamberlain_system(rewards_by_group, z_by_group, ridge_alpha=ridge_alpha, non_negative=False)
 
 
 def debias_group_rewards(
@@ -164,31 +201,14 @@ def debias_group_rewards(
     outcome_dominant: bool = True,
 ) -> tuple[list[list[float]], np.ndarray, int, float, float | None]:
     """Remove pooled within-prompt confounder bias while enforcing strict outcome dominance when tiered."""
-    beta, within_dof, var_removed = fit_chamberlain_confounder_weights(
-        rewards_by_group, z_by_group, ridge_alpha=ridge_alpha
-    )
     tier_gap = _detect_outcome_tier_gap(rewards_by_group) if outcome_dominant else None
     bound = (_OUTCOME_DOMINANCE_FRACTION * tier_gap) if tier_gap is not None else None
-    # On discrete/tiered verifiable RLVR, truncation & overthinking make failing rollouts longer (beta < 0).
-    # Subtracting negative beta would add +|beta| * z and perversely reward verbosity/repetition; clamp to >= 0.
-    effective_beta = np.maximum(beta, 0.0) if (outcome_dominant and tier_gap is not None) else beta
-    if np.array_equal(effective_beta, beta):
-        effective_var_removed = var_removed
-    elif not np.any(effective_beta != 0.0):
-        effective_var_removed = 0.0
-    else:
-        r_var_tot = 0.0
-        resid_var_tot = 0.0
-        for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
-            if len(rewards) < 2:
-                continue
-            r_t = np.asarray(rewards, dtype=np.float64)
-            r_t = r_t - float(np.mean(r_t))
-            z_t = z_mat - np.mean(z_mat, axis=0, keepdims=True)
-            res = r_t - (z_t @ effective_beta)
-            r_var_tot += float(np.dot(r_t, r_t))
-            resid_var_tot += float(np.dot(res, res))
-        effective_var_removed = max(0.0, 1.0 - resid_var_tot / r_var_tot) if r_var_tot > 1e-12 else 0.0
+    # On discrete/tiered verifiable RLVR, truncation & overthinking make failing rollouts longer (negative unconstrained
+    # beta). Exact NNLS-ridge (beta >= 0) prevents both verbosity-reward inversion and collinear variance explosion.
+    use_nnls = outcome_dominant and tier_gap is not None
+    effective_beta, within_dof, effective_var_removed = _fit_chamberlain_system(
+        rewards_by_group, z_by_group, ridge_alpha=ridge_alpha, non_negative=use_nnls
+    )
 
     cleaned: list[list[float]] = []
     for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
@@ -433,10 +453,16 @@ def apply_token_mass_balance(
             if abs(a) <= 1e-12:
                 continue
             if lens is not None:
-                length = max(1.0, float(lens[i]))
+                length = float(lens[i])
+                if not math.isfinite(length) or length < 0.0:
+                    raise ValueError(f"lengths_by_group must be finite and >= 0, got {lens[i]}")
+                if length <= 0.0:
+                    continue
             else:
                 text, _ = _completion_to_text_and_think(comp)
-                length = max(1.0, float(len(text)))
+                length = float(len(text))
+                if length <= 0.0:
+                    continue
             if a > 0.0:
                 pos_mass += length * a
             else:
@@ -455,6 +481,47 @@ def apply_token_mass_balance(
         return [list(map(float, g)) for g in advantages_by_group], 1.0
     balanced = [[float(a) * scale if float(a) < 0.0 else float(a) for a in g] for g in advantages_by_group]
     return balanced, scale
+
+
+def balance_tokenized_advantages(
+    advantages: Sequence[float],
+    completion_ids: Sequence[Sequence[int]],
+    group_sizes: Sequence[int],
+    *,
+    max_neg_ratio: float,
+    loss_type: str = "dapo",
+    stop_ids: frozenset[int] = frozenset(),
+) -> tuple[list[float], float, float, float]:
+    """Exact post-tokenization supervised token-mass conservation across ``dapo``, ``dr_grpo``, and ``grpo``.
+
+    Returns ``(balanced_advantages, neg_scale, pos_mass, neg_mass)``. Empty completions and stop-only negative rows
+    contribute zero mass; ``grpo`` uses row-mean weights (``1.0`` or ``eff_len / len``) matching ``offline_loss``.
+    """
+    adv_col = [float(a) for a in advantages]
+    if max_neg_ratio <= 0.0 or not adv_col:
+        return adv_col, 1.0, 0.0, 0.0
+    exclude_neg_stop = bool(stop_ids)
+    row_mean_loss = loss_type == "grpo"
+    pos_mass = 0.0
+    neg_mass = 0.0
+    for adv_val, c_ids, g_sz in zip(adv_col, completion_ids, group_sizes, strict=True):
+        if abs(adv_val) <= 1e-12 or not c_ids:
+            continue
+        inv_g = 1.0 / max(1.0, float(g_sz))
+        if adv_val > 0.0:
+            row_weight = 1.0 if row_mean_loss else float(len(c_ids))
+            pos_mass += row_weight * inv_g * adv_val
+        else:
+            eff_len = sum(1 for tid in c_ids if tid not in stop_ids) if exclude_neg_stop else len(c_ids)
+            if eff_len <= 0:
+                continue
+            row_weight = (float(eff_len) / float(len(c_ids))) if row_mean_loss else float(eff_len)
+            neg_mass += row_weight * inv_g * (-adv_val)
+    if neg_mass > max_neg_ratio * pos_mass and neg_mass > 1e-12:
+        neg_scale = 0.0 if pos_mass <= 1e-12 else float((max_neg_ratio * pos_mass) / neg_mass)
+        balanced_adv = [a * neg_scale if a < 0.0 else a for a in adv_col]
+        return balanced_adv, neg_scale, pos_mass, neg_mass
+    return adv_col, 1.0, pos_mass, neg_mass
 
 
 def score_offline_groups(

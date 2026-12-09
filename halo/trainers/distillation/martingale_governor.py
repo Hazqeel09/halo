@@ -1,6 +1,6 @@
 """Anytime-valid plug-in conformal test martingale collapse governor for self-distillation (Vovk et al. 2003;
-Fedorova et al. 2012; Ramdas et al. 2023). Tracks step-level fork-entropy drift strictly causally and dampens OPD
-beta smoothly when non-exchangeable drift exceeds the Ville threshold ``log(1 / alpha)``."""
+Fedorova et al. 2012; Ramdas et al. 2023). Tracks step-level fork-entropy drift strictly causally using conditionally
+exchangeable post-warmup mid-rank p-values and dampens OPD beta smoothly above ``log(1 / alpha)``."""
 
 import math
 
@@ -9,16 +9,6 @@ import torch.distributed as dist
 
 _BET_LAMBDAS: tuple[float, ...] = tuple(-0.95 + 1.90 * k / 19.0 for k in range(20))
 _LOG_NUM_BETS = math.log(len(_BET_LAMBDAS))
-
-
-def _deterministic_unit(step_index: int) -> float:
-    """Deterministic tie-breaking uniform ``theta in (0, 1)`` from SplitMix64 on ``step_index`` (rank-uniform)."""
-    z = (step_index * 0x9E3779B97F4A7C15 + 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-    z = z ^ (z >> 31)
-    # Open interval (0, 1) so p_t never hits exact 0 or 1 under ties.
-    return ((z >> 11) + 0.5) / float(1 << 53)
 
 
 def _median(values: list[float]) -> float:
@@ -75,12 +65,9 @@ class ConformalMartingaleGovernor:
         if self._anchor is None:
             self._warmup_values.append(value)
             if len(self._warmup_values) >= self.warmup_steps:
+                # Fix the immutable anchor strictly from the warmup split; keep _scores strictly post-warmup so
+                # post-warmup non-conformity scores |X_t - anchor| are conditionally exchangeable given warmup.
                 self._anchor = _median(self._warmup_values)
-                # Seed leave-one-out warmup non-conformity scores so calibration residuals are not biased downward
-                # relative to out-of-sample post-warmup steps.
-                for idx, w in enumerate(self._warmup_values):
-                    others = self._warmup_values[:idx] + self._warmup_values[idx + 1 :]
-                    self._scores.append(abs(w - _median(others)))
             return
 
         score = abs(value - self._anchor)
@@ -88,8 +75,9 @@ class ConformalMartingaleGovernor:
         equal = sum(1 for prev in self._scores if prev == score)
         self._scores.append(score)
         n = len(self._scores)
-        theta = _deterministic_unit(n)
-        p_val = (greater + theta * (equal + 1.0)) / float(n)
+        # Exact mid-rank p-value (theta = 0.5): deterministic, rank-uniform across DDP, exact mean 0.5 for every
+        # n >= 1 (even with arbitrary ties or constant series), preserving E[M_t] <= 1 and Ville's inequality.
+        p_val = (greater + 0.5 * (equal + 1.0)) / float(n)
         p_val = min(max(p_val, 1e-12), 1.0 - 1e-12)
 
         centered = 2.0 * p_val - 1.0

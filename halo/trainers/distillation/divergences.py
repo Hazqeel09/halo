@@ -281,7 +281,7 @@ def fork_shield_weights(
     floor: float = 0.0,
     row_apply_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Per-token OPD weights ``[B, S]`` shielding hindsight-collapsed high-entropy forks.
+    """Zero-host-sync vectorized per-token OPD weights ``[B, S]`` shielding hindsight-collapsed high-entropy forks.
 
     Within each eligible row (``row_apply_mask`` True, default all rows) with at least two active tokens in ``mask``,
     active tokens at or above the row's ``quantile`` of ``student_entropy`` whose privileged teacher entropy drops by
@@ -290,48 +290,55 @@ def fork_shield_weights(
     """
     active = mask.to(torch.bool)
     weights = active.to(torch.float32)
-    shielded = torch.zeros_like(active)
     h_stu = student_entropy.detach().float()
     h_tea = teacher_entropy.detach().float()
+    bsz, t_len = active.shape
     eligible_rows = (
-        torch.ones(active.size(0), dtype=torch.bool, device=active.device)
+        torch.ones(bsz, dtype=torch.bool, device=active.device)
         if row_apply_mask is None
         else row_apply_mask.to(dtype=torch.bool, device=active.device)
     )
 
-    for row in range(active.size(0)):
-        if not bool(eligible_rows[row]):
-            continue
-        row_active = active[row]
-        count = int(row_active.sum())
-        if count < 2:
-            continue
-        row_h = h_stu[row, row_active]
-        threshold = torch.quantile(row_h, quantile)
-        # Strict inequality when the quantile equals the row minimum prevents constant-entropy rows from shielding
-        # every supervised token.
-        is_high = row_active & ((h_stu[row] > threshold) if threshold <= row_h.min() else (h_stu[row] >= threshold))
-        is_collapsed = is_high & ((h_stu[row] - h_tea[row]) > min_drop)
-        if int(is_collapsed.sum()) >= count and floor == 0.0:
-            # Keep the lowest-entropy active token unshielded so the row denominator stays positive.
-            min_idx = row_active.nonzero(as_tuple=False).squeeze(-1)[row_h.argmin()]
-            is_collapsed[min_idx] = False
-        shielded[row] = is_collapsed
+    if t_len == 0:
+        shielded = torch.zeros_like(active)
+    else:
+        n_active = active.sum(dim=1)
+        has_two = eligible_rows & (n_active >= 2)
+        masked_desc = torch.where(active, h_stu, torch.full_like(h_stu, float("-inf")))
+        sorted_desc, _ = torch.sort(masked_desc, dim=1, descending=True)
+        max_idx = (n_active - 1).clamp(min=0)
+        desc_pos = max_idx.to(torch.float32) * (1.0 - float(quantile))
+        lo_idx = desc_pos.floor().to(torch.long).clamp(0, t_len - 1)
+        hi_idx = desc_pos.ceil().to(torch.long).clamp(0, t_len - 1)
+        frac = (desc_pos - lo_idx.to(torch.float32)).unsqueeze(1)
+        v_lo = sorted_desc.gather(1, lo_idx.unsqueeze(1))
+        v_hi = sorted_desc.gather(1, hi_idx.unsqueeze(1))
+        thr = torch.where(lo_idx.unsqueeze(1) == hi_idx.unsqueeze(1), v_lo, v_lo + frac * (v_hi - v_lo))
+        row_min = sorted_desc.gather(1, max_idx.unsqueeze(1))
+        use_strict = thr <= row_min
+        is_high = active & torch.where(use_strict, h_stu > thr, h_stu >= thr)
+        shielded = has_two.unsqueeze(1) & is_high & ((h_stu - h_tea) > float(min_drop))
         if floor == 0.0:
-            weights[row] = torch.where(is_collapsed, torch.zeros_like(weights[row]), weights[row])
+            # Keep the lowest-entropy active token unshielded so the row denominator stays positive.
+            all_collapsed = has_two & (shielded.sum(dim=1) >= n_active)
+            masked_asc = torch.where(active, h_stu, torch.full_like(h_stu, float("inf")))
+            min_pos = masked_asc.argmin(dim=1, keepdim=True)
+            is_min = torch.zeros_like(shielded).scatter_(1, min_pos, True)
+            shielded = shielded & ~(all_collapsed.unsqueeze(1) & is_min)
+            weights = torch.where(shielded, torch.zeros_like(weights), weights)
         else:
-            weights[row] = torch.where(is_collapsed, torch.full_like(weights[row], floor), weights[row])
+            weights = torch.where(shielded, torch.full_like(weights, float(floor)), weights)
 
     active_count = active.sum(dtype=torch.float32)
     shield_count = shielded.sum(dtype=torch.float32)
     exec_mask = active & ~shielded
     exec_count = exec_mask.sum(dtype=torch.float32)
-    zero = active_count.new_tensor(0.0)
+    zeros = torch.zeros_like(h_stu)
     metrics = {
         "opd_fork_shield_frac": shield_count / active_count.clamp(min=1.0),
-        "opd_fork_h_stu": h_stu[shielded].mean() if int(shield_count) > 0 else zero,
-        "opd_fork_h_tea": h_tea[shielded].mean() if int(shield_count) > 0 else zero,
-        "opd_exec_h_stu": h_stu[exec_mask].mean() if int(exec_count) > 0 else zero,
+        "opd_fork_h_stu": torch.where(shielded, h_stu, zeros).sum() / shield_count.clamp(min=1.0),
+        "opd_fork_h_tea": torch.where(shielded, h_tea, zeros).sum() / shield_count.clamp(min=1.0),
+        "opd_exec_h_stu": torch.where(exec_mask, h_stu, zeros).sum() / exec_count.clamp(min=1.0),
     }
     return weights, metrics
 

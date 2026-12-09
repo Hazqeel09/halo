@@ -125,20 +125,24 @@ class ContaminationAuditor:
         g5 = ngrams(toks, 5)
         best_g5 = 0.0
         best_g5_idx = None
-        if len(g5) >= 5:
+        if len(g5) >= 2:
             counts: dict[int, int] = {}
             for g in g5:
                 for idx in self.gram5_index.get(g, ()):
                     counts[idx] = counts.get(idx, 0) + 1
             for idx, shared in counts.items():
-                if shared < 4:
-                    continue
                 denom = min(len(g5), self.gram5_sizes[idx])
-                if denom > 0:
-                    score = shared / float(denom)
-                    if score > best_g5:
-                        best_g5 = score
-                        best_g5_idx = idx
+                if denom <= 0:
+                    continue
+                # Require >= 4 shared 5-grams on normal prompts to avoid boilerplate noise, while requiring 100%
+                # containment (shared == denom) on short 6-7 word prompts (denom in {2, 3}) so paraphrases can't hide.
+                min_shared = 4 if denom >= 4 else denom
+                if shared < min_shared:
+                    continue
+                score = shared / float(denom)
+                if score > best_g5:
+                    best_g5 = score
+                    best_g5_idx = idx
 
         contaminated = (exact_hit is not None) or (span13_hit is not None) or (best_g5 >= gram5_threshold)
         matched_idx = exact_hit if exact_hit is not None else (span13_hit if span13_hit is not None else best_g5_idx)
@@ -209,7 +213,7 @@ class ContaminationAuditor:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Four-layer contamination auditor against all 8 sealed eval splits.")
+    p = argparse.ArgumentParser(description="Three-layer contamination auditor against all 9 sealed eval splits.")
     p.add_argument("--input_jsonl", required=True)
     p.add_argument("--output_report", default=None)
     p.add_argument("--scrub_output", default=None)
