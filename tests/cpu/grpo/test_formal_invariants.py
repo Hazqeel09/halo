@@ -4,6 +4,9 @@ token-mass conservation, vectorized fork-entropy credit, GL(r) gauge invariance,
 
 import json
 import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -71,12 +74,13 @@ from scripts.ft_meta.crawl_frontier_science import (
     strip_project_euler_html,
 )
 from scripts.ft_meta.eval_frontier_2026_vllm import (
-    main as eval_2026_main,
-)
-from scripts.ft_meta.eval_frontier_2026_vllm import (
+    load_frontier_suite,
     match_theoremqa_bool,
     prepend_missing_prompt_imports,
     stratified_round_robin,
+)
+from scripts.ft_meta.eval_frontier_2026_vllm import (
+    main as eval_2026_main,
 )
 from scripts.ft_meta.eval_glimmer_suite import (
     SUPPORTED_IFEVAL_IDS,
@@ -2692,7 +2696,7 @@ def test_invariant_41_clean_checkout_eval_and_reproduce_contracts(tmp_path):
 
     # 4. Multi-stage reproduction plan preserves HF Hub dataset references cleanly
     plan = build_reproduction_plan(
-        repo=Path("/home/hazq/Documents/halo/halo-private"),
+        repo=Path(__file__).resolve().parents[3],
         work_dir=tmp_path / "repro",
         stage_datasets=["Hazqeel09/stage1", "Hazqeel09/stage2"],
         stage_configs=[tmp_path / "s1_grpo.yaml", tmp_path / "s2_sdpo.yaml"],
@@ -2717,6 +2721,72 @@ def test_invariant_42_prompt_import_preservation_and_portable_scripts():
     for py_f in sorted(ft_dir.glob("*.py")):
         txt = py_f.read_text(encoding="utf-8")
         assert "/mnt/halo" not in txt and "/home/hazq" not in txt, f"Hardcoded local path in {py_f.name}"
+
+
+def test_invariant_43_zero_pythonpath_cli_and_fork_safe_code_eval(tmp_path):
+    """Property I43 (regression for clean-checkout ModuleNotFoundError without PYTHONPATH & ProcessPoolExecutor
+    fork-after-CUDA hazard): judge CLI entrypoints MUST succeed under stripped PYTHONPATH, use ThreadPoolExecutor
+    for subprocess code sandboxing, and resolve the ifeval_541/ifeval_541_exact cache alias."""
+    repo_root = Path(__file__).resolve().parents[3]
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    dry_eval = tmp_path / "zero_pypath_eval.json"
+    r1 = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/ft_meta/eval_frontier_2026_vllm.py"),
+            "--benchmarks",
+            "aime_2026,ifeval_541",
+            "--output_json",
+            str(dry_eval),
+            "--dry_run",
+        ],
+        cwd=str(repo_root),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r1.returncode == 0, f"eval_frontier_2026_vllm failed without PYTHONPATH: {r1.stderr}"
+    assert dry_eval.exists()
+
+    dummy_cfg = tmp_path / "s1_grpo.yaml"
+    dummy_cfg.write_text("seed: 42\n", encoding="utf-8")
+    r2 = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/ft_meta/reproduce_champion.py"),
+            "--work_dir",
+            str(tmp_path / "repro_clean"),
+            "--stage_datasets",
+            "Hazqeel09/stage1",
+            "--stage_configs",
+            str(dummy_cfg),
+            "--dry_run",
+        ],
+        cwd=str(repo_root),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r2.returncode == 0, f"reproduce_champion failed without PYTHONPATH: {r2.stderr}"
+
+    src = (repo_root / "scripts/ft_meta/eval_frontier_2026_vllm.py").read_text(encoding="utf-8")
+    assert "ThreadPoolExecutor" in src and "ProcessPoolExecutor" not in src
+
+    cache_p = tmp_path / "cache.json"
+    cache_p.write_text(json.dumps({"ifeval_541_exact": [{"key": 1, "prompt": "hi"}]}), encoding="utf-8")
+    loaded = load_frontier_suite(["ifeval_541"], cache_json=cache_p)
+    assert loaded["ifeval_541"] == [{"key": 1, "prompt": "hi"}]
+
+    # Nested LaTeX Olympiad equivalence (sqrt inside frac, braced negative exponents, rationalized radicals)
+    assert math_equal(r"\frac{9}{\sqrt{23}}", r"\frac{9 \sqrt{23}}{23}")
+    assert math_equal(r"\frac{7\sqrt{3}}{3}", r"\frac{7}{3}\sqrt{3}")
+    assert math_equal(r"(3+\sqrt{6})^{-1/3}", r"\frac{1}{(3+\sqrt{6})^{1/3}}")
+    assert math_equal(r"50\left(1-\frac{1}{2^{101}-1}\right)", r"50(1 - \frac{1}{2^{101} - 1})")
+    assert not math_equal(r"\frac{9}{\sqrt{23}}", r"\frac{9}{\sqrt{24}}")
+    assert not math_equal(r"(3+\sqrt{6})^{-1/3}", r"(3+\sqrt{6})^{1/3}")
 
 
 if __name__ == "__main__":

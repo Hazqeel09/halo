@@ -9,12 +9,17 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 BASE_MODEL_ID = "meta-models/Muse-Glimmer-30B"
 BASE_MODEL_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
@@ -157,7 +162,9 @@ def main(argv: list[str] | None = None) -> int:
         cfg["output_dir"] = step["output_dir"]
         mat_cfg = work_dir / f"stage_{step['stage']}_materialized.yaml"
         mat_cfg.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-        subprocess.run([sys.executable, step["train_script"], str(mat_cfg)], cwd=str(repo), check=True)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{repo}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo)
+        subprocess.run([sys.executable, step["train_script"], str(mat_cfg)], cwd=str(repo), env=env, check=True)
         ckpt = _resolve_latest_ckpt(Path(step["output_dir"]))
         resolved_adapters.append(ckpt)
         if idx + 1 < len(train_steps):

@@ -176,8 +176,14 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
 
             def _to_expr(expr: str):
                 e2 = expr.replace(",", "")
-                e2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", e2)
-                e2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", e2)
+                # Expand nested LaTeX constructs bottom-up (sqrt, braced powers, nested frac) before SymPy parsing.
+                for _ in range(6):
+                    prev = e2
+                    e2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", e2)
+                    e2 = re.sub(r"\^\{([^{}]+)\}", r"**(\1)", e2)
+                    e2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", e2)
+                    if e2 == prev:
+                        break
                 e2 = e2.replace("\\cdot", "*").replace("\\times", "*").replace("\\pi", "pi").replace("^", "**")
                 # Insert implicit multiplication (e.g. 2pi -> 2*pi, 3sqrt(2) -> 3*sqrt(2), 2(x+1) -> 2*(x+1))
                 # without corrupting scientific notation like 1e-5 or 4.86e4.

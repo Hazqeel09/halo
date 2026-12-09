@@ -11,15 +11,20 @@ import gzip
 import hashlib
 import json
 import subprocess
+import sys
 import time
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from scripts.ft_meta.eval_glimmer_suite import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     certify_paired,
     extract_boxed,
     extract_mcq_letter,
@@ -200,33 +205,47 @@ def _score_bcb(args: tuple[str, str, str, str]) -> int:
 def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """Load requested 2025-2026 benchmarks from an optional local cache JSON or live from HuggingFace Hub."""
     cached = json.loads(cache_json.read_text(encoding="utf-8")) if (cache_json and cache_json.exists()) else {}
-    from datasets import Image, load_dataset  # noqa: PLC0415
+    load_dataset: Any = None
+    hf_image: Any = None
+
+    def _ensure_hf() -> tuple[Any, Any]:
+        nonlocal load_dataset, hf_image
+        if load_dataset is None:
+            from datasets import Image as _Image  # noqa: PLC0415
+            from datasets import load_dataset as _load_dataset  # noqa: PLC0415
+
+            load_dataset, hf_image = _load_dataset, _Image
+        return load_dataset, hf_image
 
     suite: dict[str, list[dict[str, Any]]] = {}
     for bk in benchmarks:
         if bk in cached:
             suite[bk] = cached[bk]
             continue
+        if bk == "ifeval_541" and "ifeval_541_exact" in cached:
+            suite[bk] = cached["ifeval_541_exact"]
+            continue
+        _ld, _img = _ensure_hf()
         if bk in ("aime_2026", "hmmt_feb_2026", "hmmt_feb_2025", "brumo_2025"):
-            ds = load_dataset(f"MathArena/{bk}", split="train")
+            ds = _ld(f"MathArena/{bk}", split="train")
             suite[bk] = [
                 {"id": f"{bk}_{i}", "problem": str(r["problem"]), "answer": str(r["answer"]).strip()}
                 for i, r in enumerate(ds)
             ]
         elif bk == "math500_4096":
-            ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
+            ds = _ld("HuggingFaceH4/MATH-500", split="test")
             suite[bk] = [
                 {"id": f"math500_{i}", "problem": str(r["problem"]), "answer": str(r["answer"]).strip()}
                 for i, r in enumerate(ds)
             ]
         elif bk == "gpqa_4096":
-            ds = load_dataset("fingertap/GPQA-Diamond", split="test")
+            ds = _ld("fingertap/GPQA-Diamond", split="test")
             suite[bk] = [
                 {"id": f"gpqa_{i}", "question": str(r["question"]), "answer": str(r["answer"]).strip().upper()}
                 for i, r in enumerate(ds)
             ]
         elif bk == "humaneval_plus":
-            ds = load_dataset("evalplus/humanevalplus", split="test")
+            ds = _ld("evalplus/humanevalplus", split="test")
             suite[bk] = [
                 {
                     "task_id": str(r["task_id"]),
@@ -237,7 +256,7 @@ def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None
                 for r in ds
             ]
         elif bk == "mbpp_plus":
-            ds = load_dataset("evalplus/mbppplus", split="test")
+            ds = _ld("evalplus/mbppplus", split="test")
             suite[bk] = [
                 {
                     "task_id": str(r["task_id"]),
@@ -249,7 +268,7 @@ def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None
                 for r in ds
             ]
         elif bk == "bigcodebench_200":
-            ds = load_dataset("bigcode/bigcodebench", split="v0.1.4")
+            ds = _ld("bigcode/bigcodebench", split="v0.1.4")
             safe = []
             for r in ds:
                 rl = ast.literal_eval(r["libs"]) if isinstance(r.get("libs"), str) else list(r.get("libs") or [])
@@ -267,7 +286,7 @@ def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None
                     )
             suite[bk] = safe[:200]
         elif bk == "supergpqa_300":
-            ds = load_dataset("m-a-p/SuperGPQA", split="train")
+            ds = _ld("m-a-p/SuperGPQA", split="train")
             rows = [
                 {
                     "id": str(r["uuid"]),
@@ -281,7 +300,7 @@ def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None
             ]
             suite[bk] = stratified_round_robin(rows, "discipline", 300)
         elif bk == "theoremqa_300":
-            ds = load_dataset("TIGER-Lab/TheoremQA", split="test").cast_column("Picture", Image(decode=False))
+            ds = _ld("TIGER-Lab/TheoremQA", split="test").cast_column("Picture", _img(decode=False))
             rows = [
                 {
                     "id": f"thqa_{i}",
@@ -294,7 +313,7 @@ def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None
             ]
             suite[bk] = stratified_round_robin(rows, "answer_type", 300)
         elif bk == "mmlu_pro_500":
-            ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+            ds = _ld("TIGER-Lab/MMLU-Pro", split="test")
             rows = [
                 {
                     "id": str(r.get("question_id", i)),
@@ -308,7 +327,7 @@ def load_frontier_suite(benchmarks: list[str], *, cache_json: Path | None = None
             ]
             suite[bk] = stratified_round_robin(rows, "category", 500)
         elif bk == "ifeval_541":
-            ds = load_dataset("google/IFEval", split="train")
+            ds = _ld("google/IFEval", split="train")
             suite[bk] = [
                 {
                     "key": int(r["key"]),
@@ -432,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     results_by_seed: dict[str, Any] = {}
     out_path = Path(args.output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with ProcessPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         for s_idx, seed in enumerate(seeds):
             temp = 0.0 if (len(seeds) == 1 or s_idx == 0) else 0.6
             seed_rep: dict[str, Any] = {}
