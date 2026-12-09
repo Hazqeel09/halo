@@ -422,10 +422,11 @@ def _compute_eb_subset(
         s2_between = float(np.var(raw_means, ddof=1))
         denom_mom = max(1.0 - g_inv_mean, 1e-9)
         tau2 = max(0.0, (s2_between - bernoulli_var * g_inv_mean) / denom_mom)
+        m_cap = max(float(prior_strength), 4.0 * float(np.mean(sizes)))
         if tau2 > 1e-12 and bernoulli_var > tau2:
-            m_hat = (bernoulli_var - tau2) / tau2
+            m_hat = min((bernoulli_var - tau2) / tau2, m_cap)
         elif tau2 <= 1e-12:
-            m_hat = 1e6
+            m_hat = m_cap
         else:
             m_hat = 0.0
         m_eff = max(m_hat, float(prior_strength))

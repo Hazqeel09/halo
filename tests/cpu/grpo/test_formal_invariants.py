@@ -2215,5 +2215,63 @@ def test_invariant_32_end_to_end_wired_m4_shapers_atem_nope4k_and_arah_closed_lo
     assert pv["arbitrage_oracle"] is not None
 
 
+def test_invariant_33_homogeneous_eb_collapse_guard_and_2doc_nope_deepsearch():
+    """Property I33 (regression for homogeneous tau2=0 EB collapse + 2-doc cross-source NoPE DeepSearch):
+    (a) when group pass rates are homogeneous (tau2 -> 0), bounded m_cap keeps Beta-Binomial shrinkage >= 0.19
+    (never collapsing to ~0), std_free=True bounds |adv| <= 1.0 unconditionally, and token_balance_neg_ratio=1.0
+    caps negative token mass <= positive token mass; (b) 6-doc real DeepSearch packs require TWO distinct cited docs."""
+    # 1. Homogeneous split where every group has near-identical mean -> tau2 == 0, plus one all-fail group!
+    rews = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0] for _ in range(12)] + [[0.0] * 8]
+    comps = [["short ok" for _ in range(8)] for _ in range(len(rews))]
+    advs, shrink, mode = compute_empirical_bayes_group_advantages(
+        rews, prior_strength=0.5, raw_rewards_by_group=rews, std_free=True
+    )
+    assert mode == "beta_binomial"
+    assert 0.19 <= shrink < 1.0, f"Homogeneous split collapsed shrinkage to {shrink}"
+    assert all(-1.0 - 1e-9 <= a <= 1.0 + 1e-9 for g in advs for a in g), "std_free EB exceeded [-1, 1]!"
+    # Stacked with token_balance_neg_ratio=1.0 via score_offline_groups: neg mass <= pos mass strictly!
+    bal_advs, diag = score_offline_groups(
+        comps,
+        rews,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha="auto",
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=0.5,
+        james_stein_std_free=True,
+        token_balance_neg_ratio=1.0,
+    )
+    assert diag.token_balance_neg_scale <= 1.0
+    pos_m = sum(a for g in bal_advs for a in g if a > 0)
+    neg_m = sum(-a for g in bal_advs for a in g if a < 0)
+    assert neg_m <= pos_m + 1e-6
+
+    # 2. Real 6-doc NoPE DeepSearch answerable items require TWO distinct supporting docs & facts!
+    rich_cards = [
+        {
+            "cluster": f"web_ds_{k}",
+            "title": f"2026 Grid Study #{k}",
+            "fact_key": "quantitative_figure",
+            "fact_val": f"{200 + k}.5 MW",
+            "body": (f"Study {k} logged {200 + k}.5 MW output. " + ("Detailed 2026 technical telemetry. " * 60))[
+                :2800
+            ],
+            "published_date": "2026-08-01",
+            "source_url": f"https://grid{k}.example.org/2026",
+        }
+        for k in range(18)
+    ]
+    ds_rows = generate_deepsearch_grounding_tasks(rich_cards, 8, seed=33)
+    answerable_rows = [r for r in ds_rows if not json.loads(r["answer"])["unanswerable"]]
+    assert answerable_rows
+    for r in answerable_rows:
+        sp = json.loads(r["answer"])
+        assert len(sp["required_docs"]) == 2 and len(set(sp["required_docs"])) == 2
+        assert len(sp["required_facts"]) == 2
+        assert run_minimill_gate(r).passed is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

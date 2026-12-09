@@ -598,19 +598,37 @@ def generate_deepsearch_grounding_tasks(
             )
             spec = {"unanswerable": True, "valid_docs": [f"doc_{j + 1}" for j in range(len(pack))]}
         else:
-            t_idx = rng.randrange(len(pack))
-            target = pack[t_idx]
-            prompt = (
-                "Answer strictly from the 2026 documents below, citing the supporting `[doc_k]` tag and exact metric.\n\n"
-                f"{rendered_docs}\n\n"
-                f"Question: What exact quantitative figure is reported in '{target['title']}'?"
-            )
-            spec = {
-                "unanswerable": False,
-                "required_facts": [target["fact_val"]],
-                "required_docs": [f"doc_{t_idx + 1}"],
-                "valid_docs": [f"doc_{j + 1}" for j in range(len(pack))],
-            }
+            if len(pack) >= 6:
+                # 2-doc cross-source synthesis across 6-doc (~4K token) NoPE packs (prevents trivial 1-doc lookup!)
+                idx_a, idx_b = sorted(rng.sample(range(len(pack)), 2))
+                doc_a, doc_b = pack[idx_a], pack[idx_b]
+                prompt = (
+                    "Synthesize strictly from the 2026 documents below, citing BOTH supporting `[doc_k]` tags and "
+                    "stating the exact quantitative figures from each source.\n\n"
+                    f"{rendered_docs}\n\n"
+                    f"Question: Compare the quantitative metrics reported in '{doc_a['title']}' and "
+                    f"'{doc_b['title']}', citing each source and quoting both exact figures."
+                )
+                spec = {
+                    "unanswerable": False,
+                    "required_facts": [doc_a["fact_val"], doc_b["fact_val"]],
+                    "required_docs": [f"doc_{idx_a + 1}", f"doc_{idx_b + 1}"],
+                    "valid_docs": [f"doc_{j + 1}" for j in range(len(pack))],
+                }
+            else:
+                t_idx = rng.randrange(len(pack))
+                target = pack[t_idx]
+                prompt = (
+                    "Answer strictly from the 2026 documents below, citing the supporting `[doc_k]` tag and exact metric.\n\n"
+                    f"{rendered_docs}\n\n"
+                    f"Question: What exact quantitative figure is reported in '{target['title']}'?"
+                )
+                spec = {
+                    "unanswerable": False,
+                    "required_facts": [target["fact_val"]],
+                    "required_docs": [f"doc_{t_idx + 1}"],
+                    "valid_docs": [f"doc_{j + 1}" for j in range(len(pack))],
+                }
         rows.append(
             {
                 "id": f"deepsearch_2026_{seed}_{i}",

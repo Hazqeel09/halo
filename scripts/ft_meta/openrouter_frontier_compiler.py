@@ -529,12 +529,14 @@ def compile_atem_tool_dag_from_doc(
         {
             "role": "system",
             "content": (
-                "You compile real API / MCP documentation into ONE deterministic multi-step tool-calling task using "
-                "Muse <atem:function_calls> XML format (include an explicit recoverable error scenario like HTTP 429 "
-                "retry, cursor pagination, idempotency key 409, or ETag 412 when relevant). Return ONLY JSON with keys: "
-                '"problem" (str: complete self-contained prompt listing the exact tool signatures, parameter types, '
-                'and required values so there is a unique deterministic call sequence) and "expected_calls" '
-                '(list of 1-4 dicts {"name": str, "required": {param_name: expected_scalar_value}}). Never output CoT.'
+                "You compile real API / MCP documentation into ONE challenging, deterministic 2-to-4-step tool-calling "
+                "task using Muse <atem:function_calls> XML format with an explicit recoverable error scenario (HTTP 429 "
+                "Retry-After backoff, cursor pagination, idempotency 409 conflict, or ETag 412 precondition failure). "
+                "CRITICAL: Do NOT dictate the exact tool names or parameter key-value pairs verbatim in the user request; "
+                "provide the API schema reference + realistic user objective + prior error response so the model must "
+                "DEDUCE the exact sequence of 2-4 tool calls and parameter values from the spec and context. Return ONLY "
+                'JSON: {"problem": str, "expected_calls": [{"name": str, "required": {param: expected_scalar}}, ...]}. '
+                "Never output chain-of-thought."
             ),
         },
         {"role": "user", "content": f"API Doc URL: {source_url}\nExcerpt:\n{raw_markdown[:6000]}"},

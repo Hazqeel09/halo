@@ -33,6 +33,7 @@ effort_quantile_c_max: 0.15
 james_stein_baseline: true
 james_stein_prior_strength: 0.5
 james_stein_std_free: true
+token_balance_neg_ratio: 1.0
 negative_exclude_eos: true
 fork_entropy_quantile: 0.80
 fork_entropy_boost: 1.5
