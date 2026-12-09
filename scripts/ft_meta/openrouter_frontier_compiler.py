@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -40,13 +41,15 @@ class OpenRouterBudgetLedger:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     events: list[dict[str, Any]] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.max_usd) or self.max_usd < 0.0:
             raise ValueError(f"max_usd must be finite and >= 0, got {self.max_usd}")
 
     def can_spend(self, estimated_usd: float = 0.01) -> bool:
-        return self.spent_usd + max(0.0, float(estimated_usd)) <= self.max_usd + 1e-12
+        with self._lock:
+            return self.spent_usd + max(0.0, float(estimated_usd)) <= self.max_usd + 1e-12
 
     def record(
         self,
@@ -58,35 +61,37 @@ class OpenRouterBudgetLedger:
         completion_tokens: int = 0,
         cached: bool = False,
     ) -> None:
-        if cached:
-            self.cache_hits += 1
-        else:
-            c = max(0.0, float(cost_usd)) if math.isfinite(cost_usd) else 0.0
-            self.spent_usd += c
-            self.api_calls += 1
-            self.prompt_tokens += max(0, int(prompt_tokens))
-            self.completion_tokens += max(0, int(completion_tokens))
-        self.events.append(
-            {
-                "task": task,
-                "model": model,
-                "cached": cached,
-                "cost_usd": 0.0 if cached else round(float(cost_usd), 6),
-                "prompt_tokens": int(prompt_tokens),
-                "completion_tokens": int(completion_tokens),
-            }
-        )
+        with self._lock:
+            if cached:
+                self.cache_hits += 1
+            else:
+                c = max(0.0, float(cost_usd)) if math.isfinite(cost_usd) else 0.0
+                self.spent_usd += c
+                self.api_calls += 1
+                self.prompt_tokens += max(0, int(prompt_tokens))
+                self.completion_tokens += max(0, int(completion_tokens))
+            self.events.append(
+                {
+                    "task": task,
+                    "model": model,
+                    "cached": cached,
+                    "cost_usd": 0.0 if cached else round(float(cost_usd), 6),
+                    "prompt_tokens": int(prompt_tokens),
+                    "completion_tokens": int(completion_tokens),
+                }
+            )
 
     def summary(self) -> dict[str, Any]:
-        return {
-            "max_usd": round(self.max_usd, 4),
-            "spent_usd": round(self.spent_usd, 6),
-            "remaining_usd": round(max(0.0, self.max_usd - self.spent_usd), 6),
-            "api_calls": self.api_calls,
-            "cache_hits": self.cache_hits,
-            "prompt_tokens": self.prompt_tokens,
-            "completion_tokens": self.completion_tokens,
-        }
+        with self._lock:
+            return {
+                "max_usd": round(self.max_usd, 4),
+                "spent_usd": round(self.spent_usd, 6),
+                "remaining_usd": round(max(0.0, self.max_usd - self.spent_usd), 6),
+                "api_calls": self.api_calls,
+                "cache_hits": self.cache_hits,
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+            }
 
 
 def _http_json(

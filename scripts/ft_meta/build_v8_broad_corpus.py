@@ -946,12 +946,24 @@ def harvest_web_streams(
 
     candidate_urls: list[tuple[str, str, str, str | None]] = []
     seen_urls: set[str] = set()
+    tavily_cache = cache_dir / "tavily_cache"
+    tavily_cache.mkdir(parents=True, exist_ok=True)
     for stream, queries in V8_TAVILY_STREAMS.items():
         for query in queries:
-            if not ledger.try_reserve_tavily(2):
-                break
-            results = tavily_search(query, api_key=tavily_key, max_results=max_urls_per_query)
-            ledger.record_tavily(query, len(results), cost=2, already_reserved=True)
+            q_file = tavily_cache / f"{hashlib.sha256(f'{query}|{max_urls_per_query}'.encode()).hexdigest()[:24]}.json"
+            if q_file.exists():
+                results = json.loads(q_file.read_text(encoding="utf-8"))
+            else:
+                if not ledger.try_reserve_tavily(2):
+                    break
+                try:
+                    results = tavily_search(query, api_key=tavily_key, max_results=max_urls_per_query)
+                except Exception:
+                    with ledger._lock:
+                        ledger.tavily_used = max(0, ledger.tavily_used - 2)
+                    continue
+                q_file.write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+                ledger.record_tavily(query, len(results), cost=2, already_reserved=True)
             for res in results:
                 url = str(res.get("url") or "").strip()
                 title = str(res.get("title") or "").strip()
@@ -1079,20 +1091,27 @@ def main(argv: list[str] | None = None) -> int:
 
         or_ledger = OpenRouterBudgetLedger(max_usd=args.openrouter_max_usd)
         or_key = os.environ["OPENROUTER_API_KEY"]
-        for page in raw_pages:
+
+        def _compile_one(page: dict[str, Any]) -> dict[str, Any] | None:
             if not or_ledger.can_spend(0.01):
-                break
-            compiled = compile_textbook_rl_item(
-                page["markdown"],
-                source_url=page["url"],
-                domain=page["stream"],
-                published_date=page.get("published_date"),
-                api_key=or_key,
-                cache_dir=out_dir / "openrouter_cache",
-                ledger=or_ledger,
-            )
-            if compiled is not None:
-                compiled_rows.append(compiled)
+                return None
+            try:
+                return compile_textbook_rl_item(
+                    page["markdown"],
+                    source_url=page["url"],
+                    domain=page["stream"],
+                    published_date=page.get("published_date"),
+                    api_key=or_key,
+                    cache_dir=out_dir / "openrouter_cache",
+                    ledger=or_ledger,
+                )
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=max(1, min(int(args.max_workers), 6))) as pool:
+            for item in pool.map(_compile_one, raw_pages):
+                if item is not None:
+                    compiled_rows.append(item)
         openrouter_summary = or_ledger.summary()
 
     all_rows = (
