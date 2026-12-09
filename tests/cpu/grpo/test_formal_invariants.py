@@ -2494,5 +2494,92 @@ def test_invariant_37_qr_reduced_lora_spectral_diagnostics_matches_dense_svd(tmp
         assert diag["delta_mean_effective_rank"] == pytest.approx(float(np.mean(dense_eranks)), rel=1e-4, abs=1e-4)
 
 
+def test_invariant_38_anchor_index_preserves_anchor_and_projects_only_deltas(tmp_path):
+    """Property I38 (regression for null-space damping / iRoPE rescaling distorting the banked parent champion during
+    specialist merges): anchor_index=0 leaves the anchor adapter bit-for-bit invariant under arbitrary damping and
+    layer multipliers, while projecting ONLY non-anchor deltas identically to W_anchor + P_out(sum layer_mult * w_k W_k)."""
+    torch.manual_seed(38)
+    # Cover all 3 Muse layer families: layer 3 (NoPE), layer 1 (DFlash tap), layer 0 (SWA free)
+    mod_specs = [
+        ("base_model.model.model.language_model.layers.3.self_attn.q_proj", 1.15),  # NoPE
+        ("base_model.model.model.language_model.layers.1.self_attn.q_proj", 0.80),  # DFlash tap
+        ("base_model.model.model.language_model.layers.0.mlp.down_proj", 0.95),  # SWA free
+    ]
+    d_out, d_in, r_anc, r_del = 20, 16, 4, 3
+    anc_sd: dict[str, torch.Tensor] = {}
+    d1_sd: dict[str, torch.Tensor] = {}
+    d2_sd: dict[str, torch.Tensor] = {}
+    pf_sd: dict[str, torch.Tensor] = {}
+    for pref, _ in mod_specs:
+        anc_sd[f"{pref}.lora_A.weight"] = torch.randn(r_anc, d_in)
+        anc_sd[f"{pref}.lora_B.weight"] = torch.randn(d_out, r_anc)
+        d1_sd[f"{pref}.lora_A.weight"] = torch.randn(r_del, d_in)
+        d1_sd[f"{pref}.lora_B.weight"] = torch.randn(d_out, r_del)
+        d2_sd[f"{pref}.lora_A.weight"] = torch.randn(r_del, d_in)
+        d2_sd[f"{pref}.lora_B.weight"] = torch.randn(d_out, r_del)
+        pf_sd[f"{pref}.lora_B.weight"] = torch.rand(d_out).clamp(min=0.05) * 10.0
+
+    p_anc, p_d1, p_d2 = tmp_path / "anc", tmp_path / "d1", tmp_path / "d2"
+    for p, sd, r_v, alpha_v in ((p_anc, anc_sd, r_anc, 8), (p_d1, d1_sd, r_del, 6), (p_d2, d2_sd, r_del, 6)):
+        p.mkdir()
+        (p / "adapter_config.json").write_text(json.dumps({"r": r_v, "lora_alpha": alpha_v}), encoding="utf-8")
+        save_file(sd, str(p / "adapter_model.safetensors"))
+    pf_path = tmp_path / "pf.safetensors"
+    save_file(pf_sd, str(pf_path))
+
+    # 1. Zero delta weights -> anchor MUST be recovered identically even under aggressive damping & layer multipliers!
+    out_zero = tmp_path / "zero_deltas"
+    rep_z = fisher_pareto_merge_lora(
+        [p_anc, p_d1],
+        [1.0, 0.0],
+        out_zero,
+        target_rank=r_anc,
+        anchor_index=0,
+        protected_fisher_path=pf_path,
+        nullspace_damping=0.75,
+        nope_layer_boost=1.15,
+        dflash_tap_scale=0.80,
+        swa_free_scale=0.95,
+    )
+    assert rep_z["anchor_index"] == 0 and rep_z["n_nullspace_protected_modules"] == 3
+    st_z = load_file(str(out_zero / "adapter_model.safetensors"))
+    for pref, _ in mod_specs:
+        want = anc_sd[f"{pref}.lora_B.weight"].double() @ anc_sd[f"{pref}.lora_A.weight"].double()
+        got = st_z[f"{pref}.lora_B.weight"].double() @ st_z[f"{pref}.lora_A.weight"].double()
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+    # 2. Active deltas -> exact match to W_anchor + P_out(layer_mult * (w1*W1 + w2*W2)) when rank >= r_anc + 2*r_del!
+    out_full = tmp_path / "active_deltas"
+    out_r = r_anc + 2 * r_del
+    rep_f = fisher_pareto_merge_lora(
+        [p_anc, p_d1, p_d2],
+        [1.0, 0.707, 0.707],
+        out_full,
+        target_rank=out_r,
+        anchor_index=0,
+        protected_fisher_path=pf_path,
+        nullspace_damping=0.35,
+        nope_layer_boost=1.15,
+        dflash_tap_scale=0.80,
+        swa_free_scale=0.95,
+    )
+    assert rep_f["mean_svd_energy_retained"] == pytest.approx(1.0, abs=1e-10)
+    st_f = load_file(str(out_full / "adapter_model.safetensors"))
+    out_scale = 8.0 / float(out_r)
+    for pref, mult in mod_specs:
+        fc = pf_sd[f"{pref}.lora_B.weight"].double()
+        gamma = (1.0 / (1.0 + 0.35 * (fc / fc.mean()))).view(-1, 1)
+        w_anc = (8.0 / r_anc) * (anc_sd[f"{pref}.lora_B.weight"].double() @ anc_sd[f"{pref}.lora_A.weight"].double())
+        w_d1 = (6.0 / r_del) * (d1_sd[f"{pref}.lora_B.weight"].double() @ d1_sd[f"{pref}.lora_A.weight"].double())
+        w_d2 = (6.0 / r_del) * (d2_sd[f"{pref}.lora_B.weight"].double() @ d2_sd[f"{pref}.lora_A.weight"].double())
+        want_dw = w_anc + gamma * (mult * (0.707 * w_d1 + 0.707 * w_d2))
+        got_dw = out_scale * (st_f[f"{pref}.lora_B.weight"].double() @ st_f[f"{pref}.lora_A.weight"].double())
+        torch.testing.assert_close(got_dw, want_dw, rtol=1e-5, atol=1e-5)
+
+    # 3. Invalid anchor_index MUST fail loudly
+    with pytest.raises(ValueError, match="anchor_index"):
+        fisher_pareto_merge_lora([p_anc, p_d1], [1.0, 0.5], tmp_path / "bad_anc", anchor_index=2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

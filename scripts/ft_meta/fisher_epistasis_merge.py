@@ -256,9 +256,14 @@ def fisher_pareto_merge_lora(
     dflash_tap_scale: float = 1.0,
     swa_free_scale: float = 1.0,
     num_layers: int = 52,
+    anchor_index: int | None = None,
 ) -> dict[str, Any]:
     """Merge stock PEFT LoRA adapters via optional diagonal Fisher-Pareto weighting, 3-subspace iRoPE-Split
-    (NoPE / DFlash-tap / SWA-free) scaling, VLM/reasoning protected Fisher null-space damping, and exact thin-SVD."""
+    (NoPE / DFlash-tap / SWA-free) scaling, VLM/reasoning protected Fisher null-space damping, and exact thin-SVD.
+
+    When ``anchor_index`` is given, that adapter (e.g. the banked parent champion at index 0) is held strictly
+    invariant (unit layer multiplier, zero null-space damping), while all non-anchor specialist deltas undergo
+    iRoPE scaling and protected Fisher null-space projection prior to exact SVD composition."""
     if load_file is None or save_file is None:
         raise RuntimeError("safetensors is required to load/save PEFT adapter_model.safetensors files.")
     if len(adapter_dirs) != len(weights) or not adapter_dirs:
@@ -280,6 +285,8 @@ def fisher_pareto_merge_lora(
             raise ValueError(f"{name} must be finite and > 0, got {val}")
     if nullspace_damping > 0.0 and protected_fisher_path is None:
         raise ValueError("nullspace_damping > 0 requires protected_fisher_path.")
+    if anchor_index is not None and not (0 <= int(anchor_index) < len(adapter_dirs)):
+        raise ValueError(f"anchor_index must be in [0, {len(adapter_dirs) - 1}], got {anchor_index}")
 
     paths = [Path(d) for d in adapter_dirs]
     configs = [json.loads((p / "adapter_config.json").read_text(encoding="utf-8")) for p in paths]
@@ -343,8 +350,11 @@ def fisher_pareto_merge_lora(
         else:
             layer_mult = 1.0
         scales = [
-            float(w) * layer_mult * _adapter_scale(cfg, int(cfg["r"])) / out_scale
-            for w, cfg in zip(weights, configs, strict=True)
+            float(w)
+            * (1.0 if (anchor_index is not None and idx == int(anchor_index)) else layer_mult)
+            * _adapter_scale(cfg, int(cfg["r"]))
+            / out_scale
+            for idx, (w, cfg) in enumerate(zip(weights, configs, strict=True))
         ]
 
         # Scale-invariant diagonal Fisher-Pareto row weighting on lora_B output channels when provided:
@@ -381,12 +391,31 @@ def fisher_pareto_merge_lora(
             ]
             n_fisher_weighted += 1
 
-        b_new, a_new, ret = _svd_compress_low_rank_sum(b_list, a_list, scales, out_r, row_weights=row_weights)
-        if protected_fisher is not None and nullspace_damping > 0.0 and b_key in protected_fisher:
-            b_new, a_new = project_lora_nullspace(
-                b_new, a_new, protected_fisher=protected_fisher[b_key], damping=nullspace_damping
-            )
+        if (
+            anchor_index is not None
+            and protected_fisher is not None
+            and nullspace_damping > 0.0
+            and b_key in protected_fisher
+        ):
+            # Project ONLY non-anchor specialist deltas into the protected Fisher null-space before exact SVD sum so
+            # the banked anchor champion suffers zero distortion when specialist deltas are added.
+            pf_vec = protected_fisher[b_key]
+            b_proj: list[torch.Tensor] = []
+            for idx, (b_m, a_m) in enumerate(zip(b_list, a_list, strict=True)):
+                if idx == int(anchor_index):
+                    b_proj.append(b_m)
+                else:
+                    bp, _ = project_lora_nullspace(b_m, a_m, protected_fisher=pf_vec, damping=nullspace_damping)
+                    b_proj.append(bp)
+            b_new, a_new, ret = _svd_compress_low_rank_sum(b_proj, a_list, scales, out_r, row_weights=row_weights)
             n_nullspace_protected += 1
+        else:
+            b_new, a_new, ret = _svd_compress_low_rank_sum(b_list, a_list, scales, out_r, row_weights=row_weights)
+            if protected_fisher is not None and nullspace_damping > 0.0 and b_key in protected_fisher:
+                b_new, a_new = project_lora_nullspace(
+                    b_new, a_new, protected_fisher=protected_fisher[b_key], damping=nullspace_damping
+                )
+                n_nullspace_protected += 1
         merged[a_key] = a_new.contiguous()
         merged[b_key] = b_new.contiguous()
         retained_energies.append(ret)
@@ -416,6 +445,7 @@ def fisher_pareto_merge_lora(
         "n_nullspace_protected_modules": n_nullspace_protected,
         "n_nope_boosted_modules": n_nope_boosted,
         "n_dflash_scaled_modules": n_dflash_scaled,
+        "anchor_index": anchor_index,
     }
 
 
