@@ -19,7 +19,7 @@ test_size: 0.02
 # --- Exact Single-SVD LOO-PRESS + NNLS-Ridge + Domain-Stratified Std-Free EB-Dr.GRPO ---
 loss_type: dr_grpo
 policy_gradient_formulation: reinforce
-drop_degenerate_groups: true
+drop_degenerate_groups: false
 min_log_prob: -4.0
 kl_beta: 0.01
 confounder_debias: true
