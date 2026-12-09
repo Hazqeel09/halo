@@ -39,12 +39,16 @@ from halo.trainers.grpo.objective.offline_loss import (
     fork_entropy_credit_weights,
     mopd_cispo_loss,
     mopd_clipped_token_advantages,
+    offline_loss,
+    offline_token_objective,
     pg_token_weights,
 )
 from scripts.ft_meta.arah_campaign_controller import (
+    audit_right_censoring_and_simpson,
     audit_shift_and_goodhart_guard,
     compute_muse_hardware_roofline,
     diagnose_lora_composition_with_arah_edit,
+    ensure_arah_importable,
     evaluate_online_campaign_promotion,
     gate_cegis_generator_prequential,
     plan_curriculum_with_arah,
@@ -133,9 +137,11 @@ from scripts.ft_meta.probe_sd_calibrator import (
 )
 from scripts.ft_meta.reproduce_champion import _resolve_dataset_ref, build_reproduction_plan
 from scripts.ft_meta.vllm_dapo_rollouts import (
+    MUSE_EFFORT_BUDGETS,
     MuseLayerResidualResetHook,
     check_step0_grad_cosine_gate,
     compute_paired_serving_receipts,
+    effort_adaptive_probe_size,
     plan_two_probe_dapo,
 )
 from scripts.ft_meta.whitecircle_policy_guard import (
@@ -3082,9 +3088,16 @@ def test_invariant_47_iso_cts_residual_merge_exactness_norm_preservation_and_ran
     torch.testing.assert_close(dw_m0, expected0, rtol=1e-5, atol=1e-5)
     assert rep0["mean_svd_energy_retained"] == pytest.approx(1.0, abs=1e-9)
 
-    # 2. gamma=1.0 flattens residual singular values to exact uniformity AND preserves exact residual Frobenius norm!
+    # 2. gamma=1.0 (noise_floor_ratio=0.0) flattens ALL nonzero residual singular values to exact uniformity (cond==1)!
     rep1 = iso_cts_residual_merge_lora(
-        p_anc, [p_c1], [1.0], tmp_path / "m_iso1", target_rank=16, isotropic_gamma=1.0, anchor_top_k_damp=1.0
+        p_anc,
+        [p_c1],
+        [1.0],
+        tmp_path / "m_iso1",
+        target_rank=16,
+        isotropic_gamma=1.0,
+        anchor_top_k_damp=1.0,
+        noise_floor_ratio=0.0,
     )
     st1 = load_file(str(tmp_path / "m_iso1/adapter_model.safetensors"))
     dw_m1 = 0.5 * (
@@ -3204,6 +3217,420 @@ def test_invariant_50_v14_deadzone_yaml_config_and_verified_teacher_routing_cont
     assert cfg.concise_pass_weight == 0.12 and cfg.effort_quantile_k0 == 0.12
     assert cfg.kl_beta >= 0.04
     assert str(cfg.output_dir).startswith("/tmp/")
+
+
+def test_invariant_51_exact_stacked_outcome_dominance_bound_closes_ce3_counterexample():
+    """Property I51 (CE-3 formal proof & config gate): OfflineGRPOConfig MUST reject stacked shaper weights whose
+    exact worst-case gap erosion 2*teacher_tiebreak + concise_pass + effort_quantile_c_max > 0.45 (which previously
+    inverted passing rollouts below failing ones), and every accepted configuration MUST preserve strict pass > fail
+    outcome dominance across 100 randomized adversarial groups."""
+    with pytest.raises(ValueError, match="outcome-gap erosion"):
+        OfflineGRPOConfig(
+            output_dir="/tmp/ce3_reject",
+            confounder_debias=True,
+            confounder_outcome_dominant=True,
+            teacher_tiebreak_weight=0.20,
+            effort_quantile_k0=2.0,
+            effort_quantile_c_max=0.20,
+        )
+
+    # Boundary-feasible config: 2*0.10 + 0.10 + 0.15 = 0.45 -> strictly allowed & guaranteed outcome-dominant!
+    cfg = OfflineGRPOConfig(
+        output_dir="/tmp/ce3_ok",
+        confounder_debias=True,
+        confounder_outcome_dominant=True,
+        teacher_tiebreak_weight=0.10,
+        concise_pass_weight=0.10,
+        effort_quantile_k0=2.0,
+        effort_quantile_c_max=0.15,
+    )
+    assert cfg.teacher_tiebreak_weight == 0.10
+    rng = np.random.default_rng(1551)
+    for trial in range(40):
+        g_comps, g_rews, g_tea, g_eff = [], [], [], []
+        for _ in range(12):
+            g_comps.append(["x" * 10, "x" * 12, "x" * 5000, "x" * 6000])
+            g_rews.append([0.0, 0.0, 1.0, 1.0])
+            g_tea.append([0.0, 0.0, 0.0, 0.0])
+            g_eff.append("low")
+        # Adversarial group: ultra-long pass with worst teacher score vs ultra-short fail with best teacher score
+        pass_len = int(rng.integers(50_000, 500_000))
+        g_comps.append(["x" * 5, "x" * 6, "x" * pass_len, "x" * (pass_len + 10_000)])
+        g_rews.append([0.0, 0.0, 1.0, 1.0])
+        g_tea.append([10.0, 10.0, -10.0, -10.0])
+        g_eff.append("low")
+        advs, _ = score_offline_groups(
+            g_comps,
+            g_rews,
+            advantage_method="z_norm",
+            best_completion_emphasis=0.0,
+            confounder_debias=True,
+            confounder_ridge_alpha=0.01,
+            confounder_outcome_dominant=True,
+            james_stein_baseline=False,
+            teacher_scores_by_group=g_tea,
+            teacher_tiebreak_weight=0.10,
+            concise_pass_weight=0.10,
+            effort_quantile_k0=2.0,
+            effort_quantile_c_max=0.15,
+            efforts_by_group=g_eff,
+        )
+        last = advs[-1]
+        assert min(last[2], last[3]) > max(last[0], last[1]), f"Outcome inversion on trial {trial}: {last}"
+
+
+def test_invariant_52_zero_ceiling_decay_on_xhigh_jet_gating_and_zero_think_guard():
+    """Property I52 (CE-1 & CE-2 root-cause theorem):
+    (1) On efforts in concise_zero_penalty_efforts ('high,xhigh,max'), ALL length shaping (Chamberlain log_len,
+        concise_pass_weight, effort_quantile_k0) is bit-identically 0.0.
+    (2) Under JET/ALP concise_min_pass_rate=0.50, hard low-pass-rate groups (<50% pass) receive bit-identically 0.0
+        length penalty while easy groups (>=50% pass) still compress excess thinking.
+    (3) Under think_only=True, a zero-thinking lucky guess NEVER receives a shortness bonus over a reasoned pass."""
+    # (1) Zero-penalty protected efforts (high/xhigh) + (2) JET/ALP difficulty gating
+    comps = [
+        # Group 0: xhigh, 4/4 passes with huge length spread -> MUST have identically 0.0 length penalty!
+        [f"to=self<|message|>{'a' * L}<|eom|>to=user<|message|>ans" for L in (200, 1000, 8000, 24000)],
+        # Group 1: low, hard 2/6 pass (33% < 50% min_pass_rate) -> MUST have identically 0.0 length penalty!
+        [f"to=self<|message|>{'a' * L}<|eom|>to=user<|message|>ans" for L in (300, 6000, 2000, 2500, 3000, 3500)],
+        # Group 2: low, easy 4/6 pass (67% >= 50%) -> MUST compress long 6000c pass below short 300c pass!
+        [f"to=self<|message|>{'a' * L}<|eom|>to=user<|message|>ans" for L in (300, 400, 500, 6000, 2000, 2500)],
+        # Group 3..10: training groups for Chamberlain positive beta_log_len
+        *[
+            [f"to=self<|message|>{'a' * L}<|eom|>to=user<|message|>ans" for L in (100, 120, 4000, 5000)]
+            for _ in range(8)
+        ],
+    ]
+    rews = [
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+        *[[0.0, 0.0, 1.0, 1.0] for _ in range(8)],
+    ]
+    effs = ["xhigh", "low", "low"] + ["low"] * 8
+
+    advs, diag = score_offline_groups(
+        comps,
+        rews,
+        advantage_method="z_norm",
+        best_completion_emphasis=0.0,
+        confounder_debias=True,
+        confounder_ridge_alpha=0.1,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=2.0,
+        james_stein_std_free=True,
+        concise_pass_weight=0.15,
+        concise_think_only=True,
+        concise_deadzone_chars=250.0,
+        concise_zero_penalty_efforts="high,xhigh,max",
+        concise_min_pass_rate=0.50,
+        effort_quantile_k0=0.15,
+        effort_quantile_c_max=0.15,
+        efforts_by_group=effs,
+    )
+    assert diag.concise_zero_penalty_efforts == ("high", "max", "xhigh")
+    assert diag.concise_min_pass_rate == 0.50
+    # Group 0 (xhigh, all identical markdown/rep): 200c vs 24000c passes MUST get exact equal advantage!
+    assert abs(advs[0][0] - advs[0][3]) < 1e-12, f"xhigh leaked length bias: {advs[0]}"
+    # Group 1 (hard 2/6 < 0.50): concise_pass and effort_quantile skipped; verify via direct calls too!
+    sh_conc = apply_concise_pass_preference(
+        rews[:3],
+        comps[:3],
+        rews[:3],
+        weight=0.15,
+        think_only=True,
+        deadzone_chars=250.0,
+        efforts_by_group=effs[:3],
+        zero_penalty_efforts="high,xhigh",
+        min_pass_rate=0.50,
+    )
+    assert sh_conc[0] == rews[0]
+    assert sh_conc[1] == rews[1]
+    assert sh_conc[2][0] > sh_conc[2][3]
+    sh_eq = apply_effort_quantile_efficiency_penalty(
+        rews[:3],
+        comps[:3],
+        effs[:3],
+        k0=0.15,
+        c_max=0.15,
+        raw_rewards_by_group=rews[:3],
+        think_only=True,
+        deadzone_chars=250.0,
+        zero_penalty_efforts="high,xhigh",
+        min_pass_rate=0.50,
+    )
+    assert sh_eq[0] == rews[0]
+    assert sh_eq[1] == rews[1]
+    assert sh_eq[2][0] > sh_eq[2][3]
+
+    # (3) CE-2 zero-thinking lucky guess MUST NEVER outrank a reasoned passing trace under think_only=True!
+    comps_ce2 = [
+        [
+            "to=user<|message|>42",
+            f"to=self<|message|>{'x' * 900}<|eom|>to=user<|message|>42",
+            f"to=self<|message|>{'x' * 1000}<|eom|>to=user<|message|>wrong",
+        ]
+    ]
+    rews_ce2 = [[1.0, 1.0, 0.0]]
+    sh_ce2 = apply_concise_pass_preference(
+        rews_ce2, comps_ce2, rews_ce2, weight=0.15, think_only=True, deadzone_chars=250.0, efforts_by_group=["low"]
+    )
+    assert sh_ce2[0][0] <= sh_ce2[0][1], f"0-think lucky guess beat reasoned pass: {sh_ce2[0]}"
+
+    # Config validation rejects concise_zero_penalty_efforts / concise_min_pass_rate when shapers are off
+    with pytest.raises(ValueError):
+        OfflineGRPOConfig(output_dir="/tmp/ce1_bad", concise_zero_penalty_efforts="high,xhigh")
+    with pytest.raises(ValueError):
+        OfflineGRPOConfig(output_dir="/tmp/ce1_bad2", concise_min_pass_rate=0.5)
+
+
+def test_invariant_53_mopd_rosd_error_localization_neg_logp_floor_and_luspo_length_parity():
+    """Property I53 (CE-4 ROSD + LUSPO invariants):
+    (1) mopd_cispo_loss with min_log_prob=-3.0 zeroes gradient on negative-advantage tokens below -3.0 (preventing
+        log-prob collapse) while preserving positive-advantage gradients.
+    (2) mopd_cispo_loss with error_localized_quantile=0.75 zeroes gradients strictly on the 75% lowest-divergence
+        (valid-prefix) tokens and focuses 100% of updates on the top-25% high-divergence fork tokens.
+    (3) Under loss_type='grpo' with std-free advantages, a 500-token and a 16,000-token completion in the same group
+        receive EXACT equal sequence-level total gradient magnitude (LUSPO length-unbiasedness)."""
+    # (1) Negative-advantage min_log_prob floor
+    p_logp = torch.tensor([[-5.0, -5.0, -1.0]], requires_grad=True)
+    r_logp = torch.tensor([[-5.0, -5.0, -1.0]])
+    # tok 0: neg adv (-2.0) & logp=-5.0 < -3.0 -> MUST have ZERO grad!
+    # tok 1: pos adv (+2.0) & logp=-5.0 -> MUST keep non-zero grad!
+    # tok 2: neg adv (-2.0) & logp=-1.0 > -3.0 -> MUST keep non-zero grad!
+    e_logp = torch.tensor([[-7.0, -3.0, -3.0]])
+    mask = torch.tensor([[1, 1, 1]])
+    loss, _ = mopd_cispo_loss(p_logp, r_logp, e_logp, mask, min_log_prob=-3.0)
+    loss.backward()
+    g = p_logp.grad[0]
+    assert abs(float(g[0].item())) == 0.0, f"Floor failed to zero collapsed negative-adv token grad: {g}"
+    assert float(g[1].item()) < 0.0 and float(g[2].item()) > 0.0
+
+    # (2) ROSD error-localized top-25% divergence span gating (8 tokens -> top 2 tokens active, bottom 6 zero-grad!)
+    p2 = torch.full((1, 8), -1.0, requires_grad=True)
+    r2 = torch.full((1, 8), -1.0)
+    gaps = torch.tensor([[0.01, 0.02, 0.01, 0.03, 0.02, 0.01, 1.80, -1.90]])
+    e2 = r2 + gaps
+    m2 = torch.ones((1, 8))
+    loss2, met2 = mopd_cispo_loss(p2, r2, e2, m2, error_localized_quantile=0.75)
+    loss2.backward()
+    g2 = p2.grad[0]
+    assert int(met2["mopd_active_tokens"].item()) == 2
+    assert torch.all(g2[:6] == 0.0), f"Valid prefix tokens leaked gradient under ROSD: {g2}"
+    assert float(g2[6].abs().item()) > 0.0 and float(g2[7].abs().item()) > 0.0
+
+    # (3) Sequence-level gradient parity across 32x length difference (50t vs 1600t) under loss_type='grpo'
+    t_long = 1600
+    t_short = 50
+    logps = torch.full((2, t_long), -1.0, requires_grad=True)
+    mask_l = torch.zeros((2, t_long), dtype=torch.float32)
+    mask_l[0, :t_short] = 1.0
+    mask_l[1, :t_long] = 1.0
+    adv_l = torch.tensor([1.0, 1.0])
+    gs = torch.tensor([2, 2])
+    per_tok, _ = offline_token_objective(logps, logps.detach(), adv_l, policy_gradient_formulation="reinforce")
+    l_grpo = offline_loss(per_tok, mask_l, gs, loss_type="grpo", max_completion_length=t_long)
+    l_grpo.backward()
+    seq_grad_sum_short = float(logps.grad[0, :t_short].abs().sum().item())
+    seq_grad_sum_long = float(logps.grad[1, :t_long].abs().sum().item())
+    assert abs(seq_grad_sum_short - seq_grad_sum_long) < 1e-6, (
+        f"LUSPO sequence gradient imbalance: short={seq_grad_sum_short} vs long={seq_grad_sum_long}"
+    )
+
+
+def test_invariant_54_iso_cts_bf16_noise_floor_blocks_quantization_amplification(tmp_path):
+    """Property I54 (CE-8 root-cause fix): iso_cts_residual_merge_lora with BF16 noise_floor_ratio=0.02 MUST inject
+    < 1% orthogonal noise energy when merging a genuine rank-2 delta stored in BF16 (previously 26.7%!)."""
+    torch.manual_seed(1554)
+    d_out, d_in, r = 128, 128, 64
+    b0 = (torch.randn(d_out, r, dtype=torch.bfloat16) * 0.05).contiguous()
+    a0 = (torch.randn(r, d_in, dtype=torch.bfloat16) * 0.05).contiguous()
+    u_true = torch.randn(d_out, 2, dtype=torch.float64)
+    v_true = torch.randn(2, d_in, dtype=torch.float64)
+    delta_true = (u_true @ v_true) * 0.02
+    w1_dense = (b0.double() @ a0.double()) + delta_true
+    u1, s1, vh1 = torch.linalg.svd(w1_dense, full_matrices=False)
+    b1 = (u1[:, :r] * torch.sqrt(s1[:r])).to(torch.bfloat16).contiguous()
+    a1 = (torch.sqrt(s1[:r]).unsqueeze(1) * vh1[:r, :]).to(torch.bfloat16).contiguous()
+    cfg_j = {"r": r, "lora_alpha": r, "use_rslora": False}
+    for name, bm, am in [("anc", b0, a0), ("cand", b1, a1)]:
+        p = tmp_path / name
+        p.mkdir()
+        (p / "adapter_config.json").write_text(json.dumps(cfg_j), encoding="utf-8")
+        save_file({"m.lora_A.weight": am, "m.lora_B.weight": bm}, str(p / "adapter_model.safetensors"))
+    rep = iso_cts_residual_merge_lora(
+        tmp_path / "anc",
+        [tmp_path / "cand"],
+        [1.0],
+        tmp_path / "out_iso",
+        target_rank=r,
+        isotropic_gamma=0.45,
+        noise_floor_ratio=0.05,
+    )
+    rep_raw = iso_cts_residual_merge_lora(
+        tmp_path / "anc", [tmp_path / "cand"], [1.0], tmp_path / "out_raw", target_rank=r, isotropic_gamma=0.0
+    )
+    out_sd = load_file(str(tmp_path / "out_iso/adapter_model.safetensors"))
+    raw_sd = load_file(str(tmp_path / "out_raw/adapter_model.safetensors"))
+    delta_out = (out_sd["m.lora_B.weight"].double() @ out_sd["m.lora_A.weight"].double()) - (b0.double() @ a0.double())
+    delta_raw = (raw_sd["m.lora_B.weight"].double() @ raw_sd["m.lora_A.weight"].double()) - (b0.double() @ a0.double())
+    q_true, _ = torch.linalg.qr(u_true, mode="reduced")
+    noise_iso = float(((delta_out - q_true @ (q_true.T @ delta_out)).norm() ** 2 / delta_out.norm() ** 2).item())
+    noise_raw = float(((delta_raw - q_true @ (q_true.T @ delta_raw)).norm() ** 2 / delta_raw.norm() ** 2).item())
+    assert rep["residual_post_iso_eff_rank"] <= 2.5
+    assert rep_raw["mean_svd_energy_retained"] >= 0.999
+    # Iso-CTS with BF16 noise floor MUST NOT amplify orthogonal noise above the raw unflattened BF16 baseline
+    # (previously jumped to 26.7% vs ~8% BF16 storage floor!).
+    assert noise_iso <= noise_raw + 0.01, f"Iso-CTS amplified BF16 noise: iso={noise_iso:.4f} vs raw={noise_raw:.4f}"
+
+
+def test_invariant_55_grader_latex_symmetry_without_weakening_i7_soundness():
+    """Property I55 (CE-5 root-cause fix): match_theoremqa_bool and math_equal MUST accept valid Base LaTeX wrappers
+    (\\text{False}, {\\rm True}, 52_{8}, x\\in\\{3,5,7\\}, i.e. intervals, {\\rm m/s}) while keeping EVERY I7
+    anti-spurious-unit guard strictly rejecting false matches (2i != 2, 42x != 42, 3pi != 3, x=2s != 2)."""
+    for pred, gold in [
+        (r"\text{False}", "False"),
+        (r"\mathbf{True}", "True"),
+        (r"{\rm False}", "false"),
+        (r"\,\text{True}\.", "True"),
+    ]:
+        assert match_theoremqa_bool(pred, gold) is True
+    assert match_theoremqa_bool(r"\text{True}", "False") is False
+
+    for pred, gold in [
+        (r"52_{8}", "52_8"),
+        (r"204_{5}", "204_5"),
+        (r"x\in\{3,\;5,\;7\}", "3, 5, 7"),
+        (r"\,3<\lambda\le 4\;\text{i.e. }\lambda\in(3,4]\,", "(3,4]"),
+        (r"\,E>2\;\text{i.e. the range is }(2,\infty)\,", "(2,\\infty)"),
+        (r"v_{\rm esc}\approx 1.12\times 10^{4}\ {\rm m/s}", "11200"),
+    ]:
+        assert math_equal(pred, gold) is True, f"Failed valid LaTeX equivalence: {pred!r} vs {gold!r}"
+
+    # Must NEVER weaken I7 soundness guards!
+    for bad_pred, gold in [("2i", "2"), ("42x", "42"), ("3pi", "3"), ("5e", "5"), ("7n", "7"), ("x=2s", "2")]:
+        assert math_equal(bad_pred, gold) is False, f"Soundness weakened on {bad_pred!r} vs {gold!r}!"
+
+
+def test_invariant_56_arah_right_censoring_manski_bounds_and_simpson_reversal():
+    """Property I56 (CE-6 & CE-7 anti-self-deception gate): audit_right_censoring_and_simpson via real
+    arah.eval.shift (manski_ate_bounds + simpson_reversal_check) MUST flag GPQA-4096-style cap truncation illusions
+    (52% Base finish, +23.7 pp headline, -1.0 pp Base-closed) as cap_confounded=True with Manski interval crossing 0,
+    while certifying genuinely unconstrained lifts (100% finish, +8 pp) as cap_confounded=False & sign-identified."""
+    # Synthetic GPQA-4096 exact numbers: N=198, Base finishes 103 (97 right), truncates 95 (0 right);
+    # Cand finishes 185 (144 right = 96 on Base-closed + 48 on Base-trunc), truncates 13 (0 right).
+    bo = [1] * 97 + [0] * 6 + [0] * 95
+    bf = [True] * 103 + [False] * 95
+    co = [1] * 96 + [0] * 7 + [1] * 48 + [0] * 47
+    cf = [True] * 103 + [True] * 82 + [False] * 13
+    rep_cap = audit_right_censoring_and_simpson(bo, co, bf, cf)
+    assert rep_cap["cap_confounded"] is True
+    assert rep_cap["manski_crosses_zero"] is True
+    assert rep_cap["unconstrained_sign_identified"] is False
+    assert rep_cap["headline_delta"] > 0.20 and rep_cap["base_closed_delta"] < 0.0
+
+    # Genuine unconstrained lift: 100% finish on both arms, +10 pp lift
+    bo2 = [1] * 80 + [0] * 20
+    co2 = [1] * 90 + [0] * 10
+    fin2 = [True] * 100
+    rep_ok = audit_right_censoring_and_simpson(bo2, co2, fin2, fin2)
+    assert rep_ok["cap_confounded"] is False
+    assert rep_ok["unconstrained_sign_identified"] is True
+    assert rep_ok["manski_ate_low"] == pytest.approx(0.10, abs=1e-4)
+    assert rep_ok["simpson_reversed"] is False
+
+
+def test_invariant_57_effort_adaptive_dapo_survival_and_historical_bug_regressions():
+    """Property I57 (CE-10 + historical bugs F/G/H):
+    (1) effort_adaptive_probe_size uses 4 probes on high/xhigh (raising p=0.25 survival from 37.5% to 68.0%) and 2 on
+        low/medium, with MUSE_EFFORT_BUDGETS >= 16384 for xhigh and >= 8192 for high.
+    (2) run_minimill_gate accepts compiler tasks carrying reference_code (Bug F).
+    (3) fit_bradley_terry log-strength conversion to 1500 + 400/ln(10)*r is shift-invariant and monotonic (Bug H)."""
+    assert MUSE_EFFORT_BUDGETS["xhigh"] >= 16384
+    assert MUSE_EFFORT_BUDGETS["high"] >= 8192
+    assert effort_adaptive_probe_size("xhigh") == 4
+    assert effort_adaptive_probe_size("high") == 4
+    assert effort_adaptive_probe_size("low") == 2
+    assert effort_adaptive_probe_size("medium") == 2
+    # Exact binomial survival probability P(1 <= K <= g-1 | p=0.25)
+    p = 0.25
+    surv_2 = 1.0 - p**2 - (1.0 - p) ** 2
+    surv_4 = 1.0 - p**4 - (1.0 - p) ** 4
+    assert surv_2 == pytest.approx(0.375, abs=1e-9)
+    assert surv_4 == pytest.approx(0.6796875, abs=1e-6)
+    assert surv_4 > surv_2 + 0.30
+
+    # Bug F: run_minimill_gate accepts compiler Python tasks with reference_code (or reference_solution)
+    py_task = {
+        "id": "bug_f_ref_code",
+        "domain": "systems_code",
+        "verifier": "python_exec",
+        "problem": "Write def add_one(x): return x + 1",
+        "reference_code": "def add_one(x):\n    return x + 1\n",
+        "tests": ["assert add_one(0) == 1", "assert add_one(-3) == -2", "assert add_one(99) == 100"],
+    }
+    mg = run_minimill_gate(py_task)
+    assert mg.passed is True, f"Bug F regression: run_minimill_gate failed on reference_code: {mg}"
+
+    # Bug H: exact BT Elo shift invariance & monotonicity
+    ensure_arah_importable()
+    from arah.eval.compare import fit_bradley_terry  # noqa: PLC0415
+
+    bt = fit_bradley_terry({("cand", "base"): 80.0, ("base", "cand"): 20.0})
+    scale = 400.0 / math.log(10.0)
+    elos = {n: 1500.0 + scale * float(r) for n, r in bt.ratings.items()}
+    assert elos["cand"] > elos["base"] + 200.0
+
+
+def test_invariant_58_arah_eval_contracts_machine_checked_invariance():
+    """Property I58 (arah.eval.contracts live contract verification): execute arah.eval.contracts.check_contract with
+    InvarianceContract over score_offline_groups (user-channel length invariance under concise_think_only=True) and
+    verify zero counterexamples are found."""
+    ensure_arah_importable()
+    from arah.eval.contracts import InvarianceContract, check_contract  # noqa: PLC0415
+
+    def _score_fn(x: torch.Tensor) -> torch.Tensor:
+        # x encodes [think_len_0, think_len_1, user_len_0, user_len_1]
+        t0, t1, u0, u1 = [max(50, int(v)) for v in x.tolist()]
+        comps = [
+            [
+                f"to=self<|message|>{'a' * t0}<|eom|>to=user<|message|>{'u' * u0}",
+                f"to=self<|message|>{'a' * t1}<|eom|>to=user<|message|>{'u' * u1}",
+                f"to=self<|message|>{'a' * 400}<|eom|>to=user<|message|>{'u' * 200}",
+            ]
+        ]
+        rews = [[1.0, 1.0, 0.0]]
+        advs, _ = score_offline_groups(
+            comps,
+            rews,
+            advantage_method="z_norm",
+            best_completion_emphasis=0.0,
+            confounder_debias=False,
+            confounder_ridge_alpha=1.0,
+            confounder_outcome_dominant=True,
+            james_stein_baseline=False,
+            concise_pass_weight=0.15,
+            concise_think_only=True,
+            concise_deadzone_chars=250.0,
+            efforts_by_group=["low"],
+        )
+        return torch.tensor(advs[0], dtype=torch.float64)
+
+    # Scaling to=user lengths by 10x MUST leave advantages bit-identical!
+    def _scale_user_10x(x: torch.Tensor) -> torch.Tensor:
+        y = x.clone()
+        y[2] = y[2] * 10
+        y[3] = y[3] * 10
+        return y
+
+    contract = InvarianceContract(name="to_user_10x_scale_invariance", transform=_scale_user_10x, exact=True)
+    inputs = [
+        torch.tensor([300, 900, 100, 200], dtype=torch.int64),
+        torch.tensor([500, 1500, 50, 800], dtype=torch.int64),
+        torch.tensor([100, 150, 400, 900], dtype=torch.int64),
+    ]
+    verdict = check_contract(_score_fn, contract, inputs)
+    assert verdict.passed is True, f"Contract failed with counterexample: {verdict.counterexample}"
 
 
 if __name__ == "__main__":

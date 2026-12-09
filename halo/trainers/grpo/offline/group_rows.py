@@ -326,6 +326,8 @@ def tokenize_offline_splits(
                     concise_pass_weight=concise_pass_weight,
                     concise_think_only=bool(getattr(args, "concise_think_only", False)),
                     concise_deadzone_chars=float(getattr(args, "concise_deadzone_chars", 0.0)),
+                    concise_zero_penalty_efforts=str(getattr(args, "concise_zero_penalty_efforts", "")),
+                    concise_min_pass_rate=float(getattr(args, "concise_min_pass_rate", 0.0)),
                     effort_quantile_k0=effort_quantile_k0,
                     effort_quantile_tau=float(getattr(args, "effort_quantile_tau", 1.0)),
                     effort_quantile_rho=float(getattr(args, "effort_quantile_rho", 0.25)),

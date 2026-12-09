@@ -527,6 +527,80 @@ def diagnose_lora_composition_with_arah_edit(
     }
 
 
+def audit_right_censoring_and_simpson(
+    base_outcomes: list[int],
+    cand_outcomes: list[int],
+    base_finished: list[bool],
+    cand_finished: list[bool],
+    *,
+    min_base_finish_rate: float = 0.95,
+    arah_src: Path | None = None,
+) -> dict[str, Any]:
+    """Audit a benchmark for right-censoring / token-cap truncation confounders via ``arah.eval.shift`` exact Manski
+    partial-identification ATE bounds and Simpson-reversal checks.
+
+    Any benchmark where ``base_finished`` falls below ``min_base_finish_rate`` OR where the Manski worst-case interval
+    crosses zero is flagged as ``cap_confounded=True`` so capped efficiency gains can NEVER masquerade as unconstrained
+    ceiling capability gains."""
+    ensure_arah_importable(DEFAULT_ARAH_SRC if arah_src is None else arah_src)
+    from arah.eval.shift import manski_ate_bounds, simpson_reversal_check  # noqa: PLC0415
+
+    n = len(base_outcomes)
+    if not (len(cand_outcomes) == len(base_finished) == len(cand_finished) == n) or n == 0:
+        raise ValueError("Outcome and finish-indicator lists must be non-empty and equal length.")
+    bo = np.asarray(base_outcomes, dtype=np.float64)
+    co = np.asarray(cand_outcomes, dtype=np.float64)
+    bf = np.asarray(base_finished, dtype=bool)
+    cf = np.asarray(cand_finished, dtype=bool)
+
+    q0_miss = float((~bf).mean())
+    q1_miss = float((~cf).mean())
+    mu0_obs = float(bo[bf].mean()) if bf.any() else 0.0
+    mu1_obs = float(co[cf].mean()) if cf.any() else 0.0
+    manski = manski_ate_bounds(mu1_obs, q1_miss, mu0_obs, q0_miss, 0.0, 1.0)
+
+    b_closed_delta = float(co[bf].mean() - bo[bf].mean()) if bf.any() else 0.0
+    both = bf & cf
+    both_closed_delta = float(co[both].mean() - bo[both].mean()) if both.any() else 0.0
+    headline_delta = float(co.mean() - bo.mean())
+
+    # Exact Simpson check across [finished, truncated] strata when both strata have support
+    simpson_reversed = False
+    if bf.any() and (~bf).any() and cf.any() and (~cf).any():
+        d_fin = float(co[cf].mean() - bo[bf].mean())
+        d_trc = float(co[~cf].mean() - bo[~bf].mean())
+        simp = simpson_reversal_check(
+            delta_1=d_fin,
+            delta_2=d_trc,
+            base_1=float(bo[bf].mean()),
+            base_2=float(bo[~bf].mean()),
+            p_treat_s1=float(cf.mean()),
+            p_ctrl_s1=float(bf.mean()),
+        )
+        simpson_reversed = bool(simp.reversed)
+    elif headline_delta > 0.0 and b_closed_delta < 0.0:
+        simpson_reversed = True
+
+    base_finish_rate = float(bf.mean())
+    cand_finish_rate = float(cf.mean())
+    cap_confounded = bool(base_finish_rate < float(min_base_finish_rate))
+    unconstrained_sign_identified = bool(float(manski.ate_lower) > 0.0)
+    return {
+        "n": n,
+        "base_finish_rate": round(base_finish_rate, 4),
+        "cand_finish_rate": round(cand_finish_rate, 4),
+        "headline_delta": round(headline_delta, 4),
+        "base_closed_delta": round(b_closed_delta, 4),
+        "both_closed_delta": round(both_closed_delta, 4),
+        "manski_ate_low": round(float(manski.ate_lower), 4),
+        "manski_ate_high": round(float(manski.ate_upper), 4),
+        "manski_crosses_zero": bool(float(manski.ate_lower) <= 0.0 <= float(manski.ate_upper)),
+        "unconstrained_sign_identified": unconstrained_sign_identified,
+        "simpson_reversed": simpson_reversed,
+        "cap_confounded": cap_confounded,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="arah v1.3.3 closed-loop PV-VAP & campaign controller.")
     p.add_argument("--audit_v7_exports", default=None, help="Path to local halo_exports dir for live arah audit.")

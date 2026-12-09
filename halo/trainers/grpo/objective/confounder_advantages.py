@@ -45,6 +45,8 @@ class DebiasDiagnostics:
     effort_quantile_applied: bool = False
     concise_think_only: bool = False
     concise_deadzone_chars: float = 0.0
+    concise_zero_penalty_efforts: tuple[str, ...] = ()
+    concise_min_pass_rate: float = 0.0
 
 
 def _completion_to_text_and_think(completion: Any) -> tuple[str, int]:
@@ -263,21 +265,54 @@ def fit_chamberlain_confounder_weights(
     return beta, dof, vr
 
 
+def _parse_protected_efforts(zero_penalty_efforts: str | Sequence[str] | None) -> frozenset[str]:
+    if not zero_penalty_efforts:
+        return frozenset()
+    if isinstance(zero_penalty_efforts, str):
+        return frozenset(tok.strip().lower() for tok in zero_penalty_efforts.split(",") if tok.strip())
+    return frozenset(str(tok).strip().lower() for tok in zero_penalty_efforts if str(tok).strip())
+
+
+def _is_protected_effort(effort: str | float | None, protected: frozenset[str]) -> bool:
+    if not protected or effort is None:
+        return False
+    if isinstance(effort, str):
+        return effort.strip().lower() in protected
+    for name in protected:
+        idx = EFFORT_LEVEL_INDEX.get(name)
+        if idx is not None and abs(float(effort) - idx) < 1e-6:
+            return True
+    return False
+
+
 def _apply_chamberlain_residuals(
     rewards_by_group: Sequence[Sequence[float]],
     z_by_group: Sequence[np.ndarray],
     effective_beta: np.ndarray,
     bound: float | None,
+    *,
+    efforts_by_group: Sequence[str | float] | None = None,
+    zero_penalty_efforts: str | Sequence[str] | None = None,
 ) -> list[list[float]]:
-    """Subtract bounded within-prompt confounder residuals ``-(Z_tilde @ effective_beta)`` from each group."""
+    """Subtract bounded within-prompt confounder residuals ``-(Z_tilde @ effective_beta)`` from each group.
+
+    On protected ``zero_penalty_efforts`` (e.g. ``high,xhigh``), zeros ``log_len`` and ``think_frac`` confounder
+    slopes so Chamberlain debiasing never stealthily penalizes long-horizon reasoning depth."""
+    protected = _parse_protected_efforts(zero_penalty_efforts)
+    beta_no_len = effective_beta.copy()
+    if beta_no_len.size >= 2:
+        beta_no_len[0] = 0.0
+        beta_no_len[1] = 0.0
     cleaned: list[list[float]] = []
-    for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
+    for g_idx, (rewards, z_mat) in enumerate(zip(rewards_by_group, z_by_group, strict=True)):
         r_arr = np.asarray(rewards, dtype=np.float64)
         if len(rewards) < 2:
             cleaned.append(r_arr.tolist())
             continue
+        eff = efforts_by_group[g_idx] if efforts_by_group is not None else None
+        g_beta = beta_no_len if _is_protected_effort(eff, protected) else effective_beta
         z_tilde = z_mat - np.mean(z_mat, axis=0, keepdims=True)
-        delta = -(z_tilde @ effective_beta)
+        delta = -(z_tilde @ g_beta)
         if bound is not None and bound > 0.0:
             delta = bound * np.tanh(delta / bound)
         cleaned.append((r_arr + delta).tolist())
@@ -361,16 +396,20 @@ def apply_concise_pass_preference(
     think_only: bool = False,
     deadzone_chars: float = 0.0,
     efforts_by_group: Sequence[str | float] | None = None,
+    zero_penalty_efforts: str | Sequence[str] | None = None,
+    min_pass_rate: float = 0.0,
 ) -> list[list[float]]:
     """Add strictly outcome-dominant, difficulty-adaptive conciseness credit strictly inside each prompt's passing tier.
 
     Standardizes log completion length solely across the passing completions of each prompt (requiring >= 2 passes),
     so hard prompts with 1 passing breakthrough keep full credit, failing rollouts never receive a shortness bonus,
     and passing completions strictly dominate failing ones. When ``think_only=True`` and/or ``deadzone_chars > 0``,
-    only excess internal thinking above the effort-scaled deadzone is shaped, protecting user-facing output lengths
-    and edge-case verification depth."""
+    only excess internal thinking above the effort-scaled deadzone is shaped, zero-thinking passes never outrank
+    reasoned passes, protected ``zero_penalty_efforts`` receive identically 0.0 length shaping, and hard groups with
+    raw pass rate below ``min_pass_rate`` (JET/ALP difficulty gating) receive identically 0.0 length shaping."""
     if weight <= 0.0:
         return [list(map(float, g)) for g in rewards_by_group]
+    protected = _parse_protected_efforts(zero_penalty_efforts)
     flat_raw = [float(r) for g in raw_rewards_by_group for r in g]
     if not flat_raw:
         return [list(map(float, g)) for g in rewards_by_group]
@@ -397,11 +436,26 @@ def apply_concise_pass_preference(
         zip(rewards_by_group, completions_by_group, raw_rewards_by_group, strict=True)
     ):
         r_arr = np.asarray(rewards, dtype=np.float64)
+        eff = efforts_by_group[g_idx] if efforts_by_group is not None else "medium"
+        if _is_protected_effort(eff, protected):
+            out.append(r_arr.tolist())
+            continue
         pass_idx = [i for i, rv in enumerate(raw_g) if float(rv) >= pass_threshold]
         if len(pass_idx) < 2:
             out.append(r_arr.tolist())
             continue
-        eff = efforts_by_group[g_idx] if efforts_by_group is not None else "medium"
+        if min_pass_rate > 0.0 and (len(pass_idx) / max(1, len(raw_g))) < float(min_pass_rate) - 1e-12:
+            out.append(r_arr.tolist())
+            continue
+        # Guard CE-2: under think_only=True, never award a shortness bonus to zero-thinking lucky guesses when
+        # reasoned passing completions exist in the same group.
+        if think_only:
+            reasoned_pass_idx = [i for i in pass_idx if _completion_to_text_and_think(comps[i])[1] > 0]
+            if len(reasoned_pass_idx) < len(pass_idx):
+                pass_idx = reasoned_pass_idx
+            if len(pass_idx) < 2:
+                out.append(r_arr.tolist())
+                continue
         dz_floor = effort_deadzone_floor(eff, deadzone_chars)
         log_lens = np.asarray(
             [
@@ -701,12 +755,15 @@ def apply_effort_quantile_efficiency_penalty(
     raw_rewards_by_group: Sequence[Sequence[float]] | None = None,
     think_only: bool = False,
     deadzone_chars: float = 0.0,
+    zero_penalty_efforts: str | Sequence[str] | None = None,
+    min_pass_rate: float = 0.0,
 ) -> list[list[float]]:
     """MiniMax-M4 Sec. 6.2.3 (Eqs. 26-31) effort-dependent, group-relative lower-quantile joint token+turn penalty.
 
     Applies ``r_eff = -min(c_max_eff, k(b) * ([l - Q_rho(l)]_+ / L_norm + gamma * [n - Q_rho(n)]_+ / N_norm))`` per
-    group. When ``outcome_dominant=True`` and discrete outcome tiers exist, ``c_max_eff`` is capped strictly below the
-    minimum tier gap so ``min_{R=1} R_tilde > max_{R=0} R_tilde`` holds unconditionally.
+    group. Protected ``zero_penalty_efforts`` and hard groups with pass rate below ``min_pass_rate`` receive exact
+    zero penalty; when ``outcome_dominant=True`` and discrete outcome tiers exist, ``c_max_eff`` is capped strictly
+    below the minimum tier gap so ``min_{R=1} R_tilde > max_{R=0} R_tilde`` holds unconditionally.
     """
     if not (0.0 <= quantile_rho <= 1.0):
         raise ValueError(f"quantile_rho must be in [0, 1], got {quantile_rho}")
@@ -715,8 +772,15 @@ def apply_effort_quantile_efficiency_penalty(
     if len(efforts_by_group) != len(rewards_by_group) or len(completions_by_group) != len(rewards_by_group):
         raise ValueError("rewards_by_group, completions_by_group, and efforts_by_group must have equal length.")
 
+    protected = _parse_protected_efforts(zero_penalty_efforts)
     ref_groups = raw_rewards_by_group if raw_rewards_by_group is not None else rewards_by_group
     tier_gap = _detect_outcome_tier_gap(ref_groups) if outcome_dominant else None
+    flat_ref = [float(r) for g in ref_groups for r in g]
+    pass_thr = (
+        (max(flat_ref) - 0.5 * float(tier_gap))
+        if (flat_ref and tier_gap is not None)
+        else (max(flat_ref) - 1e-6 if flat_ref else 0.5)
+    )
     c_cap = float(c_max)
     if tier_gap is not None:
         # Strict margin (< 0.5 * tier_gap) guarantees min_{R=high} R~ > max_{R=low} R~ even stacked with debiasing.
@@ -727,9 +791,15 @@ def apply_effort_quantile_efficiency_penalty(
         zip(rewards_by_group, completions_by_group, efforts_by_group, strict=True)
     ):
         r_list = [float(x) for x in rews]
-        if len(r_list) < 2 or k0 == 0.0 or c_cap == 0.0:
+        if len(r_list) < 2 or k0 == 0.0 or c_cap == 0.0 or _is_protected_effort(eff, protected):
             out.append(r_list)
             continue
+        if min_pass_rate > 0.0:
+            raw_g = ref_groups[g_idx]
+            p_rate = sum(1 for rv in raw_g if float(rv) >= pass_thr) / max(1, len(raw_g))
+            if p_rate < float(min_pass_rate) - 1e-12:
+                out.append(r_list)
+                continue
         kb = effort_decay_coeff(eff, k0=k0, tau=tau)
         dz_floor = effort_deadzone_floor(eff, deadzone_chars)
         if lengths_by_group is not None:
@@ -874,6 +944,8 @@ def score_offline_groups(
     concise_pass_weight: float = 0.0,
     concise_think_only: bool = False,
     concise_deadzone_chars: float = 0.0,
+    concise_zero_penalty_efforts: str | Sequence[str] = "",
+    concise_min_pass_rate: float = 0.0,
     effort_quantile_k0: float = 0.0,
     effort_quantile_tau: float = 1.0,
     effort_quantile_rho: float = 0.25,
@@ -910,7 +982,14 @@ def score_offline_groups(
         betas, within_dof, var_removed, selected_alpha = _fit_chamberlain_system(
             working_rewards, z_by_group, ridge_alpha=confounder_ridge_alpha, non_negative=use_nnls
         )
-        working_rewards = _apply_chamberlain_residuals(working_rewards, z_by_group, betas, bound)
+        working_rewards = _apply_chamberlain_residuals(
+            working_rewards,
+            z_by_group,
+            betas,
+            bound,
+            efforts_by_group=efforts_by_group,
+            zero_penalty_efforts=concise_zero_penalty_efforts,
+        )
 
     teacher_applied = False
     if teacher_tiebreak_weight > 0.0:
@@ -942,6 +1021,8 @@ def score_offline_groups(
             think_only=concise_think_only,
             deadzone_chars=concise_deadzone_chars,
             efforts_by_group=efforts_by_group,
+            zero_penalty_efforts=concise_zero_penalty_efforts,
+            min_pass_rate=concise_min_pass_rate,
         )
         if tier_gap is None:
             tier_gap = raw_tier_gap
@@ -968,6 +1049,8 @@ def score_offline_groups(
             raw_rewards_by_group=raw_rewards,
             think_only=concise_think_only,
             deadzone_chars=concise_deadzone_chars,
+            zero_penalty_efforts=concise_zero_penalty_efforts,
+            min_pass_rate=concise_min_pass_rate,
         )
         if tier_gap is None:
             tier_gap = raw_tier_gap
@@ -1011,5 +1094,7 @@ def score_offline_groups(
         effort_quantile_applied=effort_quantile_applied,
         concise_think_only=concise_think_only,
         concise_deadzone_chars=float(concise_deadzone_chars),
+        concise_zero_penalty_efforts=tuple(sorted(_parse_protected_efforts(concise_zero_penalty_efforts))),
+        concise_min_pass_rate=float(concise_min_pass_rate),
     )
     return advantages, diagnostics

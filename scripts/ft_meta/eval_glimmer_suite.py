@@ -80,19 +80,35 @@ def _clean_math(text: str | None) -> str:
         return ""
     s = text.strip().strip("$").strip()
     s = s.replace("{,}", "")
-    for pat in (
-        r"\\left",
-        r"\\right",
-        r"\\,",
-        r"\\;",
-        r"\\!",
-        r"\\:",
-        r"\\text\{([^}]*)\}",
-        r"\\mathrm\{([^}]*)\}",
-        r"\\mathbf\{([^}]*)\}",
-        r"\\textbf\{([^}]*)\}",
-    ):
-        s = re.sub(pat, r"\1" if "([^}]*)" in pat else "", s)
+    # Strip classic TeX {\rm ...}, {\bf ...} and nested LaTeX text/font wrappers cleanly.
+    for _ in range(3):
+        prev = s
+        s = re.sub(r"\{\\(?:rm|bf|it|sf|tt)\s+([^{}]*)\}", r"\1", s)
+        for pat in (
+            r"\\left",
+            r"\\right",
+            r"\\,",
+            r"\\;",
+            r"\\!",
+            r"\\:",
+            r"\\ ",
+            r"\\quad",
+            r"\\qquad",
+            r"\\text\{([^{}]*)\}",
+            r"\\mathrm\{([^{}]*)\}",
+            r"\\mathbf\{([^{}]*)\}",
+            r"\\textbf\{([^{}]*)\}",
+            r"\\textrm\{([^{}]*)\}",
+            r"\\textit\{([^{}]*)\}",
+            r"\\operatorname\{([^{}]*)\}",
+            r"\\mbox\{([^{}]*)\}",
+            r"\\rm\s+",
+        ):
+            s = re.sub(pat, r"\1" if "([^{}]*)" in pat else "", s)
+        if s == prev:
+            break
+    # Normalize single-token braced subscripts (e.g. 52_{8} -> 52_8, 204_{5} -> 204_5).
+    s = re.sub(r"_\{([0-9A-Za-z]+)\}", r"_\1", s)
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
     s = re.sub(r"\\frac(\d)(\d)", r"\\frac{\1}{\2}", s)
     return s.replace(" ", "").rstrip(".")
@@ -156,6 +172,21 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
     cp, cg = _clean_math(pred), _clean_math(gold)
     if not cp or not cg:
         return False
+    # Handle valid trailing reformulations like "3<\lambda\le 4, i.e. \lambda\in(3,4]" or "i.e. the range is (2,\infty)"
+    # when the ground truth contains no "i.e.".
+    if "i.e." not in cg.lower() and re.search(r"i\.e\.", cp, flags=re.IGNORECASE):
+        tail = re.split(r"i\.e\.", cp, flags=re.IGNORECASE)[-1]
+        tail = re.sub(r"^(?:therangeis|theintervalis|thesolutionis|so|hence|thus)", "", tail, flags=re.IGNORECASE)
+        if tail:
+            cp = tail
+    # Handle set/interval membership wrappers like "x\in\{3,5,7\}" or "\lambda\in(3,4]" vs "3,5,7" or "(3,4]".
+    if "\\in" not in cg and "\\in" in cp:
+        in_parts = cp.split("\\in")
+        if len(in_parts) == 2 and in_parts[1]:
+            rhs = in_parts[1]
+            if rhs.startswith("\\{") and rhs.endswith("\\}") and not (cg.startswith("\\{") and cg.endswith("\\}")):
+                rhs = rhs[2:-2]
+            cp = rhs
     # Handle valid model responses like "\boxed{x = 42}", "\boxed{V_2/V_1 = 4.5}", "\boxed{\approx 7.5}", or
     # "\boxed{T \approx 4.86 \cdot 10^4}" when the ground-truth answer contains no relation symbol.
     rel_pat = r"(?:\\approx|\\simeq|\\sim|=)"
@@ -167,7 +198,13 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
         return True
     fg = _parse_numeric_value(cg, allow_trailing_units=False)
     if fg is not None:
-        has_sep = bool(pred and _RAW_UNIT_SEP_RE.search(pred))
+        has_sep = bool(
+            pred
+            and (
+                _RAW_UNIT_SEP_RE.search(pred)
+                or re.search(r"\d(?:\^\{?[+-]?\d+\}?)?(?:\s|\\,|\\;)*\{\\rm\s+[a-zA-Z]", pred)
+            )
+        )
         fp = _parse_numeric_value(cp, allow_trailing_units=True, has_explicit_unit_sep=has_sep)
         if fp is not None and abs(fp - fg) <= rel_tol * max(1.0, abs(fg)):
             return True

@@ -10,6 +10,7 @@ import ast
 import gzip
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -142,10 +143,21 @@ def stratified_round_robin(rows: list[dict[str, Any]], key: str, limit: int) -> 
 
 
 def match_theoremqa_bool(pred: str | None, gold: str) -> bool:
-    """Exact boolean equivalence for TheoremQA bool answers."""
+    """Exact boolean equivalence for TheoremQA bool answers, invariant to LaTeX text/font wrappers."""
     if pred is None:
         return False
-    p = pred.strip().lower().strip(". ")
+    s = pred.strip()
+    for _ in range(3):
+        prev = s
+        s = re.sub(r"\{\\(?:rm|bf|it|sf|tt)\s+([^{}]*)\}", r"\1", s)
+        s = re.sub(
+            r"\\(?:text|mathrm|mathbf|textbf|textrm|textit|operatorname|mbox)\s*\{([^{}]*)\}",
+            r"\1",
+            s,
+        )
+        if s == prev:
+            break
+    p = re.sub(r"\\[,;!:.\s]", "", s).strip(" .${}").lower()
     g = gold.strip().lower()
     if g in ("true", "yes", "1"):
         return p in ("true", "yes", "1")
@@ -367,6 +379,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--seeds", default="42", help="Comma-separated seeds (seed 0 runs greedy T=0.0; multi-seed runs T=0.6)."
     )
+    p.add_argument(
+        "--budget_mode",
+        choices=("unconstrained", "capped"),
+        default="unconstrained",
+        help="'unconstrained' uses 16384t for high/xhigh GPQA/AIME/HMMT & 2048t for IFEval so Base never truncates; "
+        "'capped' runs legacy 4096t/1024t budget-constrained efficiency checks.",
+    )
     p.add_argument("--cache_json", default="", help="Optional pre-cached eval JSON path.")
     p.add_argument("--output_json", required=True)
     p.add_argument("--dry_run", action="store_true", help="Validate CLI args & print plan without loading vLLM.")
@@ -411,13 +430,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     use_lora = bool(args.adapter_path)
+    max_model_len = 20480 if args.budget_mode == "unconstrained" else 10240
     llm = LLM(
         model=args.model_name_or_path,
         revision=args.model_revision,
         dtype="bfloat16",
         enable_lora=use_lora,
         max_lora_rank=64 if use_lora else 16,
-        max_model_len=10240,
+        max_model_len=max_model_len,
         max_num_seqs=256,
         enable_prefix_caching=True,
         gpu_memory_utilization=0.90,
@@ -436,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _gen(
         prompts: list[str], *, max_new: int, lr: LoRARequest | None, seed: int, temp: float
-    ) -> tuple[list[str], list[int]]:
+    ) -> tuple[list[str], list[int], list[str]]:
         sp = SamplingParams(
             temperature=temp,
             top_p=0.95 if temp > 0 else 1.0,
@@ -446,7 +466,11 @@ def main(argv: list[str] | None = None) -> int:
             seed=seed,
         )
         outs = llm.generate(prompts, sp, lora_request=lr)
-        return [o.outputs[0].text for o in outs], [len(o.outputs[0].token_ids) for o in outs]
+        return (
+            [o.outputs[0].text for o in outs],
+            [len(o.outputs[0].token_ids) for o in outs],
+            [str(getattr(o.outputs[0], "finish_reason", "unknown")) for o in outs],
+        )
 
     results_by_seed: dict[str, Any] = {}
     out_path = Path(args.output_json)
@@ -468,10 +492,15 @@ def main(argv: list[str] | None = None) -> int:
                         "math500_4096",
                         "theoremqa_300",
                     ):
+                        unconstrained = args.budget_mode == "unconstrained"
                         eff, cap = (
-                            ("high", 2048)
+                            ("high", 4096 if unconstrained else 2048)
                             if bk == "theoremqa_300"
-                            else (("high", 4096) if bk == "math500_4096" else ("xhigh", 4096))
+                            else (
+                                ("high", 8192 if unconstrained else 4096)
+                                if bk == "math500_4096"
+                                else ("xhigh", 16384 if unconstrained else 4096)
+                            )
                         )
                         prompts = [
                             _render(
@@ -481,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             for x in items
                         ]
-                        raws, lens = _gen(prompts, max_new=cap, lr=lr, seed=seed, temp=temp)
+                        raws, lens, freasons = _gen(prompts, max_new=cap, lr=lr, seed=seed, temp=temp)
                         outs_s, outs_l = [], []
                         for raw, x in zip(raws, items, strict=True):
                             rt, ct = parse_muse_generation(raw)
@@ -495,18 +524,27 @@ def main(argv: list[str] | None = None) -> int:
                                 outs_l.append(int(math_equal(pf, x["answer"])))
                         arm_res[bk] = {
                             "n": len(items),
+                            "effort": eff,
+                            "max_tokens": cap,
                             "strict_pass1": round(float(np.mean(outs_s)), 4),
                             "lenient_pass1": round(float(np.mean(outs_l)), 4),
+                            "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs_s,
                             "outcomes": outs_l,
+                            "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
                     elif bk in ("gpqa_4096", "supergpqa_300", "mmlu_pro_500"):
+                        unconstrained = args.budget_mode == "unconstrained"
                         eff, cap = (
-                            ("xhigh", 4096)
+                            ("xhigh", 16384 if unconstrained else 4096)
                             if bk == "gpqa_4096"
-                            else (("high", 2048) if bk == "supergpqa_300" else ("medium", 1024))
+                            else (
+                                ("high", 8192 if unconstrained else 2048)
+                                if bk == "supergpqa_300"
+                                else ("medium", 2048 if unconstrained else 1024)
+                            )
                         )
                         letters = "ABCDEFGHIJ"
                         prompts = [
@@ -524,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             for x in items
                         ]
-                        raws, lens = _gen(prompts, max_new=cap, lr=lr, seed=seed, temp=temp)
+                        raws, lens, freasons = _gen(prompts, max_new=cap, lr=lr, seed=seed, temp=temp)
                         outs_s = [
                             int(extract_mcq_letter(parse_muse_generation(r)[1], "") == x["answer"])
                             for r, x in zip(raws, items, strict=True)
@@ -535,14 +573,19 @@ def main(argv: list[str] | None = None) -> int:
                         ]
                         arm_res[bk] = {
                             "n": len(items),
+                            "effort": eff,
+                            "max_tokens": cap,
                             "strict_pass1": round(float(np.mean(outs_s)), 4),
                             "lenient_pass1": round(float(np.mean(outs_l)), 4),
+                            "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs_s,
                             "outcomes": outs_l,
+                            "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
                     elif bk == "humaneval_plus":
+                        code_cap = 3072 if args.budget_mode == "unconstrained" else 1536
                         prompts = [
                             _render(
                                 f"Complete the following Python function cleanly and handle all edge cases. Return the complete implementation inside a single ```python ... ``` block.\n\n```python\n{x['prompt']}\n```",
@@ -550,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             for x in items
                         ]
-                        raws, lens = _gen(prompts, max_new=1536, lr=lr, seed=seed, temp=temp)
+                        raws, lens, freasons = _gen(prompts, max_new=code_cap, lr=lr, seed=seed, temp=temp)
                         outs = list(
                             pool.map(
                                 _score_hep,
@@ -562,13 +605,18 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         arm_res[bk] = {
                             "n": len(items),
+                            "effort": "medium",
+                            "max_tokens": code_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
+                            "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
                     elif bk == "mbpp_plus":
+                        code_cap = 3072 if args.budget_mode == "unconstrained" else 1536
                         prompts = [
                             _render(
                                 f"{x['prompt']}\n\nYour code must define the exact function tested below:\n```python\n"
@@ -578,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             for x in items
                         ]
-                        raws, lens = _gen(prompts, max_new=1536, lr=lr, seed=seed, temp=temp)
+                        raws, lens, freasons = _gen(prompts, max_new=code_cap, lr=lr, seed=seed, temp=temp)
                         outs = list(
                             pool.map(
                                 _score_mbpp_plus,
@@ -590,13 +638,18 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         arm_res[bk] = {
                             "n": len(items),
+                            "effort": "medium",
+                            "max_tokens": code_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
+                            "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
                     elif bk == "bigcodebench_200":
+                        code_cap = 4096 if args.budget_mode == "unconstrained" else 1536
                         prompts = [
                             _render(
                                 f"{x['instruct_prompt']}\n\nReturn your complete self-contained Python implementation inside a single ```python ... ``` block.",
@@ -604,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             for x in items
                         ]
-                        raws, lens = _gen(prompts, max_new=1536, lr=lr, seed=seed, temp=temp)
+                        raws, lens, freasons = _gen(prompts, max_new=code_cap, lr=lr, seed=seed, temp=temp)
                         outs = list(
                             pool.map(
                                 _score_bcb,
@@ -616,15 +669,20 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         arm_res[bk] = {
                             "n": len(items),
+                            "effort": "medium",
+                            "max_tokens": code_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
+                            "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
                     elif bk == "ifeval_541":
-                        raws, lens = _gen(
-                            [_render(x["prompt"], "low") for x in items], max_new=1024, lr=lr, seed=seed, temp=temp
+                        if_cap = 2048 if args.budget_mode == "unconstrained" else 1024
+                        raws, lens, freasons = _gen(
+                            [_render(x["prompt"], "low") for x in items], max_new=if_cap, lr=lr, seed=seed, temp=temp
                         )
                         outs = [
                             int(verify_ifeval_row(parse_muse_generation(r)[1], x))
@@ -632,10 +690,14 @@ def main(argv: list[str] | None = None) -> int:
                         ]
                         arm_res[bk] = {
                             "n": len(items),
+                            "effort": "low",
+                            "max_tokens": if_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
+                            "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
                 seed_rep[arm_name] = arm_res

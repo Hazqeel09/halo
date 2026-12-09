@@ -544,6 +544,7 @@ def iso_cts_residual_merge_lora(
     isotropic_gamma: float = 0.45,
     anchor_top_k: int = 4,
     anchor_top_k_damp: float = 1.0,
+    noise_floor_ratio: float = 0.05,
     protected_fisher_path: str | Path | None = None,
     nullspace_damping: float = 0.0,
     nope_layer_boost: float = 1.0,
@@ -564,6 +565,8 @@ def iso_cts_residual_merge_lora(
         raise ValueError("candidate_dirs and residual_weights must be non-empty sequences of equal length.")
     if not (0.0 <= isotropic_gamma <= 1.0):
         raise ValueError(f"isotropic_gamma must lie in [0, 1], got {isotropic_gamma}")
+    if not (0.0 <= noise_floor_ratio < 1.0):
+        raise ValueError(f"noise_floor_ratio must lie in [0, 1), got {noise_floor_ratio}")
     if anchor_top_k < 0 or not (0.0 < anchor_top_k_damp <= 1.0):
         raise ValueError(
             f"anchor_top_k must be >= 0 and anchor_top_k_damp in (0, 1], got ({anchor_top_k}, {anchor_top_k_damp})"
@@ -642,18 +645,25 @@ def iso_cts_residual_merge_lora(
             res_s.append(-w_sum * a_scale)
 
         qb_r, u_r, s_r, vh_r, qa_r = _qr_svd_low_rank(res_b, res_a, res_s)
-        nz = s_r > 1e-12 * max(1.0, float(s_r[0].item()) if s_r.numel() else 1.0)
+        s0_res = float(s_r[0].item()) if s_r.numel() else 0.0
+        nz = s_r > 1e-12 * max(1.0, s0_res)
         s_nz = s_r[nz]
         pre_iso_ranks.append(_shannon_eff_rank(s_nz))
 
-        # 3. Iso-CTS energy-preserving spectral flattening on active residual singular values
+        # 3. Iso-CTS energy-preserving spectral flattening strictly on signal modes above noise_floor_ratio * s_0:
+        # sub-floor tail modes (BF16 storage roundoff or rank-truncation ghost tails) stay UNMODIFIED so total
+        # residual Frobenius norm is conserved to 1e-15 while tail noise is NEVER amplified (fixes CE-8!).
         if s_nz.numel() > 0:
-            frob_res = float(torch.sqrt((s_nz * s_nz).sum()).item())
             if isotropic_gamma > 0.0:
-                s_rms = math.sqrt(float((s_nz * s_nz).mean().item()))
-                s_flat = (1.0 - float(isotropic_gamma)) * s_nz + float(isotropic_gamma) * s_rms
-                flat_frob = float(torch.sqrt((s_flat * s_flat).sum()).item())
-                s_iso = s_flat * (frob_res / flat_frob) if flat_frob > 1e-24 else s_flat
+                sig_mask = s_nz > (float(noise_floor_ratio) * s0_res)
+                s_iso = s_nz.clone()
+                if int(sig_mask.sum().item()) >= 2:
+                    s_sig = s_nz[sig_mask]
+                    frob_sig = float(torch.sqrt((s_sig * s_sig).sum()).item())
+                    s_rms = math.sqrt(float((s_sig * s_sig).mean().item()))
+                    s_flat = (1.0 - float(isotropic_gamma)) * s_sig + float(isotropic_gamma) * s_rms
+                    flat_frob = float(torch.sqrt((s_flat * s_flat).sum()).item())
+                    s_iso[sig_mask] = s_flat * (frob_sig / flat_frob) if flat_frob > 1e-24 else s_flat
             else:
                 s_iso = s_nz
             post_iso_ranks.append(_shannon_eff_rank(s_iso))

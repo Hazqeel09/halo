@@ -200,6 +200,24 @@ class OfflineGRPOConfig(
             "concise_pass_weight and effort_quantile_k0 are 0."
         },
     )
+    concise_zero_penalty_efforts: str = field(
+        default="",
+        metadata={
+            "help": "Comma-separated reasoning effort tiers (e.g. 'high,xhigh,max') on which ALL length and "
+            "efficiency shaping (concise_pass_weight, effort_quantile_k0, and Chamberlain log_len debiasing) is "
+            "strictly zeroed, preserving unconstrained long-horizon frontier reasoning ceilings. Refused when "
+            "confounder_debias, concise_pass_weight, and effort_quantile_k0 are all off."
+        },
+    )
+    concise_min_pass_rate: float = field(
+        default=0.0,
+        metadata={
+            "help": "JET/ALP difficulty-gating minimum group pass rate in [0, 1] required before concise_pass_weight "
+            "or effort_quantile_k0 applies length pressure (0 = all groups). Hard low-pass-rate groups below this "
+            "threshold receive zero length penalty, preserving Pass@k breakthroughs. Refused when both "
+            "concise_pass_weight and effort_quantile_k0 are 0."
+        },
+    )
     effort_quantile_k0: float = field(
         default=0.0,
         metadata={
@@ -311,6 +329,7 @@ class OfflineGRPOConfig(
         require_finite(owner, ge=0, le=0.20, teacher_tiebreak_weight=self.teacher_tiebreak_weight)
         require_finite(owner, ge=0, le=0.20, concise_pass_weight=self.concise_pass_weight)
         require_finite(owner, ge=0, concise_deadzone_chars=self.concise_deadzone_chars)
+        require_finite(owner, ge=0, le=1.0, concise_min_pass_rate=self.concise_min_pass_rate)
         require_finite(owner, ge=0, effort_quantile_k0=self.effort_quantile_k0)
         require_finite(owner, gt=0, effort_quantile_tau=self.effort_quantile_tau)
         require_finite(owner, ge=0, le=1.0, effort_quantile_rho=self.effort_quantile_rho)
@@ -323,10 +342,16 @@ class OfflineGRPOConfig(
                 f"within 0.20 * tier_gap to guarantee strict outcome dominance alongside Chamberlain debiasing."
             )
         eff_pen_cap = self.effort_quantile_c_max if self.effort_quantile_k0 > 0.0 else 0.0
-        if self.teacher_tiebreak_weight + self.concise_pass_weight + eff_pen_cap > 0.40 + 1e-12:
+        # Exact worst-case pass-minus-fail gap erosion: Chamberlain uses <= 0.50*gap (pass -0.25, fail +0.25),
+        # teacher_tiebreak shifts both tiers (<= 2*w_t*gap), concise_pass shifts passes only (<= w_c*gap), and
+        # effort_quantile deducts in [-c_max, 0] (<= c_max*gap). Bounding 2*w_t + w_c + c_max <= 0.45 guarantees
+        # >= 0.05 * tier_gap strict outcome dominance across every feasible configuration.
+        non_chamb_erosion = 2.0 * self.teacher_tiebreak_weight + self.concise_pass_weight + eff_pen_cap
+        if non_chamb_erosion > 0.45 + 1e-12:
             raise ValueError(
-                f"Combined reward shapers ({self.teacher_tiebreak_weight + self.concise_pass_weight + eff_pen_cap:.3f}) "
-                f"exceed 0.40: must keep >= 0.10 * tier_gap strict outcome-dominance margin alongside Chamberlain."
+                f"Worst-case non-Chamberlain outcome-gap erosion "
+                f"(2*teacher_tiebreak + concise_pass + effort_quantile_c_max = {non_chamb_erosion:.3f}) "
+                f"exceeds 0.45: must preserve >= 0.05 * tier_gap strict outcome-dominance margin alongside Chamberlain."
             )
         require_finite(owner, ge=0, token_balance_neg_ratio=self.token_balance_neg_ratio)
         require_finite(owner, ge=0, lt=1, fork_entropy_quantile=self.fork_entropy_quantile)
@@ -348,12 +373,14 @@ class OfflineGRPOConfig(
                 "Offline GRPO with confounder_debias, concise_pass_weight, and effort_quantile_k0 off",
                 self,
                 "concise_think_only",
+                "concise_zero_penalty_efforts",
             )
         if self.concise_pass_weight == 0.0 and self.effort_quantile_k0 == 0.0:
             reject_non_default_args(
                 "Offline GRPO with concise_pass_weight and effort_quantile_k0 off",
                 self,
                 "concise_deadzone_chars",
+                "concise_min_pass_rate",
             )
         if self.effort_quantile_k0 == 0.0:
             reject_non_default_args(

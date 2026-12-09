@@ -234,9 +234,9 @@ def run_minimill_gate(item: dict[str, Any], *, timeout_sec: float = 2.0) -> Mini
             traps = [f"\\boxed{{{wrong_l}}}", "No option selected."]
             alts = [f"After checking every choice, the answer is ({gold})."]
     elif vtype == "python_exec":
-        ref_code = str(item.get("reference_solution") or "").strip()
+        ref_code = str(item.get("reference_solution") or item.get("reference_code") or "").strip()
         if not ref_code:
-            reasons.append("SpecError: python_exec missing reference_solution for Mechanical Gate.")
+            reasons.append("SpecError: python_exec missing reference_solution/reference_code for Mechanical Gate.")
         else:
             ref_cand = f"```python\n{ref_code}\n```"
             m_fn = re.search(r"def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", ref_code)

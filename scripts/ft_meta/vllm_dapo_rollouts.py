@@ -28,11 +28,19 @@ from scripts.ft_meta.eval_glimmer_suite import parse_muse_generation  # noqa: E4
 from scripts.ft_meta.probe_sd_calibrator import format_cf_sdpo_teacher_prompt  # noqa: E402
 
 MUSE_EFFORT_BUDGETS: dict[str, int] = {
-    "low": 768,
-    "medium": 1536,
-    "high": 3072,
-    "xhigh": 4096,
+    "low": 1536,
+    "medium": 2048,
+    "high": 8192,
+    "xhigh": 16384,
 }
+
+
+def effort_adaptive_probe_size(effort: str, *, default_probe: int = 2, hard_probe: int = 4) -> int:
+    """Effort-adaptive DAPO probe size: uses ``hard_probe`` (default 4) on ``high``/``xhigh`` frontier prompts so
+    solvable ``p = 0.25`` items survive at 68.0% instead of 37.5%, while keeping ``default_probe`` (2) on easy tiers."""
+    if default_probe < 1 or hard_probe < default_probe:
+        raise ValueError(f"Expected 1 <= default_probe <= hard_probe, got ({default_probe}, {hard_probe})")
+    return int(hard_probe) if str(effort).strip().lower() in ("high", "xhigh", "max") else int(default_probe)
 
 
 @dataclass(frozen=True)

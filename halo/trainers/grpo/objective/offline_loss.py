@@ -173,18 +173,29 @@ def mopd_cispo_loss(
     mask: torch.Tensor,
     *,
     is_clip: float = 2.0,
+    is_clip_low: float | None = None,
     adv_clip_low: float = 2.0,
     adv_clip_high: float = 2.0,
     max_horizon_tokens: int | None = None,
+    min_log_prob: float | None = None,
+    error_localized_quantile: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """MiniMax-M4 Sec. 6.3 Eq. 34 sampled-token Multi-Teacher On-Policy Distillation (MOPD) CISPO loss.
+    """MiniMax-M4 Sec. 6.3 Eq. 34 sampled-token Multi-Teacher On-Policy Distillation (MOPD) CISPO loss with optional
+    ROSD error-localized divergence-span gating and negative-advantage log-prob flooring.
 
-    Optimizes ``-(1 / sum(m)) * sum(m * sg[min(exp(log pi - log pi_roll), is_clip)] * A_t * log pi)`` so large
-    importance ratios are one-sided capped without differentiating through the IS weight, eliminating 202K-vocab
-    logit materialization while keeping drifted tail tokens masked out during staged horizon expansion.
-    """
+    Optimizes ``-(1 / sum(m)) * sum(m * sg[clip(exp(log pi - log pi_roll), is_clip_low, is_clip)] * A_t * log pi)``
+    without differentiating through the IS weight, eliminating 202K-vocab logit materialization. When
+    ``error_localized_quantile in (0, 1)``, restricts gradient flow strictly to high-divergence fork tokens where
+    ``|log pi_E - log pi_roll|`` sits at or above that per-row quantile, keeping valid prefixes intact. When
+    ``min_log_prob < 0``, floors ``policy_logps`` on negative-advantage tokens to prevent log-prob collapse."""
     if is_clip <= 0.0:
         raise ValueError(f"is_clip must be > 0, got {is_clip}")
+    if is_clip_low is not None and (is_clip_low < 0.0 or is_clip_low > is_clip):
+        raise ValueError(f"is_clip_low must lie in [0, is_clip], got {is_clip_low}")
+    if min_log_prob is not None and min_log_prob >= 0.0:
+        raise ValueError(f"min_log_prob must be < 0, got {min_log_prob}")
+    if not (0.0 <= error_localized_quantile < 1.0):
+        raise ValueError(f"error_localized_quantile must lie in [0, 1), got {error_localized_quantile}")
     adv, active = mopd_clipped_token_advantages(
         expert_logps,
         rollout_logps,
@@ -193,12 +204,37 @@ def mopd_cispo_loss(
         clip_high=adv_clip_high,
         max_horizon_tokens=max_horizon_tokens,
     )
+    if error_localized_quantile > 0.0 and active.size(1) > 0:
+        with torch.no_grad():
+            abs_gap = (expert_logps.detach() - rollout_logps.detach()).float().abs()
+            n_act = active.sum(dim=1)
+            t_len = active.size(1)
+            masked_desc = torch.where(active, abs_gap, torch.full_like(abs_gap, float("-inf")))
+            sorted_desc, _ = torch.sort(masked_desc, dim=1, descending=True)
+            max_idx = (n_act - 1).clamp(min=0)
+            desc_pos = max_idx.to(torch.float32) * (1.0 - float(error_localized_quantile))
+            lo_idx = desc_pos.floor().to(torch.long).clamp(0, t_len - 1)
+            hi_idx = desc_pos.ceil().to(torch.long).clamp(0, t_len - 1)
+            frac = (desc_pos - lo_idx.to(torch.float32)).unsqueeze(1)
+            v_lo = sorted_desc.gather(1, lo_idx.unsqueeze(1))
+            v_hi = sorted_desc.gather(1, hi_idx.unsqueeze(1))
+            thr = torch.where(lo_idx.unsqueeze(1) == hi_idx.unsqueeze(1), v_lo, v_lo + frac * (v_hi - v_lo))
+            row_min = sorted_desc.gather(1, max_idx.unsqueeze(1))
+            use_strict = thr <= row_min
+            is_div = active & torch.where(use_strict, abs_gap > thr, abs_gap >= thr)
+            has_two = (n_act >= 2).unsqueeze(1)
+            active = torch.where(has_two, is_div, active)
     with torch.no_grad():
-        log_ratio = (policy_logps.detach() - rollout_logps.detach()).float().clamp(max=20.0)
-        is_weight = torch.exp(log_ratio).clamp(max=float(is_clip))
+        log_ratio = (policy_logps.detach() - rollout_logps.detach()).float().clamp(min=-20.0, max=20.0)
+        is_weight = torch.exp(log_ratio).clamp(
+            min=0.0 if is_clip_low is None else float(is_clip_low), max=float(is_clip)
+        )
+    eff_logps = policy_logps.float()
+    if min_log_prob is not None:
+        eff_logps = torch.where(adv < 0.0, eff_logps.clamp(min=float(min_log_prob)), eff_logps)
     active_f = active.to(torch.float32)
     denom = active_f.sum().clamp(min=1.0)
-    per_tok = -(is_weight * adv * policy_logps.float()) * active_f
+    per_tok = -(is_weight * adv * eff_logps) * active_f
     loss = per_tok.sum() / denom
     mean_gap = ((expert_logps.detach() - rollout_logps.detach()).float() * active_f).sum() / denom
     metrics = {
