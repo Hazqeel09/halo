@@ -2604,5 +2604,44 @@ def test_invariant_39_arah_failure_slices_surface_real_slice_metrics():
     assert top["error_lift"] > 1.5
 
 
+def test_invariant_40_exact_google_ifeval_25_ids_include_english_capital():
+    """Property I40 (regression for 516 vs 541 Google IFEval drop caused by 'english_uppercase' vs 'english_capital'):
+    SUPPORTED_IFEVAL_IDS MUST contain all 25 exact official Google IFEval instruction IDs (including
+    change_case:english_capital) and verify_ifeval_instruction MUST enforce all-caps English text."""
+    official_25 = {
+        "punctuation:no_comma",
+        "length_constraints:number_words",
+        "length_constraints:number_sentences",
+        "length_constraints:number_paragraphs",
+        "length_constraints:nth_paragraph_first_word",
+        "keywords:existence",
+        "keywords:forbidden_words",
+        "keywords:frequency",
+        "keywords:letter_frequency",
+        "detectable_format:json_format",
+        "detectable_format:number_bullet_lists",
+        "detectable_format:number_highlighted_sections",
+        "detectable_format:title",
+        "detectable_format:multiple_sections",
+        "detectable_format:constrained_response",
+        "detectable_content:number_placeholders",
+        "detectable_content:postscript",
+        "change_case:english_capital",
+        "change_case:english_lowercase",
+        "change_case:capital_word_frequency",
+        "startend:end_checker",
+        "startend:quotation",
+        "combination:repeat_prompt",
+        "combination:two_responses",
+        "language:response_language",
+    }
+    assert official_25.issubset(SUPPORTED_IFEVAL_IDS), (
+        f"Missing official IFEval IDs: {official_25 - SUPPORTED_IFEVAL_IDS}"
+    )
+    assert verify_ifeval_instruction("ALL CAPS ENGLISH RESPONSE 2026!", "change_case:english_capital", {}) is True
+    assert verify_ifeval_instruction("Mixed Case English Response", "change_case:english_capital", {}) is False
+    assert verify_ifeval_instruction("12345 !!!", "change_case:english_capital", {}) is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

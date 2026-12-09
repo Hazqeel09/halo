@@ -747,7 +747,7 @@ def generate_full_ifeval_25_tasks(
                 f"like [operator_name] and [date]."
             )
         elif variant == 8:
-            ids = ["change_case:english_uppercase", "change_case:capital_word_frequency"]
+            ids = ["change_case:english_capital", "change_case:capital_word_frequency"]
             kws = [{}, {"capital_frequency": 8, "capital_relation": "at least"}]
             prompt = (
                 f"Write an urgent alert notice about {topic} using ONLY ALL-CAPITAL ENGLISH LETTERS "

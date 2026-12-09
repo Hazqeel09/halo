@@ -318,7 +318,7 @@ SUPPORTED_IFEVAL_IDS = frozenset(
         "detectable_format:constrained_response",
         "detectable_content:number_placeholders",
         "detectable_content:postscript",
-        "change_case:english_uppercase",
+        "change_case:english_capital",
         "change_case:english_lowercase",
         "change_case:capital_word_frequency",
         "startend:end_checker",
@@ -540,7 +540,7 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         marker = str(kw.get("postscript_marker") or "P.S.").strip()
         pat = re.escape(marker).replace(r"\.", r"\.?\s*")
         return bool(re.search(pat, text, flags=re.IGNORECASE))
-    if instruction_id == "change_case:english_uppercase":
+    if instruction_id in ("change_case:english_capital", "change_case:english_uppercase"):
         return text == text.upper() and any(c.isalpha() for c in text)
     if instruction_id == "change_case:english_lowercase":
         return text == text.lower() and any(c.isalpha() for c in text)
