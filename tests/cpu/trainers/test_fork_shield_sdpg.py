@@ -587,7 +587,9 @@ def test_unused_wrong_row_loss_is_skipped_when_positive_only_or_unweighted():
     model = Qwen3ForCausalLM(Qwen3Config(**TINY_QWEN3_CONFIG, attn_implementation="eager")).train()
     inputs = _online_sdpg_inputs()
     for chunked in (False, True):
-        trainer, _ = _online_sdpg_trainer(model, chunked=chunked, batch_size=3, positive_only=True, quantile=0.5)
+        trainer, _ = _online_sdpg_trainer(
+            model, chunked=chunked, batch_size=3, positive_only=True, quantile=0.5, floor=0.0
+        )
         trainer.sdpg = SDPGArguments(
             sdpg_beta_base=0.5,
             sdpg_temperature=1.2,
