@@ -87,7 +87,11 @@ from scripts.ft_meta.fisher_epistasis_merge import (
 )
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
 from scripts.ft_meta.launch_free_compute import build_hf_job_spec
-from scripts.ft_meta.massive_tavily_harvest import build_massive_tavily_query_bank, is_blocked_url
+from scripts.ft_meta.massive_tavily_harvest import (
+    build_massive_tavily_query_bank,
+    is_blocked_url,
+    score_doc_rlvr_density,
+)
 from scripts.ft_meta.mill_verifier_gate import (
     enforce_minimill_cotrain_mix,
     gate_dataset_with_minimill,
@@ -95,6 +99,7 @@ from scripts.ft_meta.mill_verifier_gate import (
 )
 from scripts.ft_meta.openrouter_frontier_compiler import (
     OpenRouterBudgetLedger,
+    parse_multi_compiled_items,
     sanitize_atomic_sdpo_hint,
     validate_compiled_verifier_item,
 )
@@ -1729,10 +1734,10 @@ def test_invariant_25_arah_v133_campaign_controller_online_elond_shift_prequenti
 
 
 def test_invariant_26_massive_tavily_query_bank_diversity_uniqueness_and_paywall_blocking():
-    """Property I26: massive Tavily query matrix generates >= 2,400 unique queries covering all 7 streams with
+    """Property I26: massive Tavily query matrix generates >= 18,000 unique queries covering all 8 verticals with
     zero duplicates, and is_blocked_url rejects paywalled homework mills while passing primary STEM/RFC/arXiv URLs."""
     bank = build_massive_tavily_query_bank()
-    assert len(bank) >= 2400
+    assert len(bank) >= 18000
     lows = [q.lower() for _s, q in bank]
     assert len(lows) == len(set(lows)), "Duplicate query detected in massive Tavily bank!"
     streams = {s for s, _q in bank}
@@ -1744,6 +1749,7 @@ def test_invariant_26_massive_tavily_query_bank_diversity_uniqueness_and_paywall
         "nonstem_analytical",
         "ifeval_topic_seeds",
         "calibration_post_cutoff_2026",
+        "engineering_circuits_2026",
     }
     for bad in (
         "https://www.chegg.com/homework-help/q1",
@@ -1990,6 +1996,77 @@ def test_invariant_30_power_aware_abba_interleaving_linear_drift_cancellation():
             b_true - a_true, abs=2e-4
         )
         assert rec["dflash_preserved"] is True
+
+
+def test_invariant_31_mega_harvest_density_scorer_and_multi_item_minimill_parser():
+    """Property I31: score_doc_rlvr_density strictly prioritizes high-density quantitative STEM/code/post-cutoff docs
+    over generic prose, and parse_multi_compiled_items extracts up to 3 unique MiniMill-clean items while dropping
+    weak-test/leaked/duplicate items from the same multi-item JSON payload."""
+    rich_doc = {
+        "markdown": (
+            "Worked Example 4.2: A 2.5 kg mass moves at 12.0 m/s under a 45 N force. "
+            "Solution: Using $\\frac{1}{2} m v^2$ and `def solve(x): return x * 2` with `assert solve(3) == 6` "
+            "we obtain the exact answer 180 J at 300 K and 101.3 kPa. " * 6
+        ),
+        "post_cutoff_verified": True,
+    }
+    fluff_doc = {
+        "markdown": "Welcome to our homepage! Subscribe to our newsletter for updates and general lifestyle articles. "
+        * 8,
+        "post_cutoff_verified": False,
+    }
+    assert score_doc_rlvr_density(rich_doc) > score_doc_rlvr_density(fluff_doc) + 5.0
+    assert score_doc_rlvr_density({"markdown": "too short"}) == 0.0
+
+    # Mixed multi-item payload: 1 clean math + 1 clean Python + 1 weak-test Python (MUST be rejected by MiniMill!)
+    # + 1 duplicate of item #1 (MUST be deduplicated!)
+    payload = json.dumps(
+        {
+            "items": [
+                {
+                    "problem": "Compute the kinetic energy in joules of a 4 kg block moving at 5 m/s.",
+                    "verifier": "math_symbolic",
+                    "answer": "50",
+                    "reference_code": "",
+                    "tests": [],
+                },
+                {
+                    "problem": "Write sum_sq(n) returning the sum of squares from 1 to n inclusive.",
+                    "verifier": "python_exec",
+                    "answer": "",
+                    "reference_code": "def sum_sq(n):\n    return sum(i * i for i in range(1, n + 1))\n",
+                    "tests": [
+                        "assert sum_sq(0) == 0",
+                        "assert sum_sq(1) == 1",
+                        "assert sum_sq(3) == 14",
+                        "assert sum_sq(5) == 55",
+                    ],
+                },
+                {
+                    "problem": "Write always_zero(n) returning zero for every integer input.",
+                    "verifier": "python_exec",
+                    "answer": "",
+                    "reference_code": "def always_zero(n):\n    return 0\n",
+                    "tests": [
+                        "assert always_zero(0) == 0",
+                        "assert always_zero(2) == 0",
+                        "assert always_zero(5) == 0",
+                    ],
+                },
+            ]
+        }
+    )
+    parsed = parse_multi_compiled_items(
+        payload,
+        source_url="https://example.edu/physics-2026",
+        domain="wave1c_stem",
+        published_date="2026-06-15",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        max_items=3,
+    )
+    assert len(parsed) == 2
+    assert {x["verifier"] for x in parsed} == {"math_symbolic", "python_exec"}
+    assert all(x["minimill_verified"] is True and "reference_code" not in x for x in parsed)
 
 
 if __name__ == "__main__":

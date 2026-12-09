@@ -355,6 +355,114 @@ def compile_textbook_rl_item(
     }
 
 
+def parse_multi_compiled_items(
+    raw_text: str,
+    *,
+    source_url: str,
+    domain: str,
+    published_date: str | None,
+    model: str,
+    auditor: ContaminationAuditor | None = None,
+    max_items: int = 3,
+) -> list[dict[str, Any]]:
+    """Parse up to ``max_items`` JSON verifiable items from one compiler response and gate EACH via MiniMill."""
+    obj = _extract_json_object(raw_text)
+    if obj is None:
+        return []
+    raw_list = obj.get("items") if isinstance(obj.get("items"), list) else [obj]
+    out: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+    for cand in raw_list[: max(1, int(max_items))]:
+        if not isinstance(cand, dict):
+            continue
+        ok, _ = validate_compiled_verifier_item(cand, auditor=auditor)
+        if not ok:
+            continue
+        prob = str(cand["problem"]).strip()
+        pl = prob.lower()
+        if pl in seen_p:
+            continue
+        mill_cand = {
+            "verifier": cand["verifier"],
+            "problem": prob,
+            "answer": str(cand.get("answer") or "").strip(),
+            "tests": list(cand.get("tests") or []),
+            "reference_solution": str(cand.get("reference_code") or "").strip(),
+        }
+        if not run_minimill_gate(mill_cand, timeout_sec=2.5).passed:
+            continue
+        seen_p.add(pl)
+        out.append(
+            {
+                "domain": domain,
+                "effort": "medium",
+                "verifier": cand["verifier"],
+                "problem": prob,
+                "answer": str(cand.get("answer") or "").strip(),
+                "tests": list(cand.get("tests") or []),
+                "source_url": source_url,
+                "published_date": published_date,
+                "post_cutoff_verified": is_post_cutoff_date(published_date),
+                "split_group": f"web_url:{hashlib.sha256(source_url.encode('utf-8')).hexdigest()[:16]}",
+                "compiler_model": model,
+                "minimill_verified": True,
+            }
+        )
+    return out
+
+
+def compile_multi_items_from_doc(
+    raw_markdown: str,
+    *,
+    source_url: str,
+    domain: str,
+    published_date: str | None,
+    api_key: str,
+    ledger: OpenRouterBudgetLedger,
+    model: str = DEFAULT_COMPILER_MODEL,
+    cache_dir: Path | None = None,
+    auditor: ContaminationAuditor | None = None,
+    max_items: int = 3,
+) -> list[dict[str, Any]]:
+    """Compile up to 3 distinct, self-contained, MiniMill-verified RLVR items from one rich document in a single call."""
+    if not raw_markdown or len(raw_markdown.strip()) < 200:
+        return []
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"You are a strict STEM, engineering, finance, and code verifiable-problem compiler. Extract UP TO "
+                f"{int(max_items)} distinct, self-contained, figure-free quantitative or Python algorithmic problems "
+                'grounded strictly in the provided excerpt. Return ONLY JSON: {"items": [ ... ]}, where each item '
+                "has keys: problem (str), verifier ('math_symbolic'|'python_exec'), answer (str), reference_code (str, "
+                "for python_exec else ''), tests (list[str] of >=3 adversarial assert statements for python_exec else "
+                "[]). For math_symbolic, ask for ONE scalar numerical or closed-form expression and set answer strictly "
+                "to the bare scalar/expression only (e.g. '2.236 N', '3/4', '42') — never '=' or prose. Never output CoT."
+            ),
+        },
+        {"role": "user", "content": f"Source URL: {source_url}\nExcerpt:\n{raw_markdown[:8000]}"},
+    ]
+    raw = chat_complete_cached(
+        api_key=api_key,
+        model=model,
+        messages=messages,
+        ledger=ledger,
+        task="compile_multi_rl",
+        cache_dir=cache_dir,
+        max_tokens=1536,
+        temperature=0.0,
+    )
+    return parse_multi_compiled_items(
+        raw,
+        source_url=source_url,
+        domain=domain,
+        published_date=published_date,
+        model=model,
+        auditor=auditor,
+        max_items=max_items,
+    )
+
+
 def mine_atomic_sdpo_hint(
     *,
     problem: str,

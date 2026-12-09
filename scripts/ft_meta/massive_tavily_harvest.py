@@ -82,87 +82,191 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
             seen.add(low)
             queries.append((stream, norm))
 
-    # Stream 1: Post-cutoff & Frontier STEM / Olympiads (~600 queries)
+    # Stream 1: Post-Cutoff & Frontier STEM / Olympiads (~4,500+ queries across 2025-2026 global competitions & textbooks)
     stem_sources = (
         "FYKOS Physics Brawl Online",
         "Online Physics Olympiad OPhO",
         "Physics Cup",
-        "IPhO theoretical",
+        "IPhO International Physics Olympiad theoretical",
+        "APhO Asian Physics Olympiad",
+        "EuPhO European Physics Olympiad",
         "USAPhO",
         "BPhO British Physics Olympiad",
-        "IChO Chemistry Olympiad",
-        "USNCO Chemistry",
-        "UKChO Chemistry",
-        "IBO Biology Olympiad",
-        "OpenStax University Physics",
+        "CAP Canadian Association of Physicists Prize Exam",
+        "INPhO Indian National Physics Olympiad",
+        "IChO International Chemistry Olympiad",
+        "USNCO Chemistry Olympiad",
+        "UKChO Chemistry Olympiad",
+        "IBO International Biology Olympiad",
+        "USABO Biology Olympiad",
+        "IOAA International Olympiad Astronomy Astrophysics",
+        "IESO Earth Science Olympiad",
+        "OpenStax University Physics Volume 1",
+        "OpenStax University Physics Volume 2",
+        "OpenStax University Physics Volume 3",
         "OpenStax Chemistry 2e",
-        "OpenStax Astronomy",
+        "OpenStax Organic Chemistry",
+        "OpenStax Astronomy 2e",
+        "OpenStax Calculus Volume 3",
         "LibreTexts Physical Chemistry",
+        "LibreTexts Analytical Chemistry",
+        "LibreTexts Inorganic Chemistry",
         "LibreTexts Classical Mechanics",
         "LibreTexts Electromagnetism",
         "LibreTexts Quantum Mechanics",
         "LibreTexts Thermodynamics",
         "LibreTexts Statistical Mechanics",
-        "MIT OpenCourseWare 8.01 8.02",
-        "MIT OpenCourseWare 8.04 8.05",
-        "MIT OpenCourseWare 5.60 thermodynamics",
+        "LibreTexts Nuclear Particle Physics",
+        "LibreTexts Optics Photonics",
+        "LibreTexts Solid State Physics",
+        "MIT OpenCourseWare 8.01 8.02 physics",
+        "MIT OpenCourseWare 8.03 vibrations waves",
+        "MIT OpenCourseWare 8.04 8.05 quantum",
+        "MIT OpenCourseWare 8.044 statistical physics",
+        "MIT OpenCourseWare 5.60 thermodynamics kinetics",
         "MIT OpenCourseWare 18.03 differential equations",
-        "MIT OpenCourseWare 18.05 probability",
+        "MIT OpenCourseWare 18.05 probability statistics",
         "MIT OpenCourseWare 18.06 linear algebra",
+        "MIT OpenCourseWare 18.100 real analysis",
+        "MIT OpenCourseWare 18.404 theory computation",
+        "MIT OpenCourseWare 18.701 abstract algebra",
         "Putnam mathematics competition",
         "HMMT Harvard MIT Math Tournament",
         "Stanford Math Tournament SMT",
         "PUMaC Princeton Math Competition",
+        "CMIMC Carnegie Mellon Math Competition",
+        "BMT Berkeley Math Tournament",
+        "IMO Shortlist combinatorics number theory",
+        "EGMO European Girls Mathematical Olympiad",
+        "BMO British Mathematical Olympiad",
+        "USAMO USAJMO",
+        "RMM Romanian Master of Mathematics",
+        "IMC International Mathematics Competition University",
+        "Project Euler quantitative algorithm",
         "Rosalind bioinformatics algorithm",
+        "Caltech Ph1 Ph2 Ph12 physics problem set",
+        "Cambridge Part IA IB mathematical tripos",
+        "Oxford Physics prelims problem sheet",
+        "ETH Zurich theoretical physics exercise",
+        "Berkeley Physics 7A 7B 110A 137A problem set",
+        "Stanford Physics 41 43 120 130 problem set",
+        "Harvard Physics 15a 15b 143a problem set",
+        "Princeton Physics 105 208 305 problem set",
+        "Feynman Lectures physics exercises solutions",
+        "Irodov general physics worked problems",
+        "Krotov physics olympiad solutions",
+        "Morin classical mechanics worked problems",
+        "Griffiths electrodynamics quantum mechanics worked",
+        "Atkins physical chemistry worked quantitative",
+        "McQuarrie statistical mechanics worked problems",
     )
     stem_topics = (
         "2025 quantitative problem solution numerical answer",
         "2026 quantitative problem solution numerical answer",
-        "worked exercise exact answer derivation",
-        "conservation energy momentum problem solution",
+        "2024 2025 worked exercise exact answer derivation",
+        "conservation energy momentum collision problem solution",
+        "Lagrangian Hamiltonian mechanics normal modes solution",
         "entropy equilibrium kinetics calculation solution",
         "eigenvalue probability combinatorics worked solution",
-        "optics wave interference circuit calculation answer",
-        "relativity quantum tunneling orbital calculation answer",
-        "differential equation boundary value problem solution",
+        "optics wave interference diffraction circuit answer",
+        "special relativity Lorentz transformation calculation",
+        "quantum tunneling harmonic oscillator perturbation answer",
+        "differential equation boundary value Laplace solution",
         "asymptotics number theory modular arithmetic solution",
-        "electrostatics magnetostatics induction worked problem",
-        "fluid mechanics elasticity oscillation numerical problem",
-        "stoichiometry electrochemistry titration numerical answer",
-        "acid base buffer solubility product worked exercise",
-        "genetics population Hardy Weinberg quantitative problem",
-        "enzyme kinetics Michaelis Menten calculation solution",
+        "electrostatics magnetostatics Maxwell induction worked",
+        "fluid mechanics Bernoulli elasticity oscillation numerical",
+        "stoichiometry electrochemistry Nernst titration answer",
+        "acid base buffer pH solubility product worked exercise",
+        "genetics population Hardy Weinberg linkage calculation",
+        "enzyme kinetics Michaelis Menten inhibition solution",
         "graph theory recurrence generating function solution",
-        "inequality optimization calculus multivariable solution",
-        "matrix determinant spectral decomposition worked exercise",
-        "Bayes theorem Markov chain expectation worked problem",
+        "inequality optimization multivariable calculus solution",
+        "matrix determinant spectral decomposition worked",
+        "Bayes theorem Markov chain expectation variance problem",
+        "orbital mechanics Kepler escape velocity virial calculation",
+        "nuclear decay binding energy cross section numerical",
+        "ideal gas Carnot cycle heat engine efficiency solution",
+        "Boltzmann partition function Fermi Dirac Bose Einstein",
+        "blackbody radiation Stefan Boltzmann Wien displacement",
+        "chemical thermodynamics Gibbs free energy van t Hoff",
+        "reaction rate Arrhenius activation energy half life",
+        "molecular orbital crystal field hybridization quantitative",
+        "complex analysis contour integral residue theorem problem",
+        "Fourier series transform convolution Parseval exercise",
+        "Diophantine equation Pell quadratic reciprocity solution",
+        "generating functions Catalan Stirling partition problem",
+        "Euclidean geometry trigonometry Olympiad exact answer",
+        "functional equation polynomial roots Vieta solution",
+        "metric space compactness series convergence problem",
+        "group theory Sylow ring field Galois theory exercise",
+        "random walk martingale stopping time expectation",
+        "moment generating function Poisson exponential gamma",
+        "Doppler shift acoustic standing wave beat frequency",
+        "gyroscope rigid body moment of inertia rolling",
+        "dielectric capacitor energy density magnetic dipole",
+        "RC RL RLC transient resonance impedance calculation",
+        "photoelectric Compton de Broglie uncertainty numerical",
+        "hydrogen atom Zeeman spin orbit fine structure",
+        "black hole Schwarzschild gravitational lensing redshift",
+        "stellar luminosity HR diagram parallax magnitude",
+        "DNA sequence alignment dynamic programming exact score",
+        "phylogenetic distance coalescent mutation rate calculation",
+        "pigeonhole extremal graph Ramsey Turan exact bound",
+        "inclusion exclusion derangement Burnside Polya counting",
+        "Markov chain stationary distribution hitting time",
+        "surface tension capillary rise viscosity Poiseuille",
+        "heat conduction diffusion equation separation variables",
+        "phase diagram Clausius Clapeyron Raoult colligative",
+        "spectroscopy rotational vibrational NMR shift calculation",
+        "crystal lattice Bragg diffraction reciprocal space",
+        "superconductor Meissner Cooper pair BCS gap numerical",
+        "plasma Debye length cyclotron frequency Alfven wave",
     )
     for src, top in itertools.product(stem_sources, stem_topics):
         _add("stem_olympiad_2026", f"{src} {top}")
 
-    # Stream 2: Real-World Systems Code & Algorithmic Edge Cases (~420 queries)
+    # Stream 2: Real-World Systems Code, Competitive Programming & Kernel/Perf Edge Cases (~3,200+ queries)
     code_domains = (
-        "Python 3.13 Python 3.14",
-        "SQLite PostgreSQL window functions CTE",
-        "POSIX regex backtracking parser",
+        "Python 3.13 Python 3.14 stdlib",
+        "Codeforces Div1 Div2 2025 2026 editorial",
+        "AtCoder ARC AGC 2025 2026 editorial",
+        "USACO Gold Platinum 2025 2026 solution",
+        "ICPC regional 2025 2026 problem editorial",
+        "SQLite PostgreSQL window functions recursive CTE",
+        "POSIX PCRE regex backtracking parser",
         "Python asyncio concurrency lock deadlock",
-        "dynamic programming bitmask interval",
-        "graph shortest path Dijkstra Bellman-Ford",
-        "network flow Dinic max-flow min-cut",
-        "segment tree Fenwick binary indexed tree",
-        "computational geometry convex hull sweep line",
-        "string algorithms KMP Z-function suffix array",
-        "number theory NTT FFT modular inverse",
-        "IEEE 754 floating point numerical stability",
-        "recursive descent parser AST evaluator",
-        "LRU cache B-tree skip list lock-free queue",
-        "topological sort Tarjan strongly connected components",
-        "trie Aho-Corasick automaton pattern matching",
-        "minimum spanning tree Union-Find DSU rollback",
-        "matrix exponentiation linear recurrence Python",
-        "streaming algorithms Bloom filter HyperLogLog",
-        "Linux awk jq sed pipeline edge cases",
-        "cryptographic hash HMAC constant-time comparison",
+        "dynamic programming bitmask interval SOS",
+        "dynamic programming digit tree rerooting",
+        "dynamic programming convex hull trick Li Chao",
+        "graph shortest path Dijkstra Bellman-Ford Johnson",
+        "network flow Dinic min-cost max-flow Hungarian",
+        "bipartite matching Hopcroft-Karp Blossom",
+        "segment tree lazy propagation beats merge sort tree",
+        "Fenwick binary indexed tree treap splay tree",
+        "heavy light decomposition link cut tree",
+        "computational geometry convex hull half-plane Voronoi",
+        "string algorithms KMP Z-function suffix array SAM",
+        "string Manacher Aho-Corasick rolling hash",
+        "number theory NTT FFT polynomial division",
+        "number theory Pollard rho Miller Rabin Tonelli Shanks",
+        "IEEE 754 floating point Kahan summation numerical stability",
+        "recursive descent Pratt parser AST bytecode evaluator",
+        "LRU LFU cache B-tree skip list lock-free ring buffer",
+        "topological sort Tarjan SCC 2-SAT bridge articulation",
+        "minimum spanning tree Kruskal Union-Find DSU rollback",
+        "matrix exponentiation Berlekamp-Massey linear recurrence",
+        "streaming algorithms Bloom filter HyperLogLog Count-Min",
+        "Linux bash awk jq sed pipeline edge cases",
+        "cryptographic HMAC AES-GCM constant-time verification",
+        "PyTorch Triton CUDA reduction softmax numerical precision",
+        "HTTP2 QUIC framing HPACK binary protocol parser",
+        "UTF-8 Unicode normalization grapheme cluster parser",
+        "cron schedule RRULE calendar timezone DST edge cases",
+        "CSV JSON YAML TOML strict RFC parser edge cases",
+        "Git packfile diff Myers patience algorithm Python",
+        "compression LZ77 Huffman Burrows-Wheeler RLE Python",
+        "SAT DPLL CDCL constraint propagation solver Python",
+        "linear algebra LU QR Cholesky SVD conditioning Python",
     )
     code_angles = (
         "algorithmic implementation edge cases Python test suite",
@@ -185,82 +289,233 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
         "Chinese remainder theorem Garner algorithm Python",
         "persistent data structure immutable versioning Python",
         "backtracking pruning exact cover dancing links Python",
+        "amortized complexity worst case adversarial input",
+        "tie-breaking lexicographical order deterministic output",
+        "negative weights zero cycles disconnected components",
+        "off-by-one inclusive exclusive boundary test cases",
+        "modulo prime inverse factorial combination overflow",
+        "floating point epsilon NaN infinity subnormal edge cases",
+        "unicode surrogate pair multibyte offset edge cases",
+        "memory limit cache locality vectorization benchmark",
+        "idempotency retry timeout backpressure simulation",
+        "differential testing brute force oracle Python",
+        "directed acyclic graph longest path cycle detection",
+        "Euler tour flattened subtree range update query",
+        "Mo algorithm offline queries sqrt decomposition",
+        "two pointers sliding window exact invariant proof",
+        "bitmask subset convolution fast Walsh Hadamard",
+        "planar graph duality Euler characteristic verification",
+        "suffix automaton distinct substrings occurrence count",
+        "interval tree sweep line rectangle union area",
+        "game theory Grundy Sprague-Grundy nimber calculation",
+        "probability expected value Markov linear system Python",
+        "randomized hashing collision probability verification",
+        "deterministic finite automaton minimization Hopcroft",
+        "expression evaluator operator precedence associativity",
+        "dependency resolver topological version constraint SAT",
+        "rate limiter token bucket leaky bucket sliding log",
+        "consistent hashing virtual nodes rebalance simulation",
+        "Merkle tree inclusion proof verification Python",
+        "Raft consensus log replication term safety test",
+        "MVCC snapshot isolation write skew anomaly SQL",
+        "B+ tree split merge underflow invariant test Python",
+        "garbage collector mark sweep cycle reference count",
+        "regex NFA Thompson construction subset DFA Python",
+        "ELF Mach-O binary header struct unpack edge cases",
+        "IPv4 IPv6 CIDR subnet prefix aggregation edge cases",
+        "DNS wire format compression pointer loop validation",
+        "JWT JWS signature validation algorithm confusion test",
+        "TLS X.509 certificate chain expiry validation edge",
+        "SQL query planner join ordering cost model exercise",
+        "sparse matrix CSR CSC SpMV exact multiplication",
+        "FFT convolution polynomial root finding precision",
+        "automatic differentiation reverse mode tape Python",
+        "K-means DBSCAN spectral clustering numerical stability",
+        "Kalman filter recursive least squares matrix update",
+        "simplex LP dual degeneracy cycling Bland rule Python",
+        "A* Dijkstra heuristic admissibility tie breaking",
+        "alpha-beta pruning minimax transposition table test",
+        "event loop timer scheduling fairness cancellation",
+        "actor mailbox backpressure bounded channel deadlock",
+        "ring buffer SPSC MPMC wraparound boundary tests",
+        "trie compressed radix Patricia prefix lookup Python",
+        "bloom filter false positive rate optimal hash count",
+        "CRDT G-Counter PN-Counter LWW-Element-Set merge test",
+        "vector clock Lamport timestamp causal ordering test",
+        "circuit breaker half-open state transition test",
+        "WAL write-ahead log crash recovery checkpoint replay",
+        "LSM tree compaction tombstone bloom filter lookup",
+        "inverted index BM25 phrase proximity scoring Python",
+        "spatial R-tree quadtree k-d tree nearest neighbor",
+        "geohash H3 spherical Haversine distance edge cases",
+        "SIMD bit-parallel Myers edit distance Levenshtein",
     )
     for dom, ang in itertools.product(code_domains, code_angles):
         _add("systems_code_2026", f"{dom} {ang}")
 
-    # Stream 3: Real OpenAPI 3.1 / MCP / Cloud / SDK Tool Schemas (~300 queries)
+    # Stream 3: Real OpenAPI 3.1 / MCP / Cloud / DB / DevOps Tool Schemas (~2,400+ queries)
     tool_apis = (
         "OpenAPI 3.1 specification",
         "Model Context Protocol MCP 2026",
         "JSON-RPC 2.0 protocol",
         "Stripe REST API idempotency",
-        "GitHub REST API pagination",
-        "Kubernetes API deployment scaling",
-        "Cloudflare Workers KV R2 API",
-        "AWS S3 SQS DynamoDB API",
-        "Slack Web API rate limit",
-        "Twilio messaging webhook API",
-        "Prometheus PromQL HTTP API",
-        "Elasticsearch query DSL API",
+        "GitHub REST GraphQL API",
+        "GitLab REST API pipelines",
+        "Kubernetes API deployment autoscaling",
+        "Cloudflare Workers KV R2 D1 API",
+        "AWS S3 SQS DynamoDB IAM API",
+        "AWS Lambda Step Functions EventBridge API",
+        "Google Cloud BigQuery PubSub Storage API",
+        "Azure CosmosDB KeyVault AKS API",
+        "Slack Web Events Block Kit API",
+        "Twilio messaging voice webhook API",
+        "SendGrid Postmark email API",
+        "Prometheus PromQL Alertmanager HTTP API",
+        "Grafana Loki Tempo HTTP API",
+        "Elasticsearch OpenSearch query DSL API",
         "GraphQL specification error extensions",
-        "OAuth 2.1 PKCE token exchange",
-        "gRPC status codes retry policy",
+        "OAuth 2.1 PKCE OIDC token exchange",
+        "gRPC status codes deadline retry policy",
         "PostgreSQL wire protocol transaction",
         "Redis RESP3 streams consumer group",
-        "OpenTelemetry OTLP trace span schema",
-        "Docker Engine API container lifecycle",
-        "HuggingFace Hub REST API endpoints",
+        "Kafka Admin Consumer Group offset API",
+        "OpenTelemetry OTLP trace metrics logs schema",
+        "Docker Engine OCI container registry API",
+        "HuggingFace Hub Inference Endpoints REST API",
+        "Modal Baseten Fly.io machine deployment API",
+        "Linear Jira Asana issue workflow API",
+        "Notion Confluence Google Drive Docs API",
+        "Shopify WooCommerce inventory checkout API",
+        "Plaid Alpaca Interactive Brokers trading API",
+        "Datadog PagerDuty incident escalation API",
+        "Terraform Vault Consul HCP REST API",
+        "Supabase Neon PlanetScale branching API",
+        "FastAPI Pydantic v2 strict JSON schema",
+        "Anthropic OpenAI tool calling function schema",
+        "LangGraph CrewAI MCP tool orchestration",
+        "S3 Glacier lifecycle multipart upload API",
+        "WebAuthn FIDO2 Passkey attestation API",
     )
     tool_specs = (
         "JSON schema parameters required fields examples",
-        "HTTP 429 retry-after backoff error handling",
+        "HTTP 429 retry-after exponential backoff handling",
         "cursor pagination next_token response schema",
-        "422 validation error response recovery workflow",
+        "422 validation error field recovery workflow",
         "idempotency key conflict 409 retry specification",
         "multi-step tool call orchestration state transitions",
         "structured output schema strict validation rules",
         "batch endpoint partial failure error codes",
         "authentication scope permission 403 error schema",
         "rate limit quota headers remaining reset timestamp",
-        "webhook signature verification payload schema",
+        "webhook signature HMAC verification payload schema",
         "streaming server-sent events chunk format",
         "filter sort query parameters syntax examples",
         "conditional update ETag optimistic concurrency 412",
         "resource lifecycle create patch delete schema",
+        "401 token refresh rotation retry protocol",
+        "404 not found fallback lookup resolution workflow",
+        "503 service unavailable circuit breaker fallback",
+        "async long-running operation polling status 202",
+        "multipart file upload presigned URL workflow",
+        "bulk upsert conflict resolution merge policy",
+        "role-based access control policy evaluation schema",
+        "dry-run validation preview diff response schema",
+        "transaction rollback saga compensation workflow",
+        "schema versioning deprecation header migration",
+        "nested object array enum oneOf JSON schema",
+        "nullable optional default parameter semantics",
+        "timezone ISO-8601 date range query validation",
+        "currency decimal precision minor units schema",
+        "audit log event correlation trace_id schema",
+        "dead letter queue redrive error payload schema",
+        "search facet aggregation highlight response",
+        "streaming tool call incremental argument delta",
+        "health check readiness liveness probe schema",
+        "quota exceeded billing limit 402 error handling",
+        "CORS preflight custom header authorization spec",
+        "compression gzip zstd content-encoding negotiation",
+        "GraphQL cursor relay connection edges pageInfo",
+        "gRPC bidirectional stream flow control metadata",
+        "MCP resource prompt sampling capability schema",
+        "MCP tool annotation readOnly destructive idempotent",
+        "JSON Patch RFC 6902 Merge Patch RFC 7396",
+        "RFC 9457 problem details HTTP error JSON",
+        "SCIM 2.0 user group provisioning filter schema",
+        "CloudEvents 1.0 structured binary event schema",
+        "OpenAPI discriminator polymorphism webhook callback",
+        "database migration lock timeout retry strategy",
+        "container exec attach log stream exit code API",
+        "secret rotation lease renewal TTL API workflow",
+        "DNS record propagation TTL validation workflow",
+        "TLS certificate ACME challenge validation API",
+        "object storage presigned POST policy conditions",
+        "queue visibility timeout heartbeat extend API",
+        "distributed lock lease fencing token protocol",
+        "feature flag targeting rollout evaluation API",
+        "billing subscription proration invoice webhook",
+        "refund dispute chargeback evidence submission API",
+        "CI/CD workflow dispatch artifact download API",
+        "pull request review check run annotation API",
+        "metrics PromQL range query step alignment API",
     )
     for api, spec in itertools.product(tool_apis, tool_specs):
         _add("atem_tool_schemas", f"{api} {spec}")
 
-    # Stream 4: Strictly Post-Cutoff 2026+ Multi-Doc DeepSearch & Citation Grounding (~500 queries)
+    # Stream 4: Strictly Post-Cutoff 2026+ Multi-Doc DeepSearch & Citation Grounding (~3,200+ queries)
     ds_subjects = (
         "arXiv 2026 reinforcement learning verifiable rewards RLVR",
         "arXiv 2026 self-distillation SDPO on-policy reasoning",
+        "arXiv 2026 multi-teacher on-policy distillation MOPD",
         "arXiv 2026 speculative decoding block diffusion DFlash",
         "arXiv 2026 vision language model grounding hallucination",
-        "arXiv 2026 calibration ECE uncertainty estimation LLM",
-        "arXiv 2026 long context sliding window NoPE attention",
-        "arXiv 2026 mixture of experts routing quantization FP8",
-        "arXiv 2026 agentic tool use error recovery benchmark",
+        "arXiv 2026 calibration ECE conformal prediction LLM",
+        "arXiv 2026 long context sliding window NoPE sparse attention",
+        "arXiv 2026 mixture of experts routing quantization FP8 FP4",
+        "arXiv 2026 agentic tool use SWE coding benchmark",
         "arXiv 2026 mechanistic interpretability sparse autoencoder",
-        "arXiv 2026 alignment reward hacking oversight",
+        "arXiv 2026 alignment reward hacking oversight verification",
+        "arXiv 2026 Muon optimizer second-order training scaling",
+        "arXiv 2026 test-time compute reasoning effort scaling",
+        "arXiv 2026 formal theorem proving Lean 4 math",
+        "arXiv 2026 protein folding drug discovery structure 2026",
+        "arXiv 2026 quantum error correction logical qubit 2026",
+        "arXiv 2026 battery solid-state electrolyte energy density 2026",
+        "arXiv 2026 fusion tokamak stellarator plasma confinement 2026",
         "IETF RFC published 2026 protocol specification",
         "NIST 2026 post-quantum cryptography AI standard",
         "W3C WHATWG 2026 web platform specification update",
+        "ISO IEC 2026 cybersecurity AI governance standard",
         "PyTorch 2026 release notes compiler attention benchmarks",
         "vLLM SGLang 2026 release notes serving throughput",
-        "NVIDIA Blackwell CUDA Triton 2026 kernel benchmarks",
+        "Triton CUTLASS FlashAttention 4 2026 kernel benchmarks",
+        "NVIDIA Blackwell Rubin CUDA 2026 hardware benchmarks",
+        "AMD MI350 MI400 ROCm 2026 inference benchmarks",
         "Nature 2026 quantitative physics materials climate findings",
         "Science 2026 quantitative biology energy chemistry findings",
+        "Cell NEJM Lancet 2026 clinical trial quantitative outcomes",
         "Federal Reserve ECB IMF 2026 macroeconomic statistics report",
-        "IEA IPCC 2026 global energy grid renewable capacity report",
-        "NASA ESA 2026 space mission orbital telemetry findings",
-        "WHO Lancet 2026 clinical trial quantitative outcomes",
+        "BIS World Bank OECD 2026 financial stability inflation report",
+        "IEA IRENA IPCC 2026 global energy grid renewable capacity",
+        "EIA 2026 electricity generation nuclear solar storage report",
+        "NASA ESA JAXA 2026 space mission orbital telemetry findings",
+        "CERN Fermilab LIGO 2026 particle gravitational wave results",
+        "WHO CDC 2026 epidemiology vaccine efficacy quantitative",
         "Linux kernel 2026 release notes scheduler filesystem benchmarks",
-        "Python 3.14 Rust Go 2026 release notes performance benchmarks",
-        "EU US 2026 AI governance semiconductor policy figures",
+        "Python 3.14 3.15 Rust Go 2026 release performance benchmarks",
+        "PostgreSQL SQLite DuckDB 2026 release query benchmarks",
+        "EU AI Act US semiconductor export policy 2026 figures",
+        "TSMC Intel Samsung 2nm GAA 2026 foundry yield metrics",
+        "HBM4 CXL NVLink UALink 2026 interconnect bandwidth specs",
+        "global datacenter power grid GW capacity forecast 2026",
+        "autonomous vehicle robotaxi Waymo safety miles 2026 report",
+        "commercial aviation SAF efficiency emissions 2026 report",
+        "semiconductor lithography High-NA EUV throughput 2026",
+        "undersea fiber cable satellite Starlink throughput 2026",
+        "open-weight LLM MiniMax DeepSeek Qwen Kimi GLM 2026 report",
+        "Meta Muse Claude GPT Gemini 2026 benchmark evaluation",
     )
     ds_facets = (
+        "quantitative metrics table results January February 2026",
         "quantitative metrics table results March April 2026",
         "quantitative metrics table results May June 2026",
         "quantitative metrics table results July August 2026",
@@ -281,57 +536,165 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
         "long-horizon evaluation multi-step success rate 2026",
         "environmental impact energy consumption emissions data 2026",
         "standardization compliance audit criteria metrics 2026",
+        "memory footprint KV cache compression ratio 2026",
+        "power efficiency joules per token watts TDP 2026",
+        "yield defect density wafer cost projection 2026",
+        "clinical trial hazard ratio primary endpoint percentage 2026",
+        "quarterly GDP CPI unemployment basis points 2026",
+        "battery cycle life Wh/kg charging C-rate 2026",
+        "qubit gate fidelity coherence time threshold 2026",
+        "solar cell perovskite efficiency stability hours 2026",
+        "training compute GPU hours cluster MFU ETTR 2026",
+        "benchmark leaderboard pass rate Elo rating 2026",
+        "real-world deployment latency P99 SLA metrics 2026",
+        "interconnect bandwidth TB/s latency nanoseconds 2026",
+        "storage NVMe IOPS SSD offload latency 2026",
+        "distillation student teacher convergence gap 2026",
+        "synthetic data filter pass rate precision recall 2026",
+        "multimodal vision resolution token compression ratio 2026",
+        "tool call accuracy multi-turn completion rate 2026",
+        "calibration Brier score ECE abstention coverage 2026",
+        "quantization accuracy retention perplexity delta 2026",
+        "kernel TFLOP/s arithmetic intensity roofline 2026",
+        "inference batch size TTFT ITL throughput Pareto 2026",
+        "long-context retrieval needle-in-haystack 128k 1M 2026",
+        "code generation repository SWE pass@1 rate 2026",
+        "safety red-team refusal false-positive rate 2026",
+        "supply chain capital expenditure billions USD 2026",
+        "grid interconnection queue battery storage GWh 2026",
+        "carbon capture cost per ton direct air 2026",
+        "orbital payload mass dollars per kg launch cadence 2026",
+        "biotech clinical phase 3 response rate months 2026",
+        "formal proof verification rate automated prover 2026",
+        "cybersecurity CTF vulnerability remediation rate 2026",
+        "financial agent valuation accuracy benchmark 2026",
+        "robotics manipulation success rate control Hz 2026",
+        "speech audio latency WER streaming benchmark 2026",
+        "video generation temporal consistency FVD score 2026",
+        "database OLAP OLTP query latency TPC-H 2026",
+        "network congestion control BBR QUIC throughput 2026",
+        "compiler LLVM GCC codegen speedup benchmark 2026",
+        "operating system scheduling tail latency P99.9 2026",
+        "cryptography ML-KEM ML-DSA key size cycle count 2026",
+        "privacy differential epsilon utility tradeoff 2026",
+        "federated learning communication rounds accuracy 2026",
+        "causal inference treatment effect sensitivity bound 2026",
     )
     for subj, fac in itertools.product(ds_subjects, ds_facets):
         _add("deepsearch_post_cutoff", f"{subj} {fac}")
 
-    # Stream 5: Non-STEM Analytical, Finance, Econ, Law & Formal Logic (~360 queries)
+    # Stream 5: Non-STEM Finance, Quantitative Economics, Tax, Actuarial, Law & Formal Logic (~2,600+ queries)
     nonstem_fields = (
         "OpenStax Principles of Macroeconomics",
         "OpenStax Principles of Microeconomics",
-        "CFA quantitative methods time value money",
-        "CFA fixed income bond duration convexity",
-        "CFA derivatives Black-Scholes put-call parity",
-        "CFA portfolio management Sharpe ratio CAPM",
-        "actuarial mathematics survival probability annuity",
+        "OpenStax Principles of Finance",
+        "OpenStax Financial Accounting",
+        "OpenStax Managerial Accounting",
+        "OpenStax Introductory Statistics",
+        "CFA Level 1 quantitative methods time value money",
+        "CFA Level 2 fixed income bond duration convexity",
+        "CFA Level 2 derivatives Black-Scholes put-call parity",
+        "CFA Level 3 portfolio management Sharpe Treynor CAPM",
+        "CFA corporate issuers DCF WACC NPV IRR",
+        "CFA financial statement analysis inventory LIFO FIFO",
+        "CFA leases pensions deferred tax assets liabilities",
+        "CFA currency FX forward parity triangular arbitrage",
+        "CFA credit risk CVA hazard rate swap valuation",
+        "FRM market risk VaR expected shortfall copula",
+        "Actuarial Exam P probability Bayes distribution",
+        "Actuarial Exam FM interest theory annuity amortization",
+        "Actuarial Exam FAM life contingencies survival reserve",
+        "CPA corporate individual tax deduction credit basis",
+        "CPA partnership S-corp capital gains depreciation MACRS",
         "MIT OpenCourseWare game theory Nash equilibrium",
         "mechanism design auction theory VCG revenue equivalence",
         "Stanford Encyclopedia of Philosophy modal formal logic",
         "Stanford Encyclopedia of Philosophy decision theory paradox",
-        "econometrics instrumental variables difference-in-differences",
-        "corporate finance DCF WACC valuation reconciliation",
-        "financial accounting balance sheet cash flow statement",
+        "econometrics OLS instrumental variables 2SLS",
+        "econometrics difference-in-differences panel fixed effects",
+        "econometrics time series ARIMA GARCH cointegration",
+        "corporate finance M&A accretion dilution LBO IRR",
         "operations research linear programming simplex duality",
-        "queueing theory Little law M/M/1 arrival service rate",
-        "antitrust economics SSNIP HHI market concentration",
+        "operations research integer programming transportation",
+        "queueing theory Little law M/M/1 M/M/c Erlang",
+        "inventory management EOQ newsvendor safety stock",
+        "antitrust economics SSNIP HHI Lerner index",
+        "public finance tax incidence deadweight loss Ramsey",
+        "international trade Ricardian Heckscher-Ohlin tariff",
+        "monetary economics Taylor rule IS-LM Mundell-Fleming",
         "constitutional administrative statutory interpretation",
+        "contract remedies expectation reliance restitution damages",
+        "tort negligence comparative fault strict liability",
+        "intellectual property patent copyright fair use",
+        "cognitive psychology signal detection d-prime psychophysics",
+        "epidemiology odds ratio relative risk sensitivity PPV",
+        "demography life table fertility net reproduction rate",
+        "formal semantics predicate logic natural deduction",
+        "voting theory Arrow impossibility Condorcet Borda",
+        "social choice Shapley value Banzhaf power index",
+        "behavioral economics prospect theory hyperbolic discounting",
     )
     nonstem_angles = (
         "worked quantitative problem step by step numerical answer",
         "exact calculation exercise with verified answer",
         "mixed strategy payoff matrix equilibrium calculation",
-        "elasticity surplus deadweight loss numerical problem",
-        "GDP CPI multiplier inflation quantitative exercise",
-        "yield to maturity Macaulay duration numerical example",
+        "elasticity consumer producer surplus deadweight loss",
+        "GDP CPI deflator multiplier inflation quantitative",
+        "yield to maturity Macaulay modified duration example",
         "arbitrage free pricing binomial tree worked problem",
-        "expected utility risk aversion certainty equivalent problem",
+        "expected utility risk aversion certainty equivalent",
         "propositional predicate logic truth table countermodel",
-        "Bayesian updating conditional probability worked exercise",
-        "shadow price dual constraint sensitivity numerical example",
-        "present value internal rate of return calculation exercise",
-        "variance covariance portfolio weight optimization problem",
-        "hypothesis testing power confidence interval numerical problem",
-        "marginal cost monopoly Cournot Bertrand equilibrium calculation",
-        "comparative advantage opportunity cost trade numerical exercise",
-        "contract damages restitution statutory rule application case",
-        "tax incidence fiscal multiplier numerical worked example",
+        "Bayesian updating posterior probability worked exercise",
+        "shadow price dual constraint sensitivity numerical",
+        "net present value internal rate of return calculation",
+        "variance covariance portfolio weight Sharpe optimization",
+        "hypothesis testing power p-value confidence interval",
+        "marginal cost monopoly Cournot Bertrand Stackelberg",
+        "comparative advantage opportunity cost trade exercise",
+        "contract damages restitution statutory rule case",
+        "tax incidence effective rate fiscal multiplier example",
         "inventory EOQ safety stock newsvendor model calculation",
-        "causal graph backdoor adjustment Simpson paradox example",
+        "causal graph backdoor adjustment Simpson paradox",
+        "Black-Scholes delta gamma vega theta hedging problem",
+        "interest rate swap fixed floating valuation calculation",
+        "forward rate spot rate bootstrapping yield curve",
+        "Dupont ROE ROA leverage ratio reconciliation exercise",
+        "free cash flow FCFF FCFE terminal value valuation",
+        "cash flow statement indirect method reconciliation",
+        "depreciation straight line double declining tax shield",
+        "break-even contribution margin operating leverage",
+        "cost of equity CAPM DDM WACC calculation exercise",
+        "annuity perpetuity growing cash flow exact present value",
+        "survival probability force of mortality actuarial value",
+        "Monte Carlo VaR historical parametric calculation",
+        "credit spread default probability recovery rate",
+        "LBO debt paydown exit multiple sponsor IRR calculation",
+        "M&A exchange ratio EPS accretion dilution problem",
+        "LIFO reserve inventory turnover gross margin adjustment",
+        "deferred tax liability temporary difference calculation",
+        "capital budgeting mutually exclusive projects EAA",
+        "efficient frontier minimum variance two-asset portfolio",
+        "Sharpe Sortino information ratio Jensen alpha Treynor",
+        "bond immunization duration matching cash flow matching",
+        "convertible bond conversion parity premium calculation",
+        "real options abandonment expansion binomial valuation",
+        "Gini coefficient Lorenz curve inequality calculation",
+        "Solow growth steady state capital output ratio",
+        "Phillips curve Okun law sacrifice ratio calculation",
+        "central bank reserve requirement money multiplier",
+        "purchasing power parity covered interest parity FX",
+        "regression R-squared t-stat F-test omitted variable bias",
+        "sensitivity specificity likelihood ratio Bayes clinical",
+        "Markov transition matrix steady state absorbing chain",
+        "decision tree expected monetary value EVPI EVSI",
+        "PERT CPM critical path slack time variance calculation",
+        "Shapley value cooperative game allocation exercise",
+        "first-price second-price auction Bayes-Nash bid",
     )
     for fld, ang in itertools.product(nonstem_fields, nonstem_angles):
         _add("nonstem_analytical", f"{fld} {ang}")
 
-    # Stream 6: Diverse Real-World 2026 Prose Topics for 25/25 IFEval (~240 queries)
+    # Stream 6: Diverse Real-World 2026 Prose & Multilingual Topics for 25/25 IFEval (~1,200+ queries)
     if_domains = (
         "high-voltage DC submarine power cables engineering",
         "acoustic metamaterials aerospace noise reduction",
@@ -349,6 +712,30 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
         "precision agriculture drip irrigation soil sensing",
         "timber mass-laminated tall building seismic engineering",
         "cryogenic liquid hydrogen aviation tank insulation",
+        "deep-sea hydrothermal vent mineral ecology",
+        "glacial ice core paleoclimate isotope reconstruction",
+        "urban heat island reflective pavement microclimate",
+        "autonomous warehouse fleet pathfinding logistics",
+        "optical satellite laser interlink communication",
+        "biodegradable mycelium packaging manufacturing",
+        "tidal barrage marine turbine corrosion engineering",
+        "automated greenhouse hydroponic spectral lighting",
+        "seismic base isolation elastomeric bridge bearings",
+        "synthetic aperture radar deforestation monitoring",
+        "industrial waste heat organic Rankine cycle",
+        "direct air carbon capture sorbent regeneration",
+        "microgrid islanding inverter grid-forming control",
+        "pharmaceutical continuous flow reactor synthesis",
+        "underwater acoustic sonar coral reef mapping",
+        "heritage wooden architecture fire suppression",
+        "high-altitude balloon stratospheric telecommunications",
+        "railroad ballast track geometry ultrasonic inspection",
+        "port container crane scheduling berth allocation",
+        "municipal wastewater phosphorus recovery struvite",
+        "rare earth magnet recycling hydrometallurgy",
+        "smart grid demand response time-of-use pricing",
+        "wildfire early detection infrared tower networks",
+        "pedestrian crowd flow emergency evacuation modeling",
     )
     if_angles = (
         "2026 overview technical tradeoffs",
@@ -366,11 +753,26 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
         "2026 efficiency thermodynamic limits",
         "2026 operational workflow best practices",
         "2026 public health community impact",
+        "2026 comparative international benchmarks",
+        "2026 retrofitting legacy infrastructure",
+        "2026 workforce training operational safety",
+        "2026 open standards interoperability specs",
+        "2026 insurance risk underwriting metrics",
+        "2026 extreme weather stress testing",
+        "2026 circular economy end-of-life recycling",
+        "2026 digital twin simulation validation",
+        "2026 cybersecurity telemetry resilience",
+        "2026 financing project economics IRR",
+        "2026 urban planning zoning integration",
+        "2026 acoustics vibration comfort limits",
+        "2026 energy storage grid balancing",
+        "2026 inspection automation robotics",
+        "2026 multi-decade durability field data",
     )
     for dom, ang in itertools.product(if_domains, if_angles):
         _add("ifeval_topic_seeds", f"{dom} {ang}")
 
-    # Stream 7: Post-Cutoff 2026+ Factual Calibration & Unanswerable Probes (~200 queries)
+    # Stream 7: Post-Cutoff 2026+ Factual Calibration & Unanswerable Probes (~1,000+ queries)
     cal_subjects = (
         "2026 Nobel Fields Abel Turing prize winners announcements",
         "2026 orbital rocket launches spacecraft milestones",
@@ -382,14 +784,30 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
         "2026 supercomputer TOP500 exascale Linpack records",
         "2026 particle physics fusion reactor Q-factor records",
         "2026 central bank interest rate GDP growth official figures",
+        "2026 maritime shipping canal transit volume statistics",
+        "2026 global aviation passenger load factor fuel stats",
+        "2026 Olympic World Championship verified records",
+        "2026 major volcano earthquake USGS telemetry records",
+        "2026 deep space telescope JWST Rubin discovery catalog",
+        "2026 sovereign bond yields inflation official releases",
+        "2026 grid-scale battery storage commissioning records",
+        "2026 submarine cable landing capacity Tbps specs",
+        "2026 commercial fusion startup funding milestones",
+        "2026 major open source runtime Python Rust Linux releases",
+        "2026 global wheat rice copper lithium production stats",
+        "2026 UNESCO World Heritage new inscriptions",
+        "2026 high-speed rail line openings length speed",
+        "2026 clinical Alzheimer oncology phase 3 approvals",
+        "2026 Arctic Antarctic sea ice extent satellite data",
     )
     cal_angles = (
         "official press release exact dates numbers 2026",
-        "verified statistics report February March 2026",
-        "verified statistics report April May 2026",
-        "verified statistics report June July 2026",
-        "verified statistics report August September 2026",
-        "verified statistics report October November 2026",
+        "verified statistics report January February 2026",
+        "verified statistics report March April 2026",
+        "verified statistics report May June 2026",
+        "verified statistics report July August 2026",
+        "verified statistics report September October 2026",
+        "verified statistics report November December 2026",
         "quantitative comparison table official metrics 2026",
         "technical datasheet specifications parameters 2026",
         "annual summary verified milestone numbers 2026",
@@ -404,11 +822,150 @@ def build_massive_tavily_query_bank() -> list[tuple[str, str]]:
         "quarterly economic bulletin exact percentages 2026",
         "laboratory experimental measurement verified result 2026",
         "hardware specifications clock memory bandwidth 2026",
+        "official registry database verified entry 2026",
+        "independent replication verified measurements 2026",
+        "regulatory filing exact quantitative disclosure 2026",
+        "statistical yearbook revision exact count 2026",
+        "observatory catalog coordinates magnitude 2026",
+        "customs trade balance volume metric tons 2026",
+        "public utility commission approved tariff MW 2026",
+        "national academy consensus report figures 2026",
+        "technical consortium benchmark certification 2026",
+        "multicenter trial cohort size p-value 2026",
+        "geological survey depth magnitude coordinates 2026",
+        "patent grant technical performance claim 2026",
+        "standards committee ratified version specs 2026",
+        "fleet telemetry annualized safety rate 2026",
+        "satellite altimetry sea level anomaly mm 2026",
+        "foundry wafer starts per month capacity 2026",
+        "power grid peak demand reserve margin GW 2026",
+        "datacenter PUE cooling water usage ratio 2026",
+        "open benchmark leaderboard verified submission 2026",
     )
     for subj, ang in itertools.product(cal_subjects, cal_angles):
         _add("calibration_post_cutoff_2026", f"{subj} {ang}")
 
+    # Stream 8: Circuit Engineering, EE, Control Theory, DSP, Thermo, Fluids & Materials (~2,000+ queries — M4 Table 1/2!)
+    eng_sources = (
+        "MIT OpenCourseWare 6.002 circuits electronics",
+        "MIT OpenCourseWare 6.003 signals systems",
+        "MIT OpenCourseWare 6.012 microelectronic devices MOSFET",
+        "MIT OpenCourseWare 6.302 feedback control systems",
+        "MIT OpenCourseWare 6.341 discrete-time signal processing",
+        "MIT OpenCourseWare 2.001 mechanics materials stress strain",
+        "MIT OpenCourseWare 2.005 thermal-fluids heat transfer",
+        "MIT OpenCourseWare 2.006 fluid dynamics Navier-Stokes",
+        "MIT OpenCourseWare 3.012 materials science thermodynamics",
+        "MIT OpenCourseWare 16.01 aerospace propulsion aerodynamics",
+        "Razavi CMOS analog integrated circuit design",
+        "Sedra Smith microelectronic circuits worked",
+        "Oppenheim Schafer signals systems DSP worked",
+        "Ogata Franklin feedback control engineering",
+        "Pozar microwave engineering transmission lines RF",
+        "Incropera DeWitt heat mass transfer worked",
+        "Cengel thermodynamics Rankine Brayton refrigeration",
+        "Munson White fluid mechanics pipe flow boundary layer",
+        "Hibbeler Beer Johnston statics dynamics beams",
+        "Callister materials science diffusion phase diagram",
+        "AllAboutCircuits AC DC op-amp filter calculation",
+        "LibreTexts Electrical Engineering circuits signals",
+        "LibreTexts Mechanical Engineering thermodynamics fluids",
+        "LibreTexts Chemical Engineering reactor separation",
+        "FE PE Electrical Mechanical Civil Engineering worked",
+        "Berkeley EE105 EE120 EE140 analog DSP problem set",
+        "Stanford EE102A EE114 EE214 analog IC problem set",
+        "Caltech EE44 EE114 circuits electronics problem set",
+        "CMOS digital VLSI delay power sizing logical effort",
+        "RF antenna link budget Friis noise figure SNR",
+        "power electronics buck boost converter inductor ripple",
+        "digital communications QAM BER Shannon capacity",
+        "information theory Huffman entropy channel capacity",
+        "robotics forward inverse kinematics Jacobian dynamics",
+        "structural engineering truss bending moment buckling",
+        "chemical reactor CSTR PFR residence time conversion",
+        "distillation McCabe-Thiele mass transfer tray stages",
+        "semiconductor physics p-n junction depletion carrier",
+        "acoustics impedance waveguide Helmholtz resonator",
+        "orbital astrodynamics Hohmann transfer delta-v",
+    )
+    eng_topics = (
+        "worked quantitative problem exact numerical answer",
+        "op-amp gain bandwidth slew rate stability calculation",
+        "MOSFET small-signal transconductance gm output resistance",
+        "BJT bias point common emitter voltage gain exercise",
+        "differential amplifier CMRR tail current calculation",
+        "current mirror cascode impedance swing worked problem",
+        "Bode plot phase margin gain margin Nyquist stability",
+        "root locus PID controller steady-state error calculation",
+        "state-space controllability observability pole placement",
+        "Laplace transform transfer function step response",
+        "Z-transform FIR IIR digital filter frequency response",
+        "DFT FFT spectral leakage Nyquist sampling theorem",
+        "transmission line impedance matching Smith chart VSWR",
+        "waveguide cutoff frequency attenuation dispersion",
+        "buck boost converter duty cycle ripple efficiency",
+        "logical effort Elmore delay CMOS sizing calculation",
+        "static timing setup hold slack clock skew exercise",
+        "Shannon channel capacity SNR Eb/N0 link budget",
+        "conduction convection radiation thermal resistance NTU",
+        "heat exchanger LMTD effectiveness fin efficiency",
+        "Rankine Brayton Otto Diesel cycle thermal efficiency",
+        "vapor compression refrigeration COP enthalpy problem",
+        "Darcy-Weisbach Moody friction head loss pipe flow",
+        "compressible flow Mach shock nozzle isentropic ratio",
+        "lift drag Reynolds boundary layer airfoil calculation",
+        "beam shear bending moment deflection Euler buckling",
+        "Mohr circle principal stress von Mises yield criterion",
+        "torsion circular shaft polar moment angle of twist",
+        "Fick diffusion Arrhenius creep fatigue Paris law",
+        "binary phase diagram lever rule eutectic composition",
+        "CSTR PFR reaction kinetics conversion Damkohler",
+        "p-n junction built-in potential depletion width capacitance",
+        "bandgap Fermi level carrier concentration mobility",
+        "thermal noise Johnson Nyquist shot noise SNR figure",
+        "PLL phase-locked loop loop bandwidth jitter calculation",
+        "ADC DAC ENOB SQNR quantization noise INL DNL",
+        "switched capacitor integrator charge sharing error",
+        "Hohmann bi-elliptic orbital transfer delta-v period",
+        "rocket Tsiolkovsky specific impulse staging mass ratio",
+        "kinematics DH parameters manipulator Jacobian torque",
+        "Kalman filter LQR optimal gain Riccati calculation",
+        "Fourier series power spectral density Parseval exercise",
+        "three-phase balanced delta wye power factor correction",
+        "transformer equivalent circuit efficiency voltage reg",
+        "induction synchronous motor slip torque speed problem",
+        "photovoltaic solar cell fill factor efficiency MPP",
+        "acoustic waveguide decibel transmission loss SPL",
+        "finite element stiffness matrix nodal displacement",
+        "vibration damped natural frequency resonance Q-factor",
+        "psychrometrics humid air wet-bulb enthalpy mixing",
+    )
+    for src, top in itertools.product(eng_sources, eng_topics):
+        _add("engineering_circuits_2026", f"{src} {top}")
+
     return queries
+
+
+_QUANT_DENSITY_RE = re.compile(
+    r"(?:\\frac|\\int|\\sum|\\sqrt|equation|theorem|proof|worked\s+example|problem\s+\d+|exercise\s+\d+|"
+    r"solution\s*:|answer\s*:|assert\s+|def\s+[a-z_]|SELECT\s+|```python|\b\d+(?:\.\d+)?\s*(?:m/s|kg|mol|Hz|kHz|MHz|GHz|Ω|ohm|V|mV|A|mA|W|MW|GW|J|kJ|eV|Pa|atm|K|°C|%)\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def score_doc_rlvr_density(doc: dict[str, Any]) -> float:
+    """Zero-cost deterministic CPU scorer ranking harvested docs by verifiable RLVR problem density."""
+    md = str(doc.get("markdown") or "")
+    if len(md) < 300:
+        return 0.0
+    sample = md[:12000]
+    hits = len(_QUANT_DENSITY_RE.findall(sample))
+    n_nums = len(re.findall(r"\b\d+(?:\.\d+)?\b", sample))
+    code_bonus = 2.5 if ("```python" in sample or "def " in sample or "assert " in sample) else 0.0
+    math_bonus = 2.0 if ("$" in sample or "\\boxed" in sample or "Solution" in sample or "Answer" in sample) else 0.0
+    fresh_bonus = 1.5 if doc.get("post_cutoff_verified") else 0.0
+    len_norm = min(1.0, len(sample) / 2000.0)
+    return round((hits * 1.2 + min(n_nums, 40) * 0.15 + code_bonus + math_bonus + fresh_bonus) * len_norm, 3)
 
 
 def tavily_search_with_markdown(
@@ -462,8 +1019,10 @@ def run_massive_local_harvest(
     max_tavily_credits: int = 6000,
     max_firecrawl_credits: int = 400,
     max_results_per_query: int = 8,
-    max_workers: int = 12,
+    max_workers: int = 24,
     streams_filter: set[str] | None = None,
+    exclude_urls_jsonl: Path | None = None,
+    shared_tavily_cache: Path | None = None,
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Execute massive concurrent Local-PC Tavily full-markdown harvesting + Firecrawl PDF fallback + 24-split audit."""
@@ -471,7 +1030,7 @@ def run_massive_local_harvest(
 
     t0 = time.time()
     output_dir.mkdir(parents=True, exist_ok=True)
-    tavily_cache = output_dir / "tavily_md_cache"
+    tavily_cache = shared_tavily_cache if shared_tavily_cache is not None else (output_dir / "tavily_md_cache")
     tavily_cache.mkdir(parents=True, exist_ok=True)
     fc_cache = output_dir / "firecrawl_pdf_cache"
     fc_cache.mkdir(parents=True, exist_ok=True)
@@ -479,7 +1038,7 @@ def run_massive_local_harvest(
     query_bank = build_massive_tavily_query_bank()
     if streams_filter:
         query_bank = [(s, q) for s, q in query_bank if s in streams_filter]
-    # Interleave across streams cleanly so any credit budget covers ALL 7 streams proportionally!
+    # Interleave across ALL 8 streams cleanly so any credit budget covers every vertical proportionally!
     by_stream: dict[str, list[str]] = {}
     for s, q in query_bank:
         by_stream.setdefault(s, []).append(q)
@@ -503,6 +1062,15 @@ def run_massive_local_harvest(
     )
 
     seen_urls: set[str] = set()
+    if exclude_urls_jsonl is not None and exclude_urls_jsonl.exists():
+        for ln in exclude_urls_jsonl.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                try:
+                    u = str(json.loads(ln).get("url") or "").strip()
+                    if u:
+                        seen_urls.add(u)
+                except Exception:
+                    pass
     url_lock = threading.Lock()
     docs_path = output_dir / "massive_raw_docs.jsonl"
     items_path = output_dir / "massive_extracted_items.jsonl"
@@ -541,24 +1109,59 @@ def run_massive_local_harvest(
         ledger.record_tavily(query, len(res), cost=2, already_reserved=True)
         return stream, query, res
 
-    # Limit submitted queries cleanly to budget capacity (+ cached queries already on disk).
-    max_queries = min(len(interleaved), max(1, max_tavily_credits // 2) + len(list(tavily_cache.glob("*.json"))))
-    active_queries = interleaved[:max_queries]
+    # Skip already-cached queries cleanly if resuming or select exact budget-sized uncached slice!
+    uncached_queries: list[tuple[str, str]] = []
+    cached_queries: list[tuple[str, str]] = []
+    for pair in interleaved:
+        _s, q = pair
+        qh = hashlib.sha256(f"{q}|{max_results_per_query}|md".encode()).hexdigest()[:24]
+        if (tavily_cache / f"{qh}.json").exists():
+            cached_queries.append(pair)
+        else:
+            uncached_queries.append(pair)
+    active_queries = cached_queries + uncached_queries[: max(0, max_tavily_credits // 2)]
 
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 16))) as pool:
+    def _flush_checkpoint() -> None:
+        docs_path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in raw_docs) + ("\n" if raw_docs else ""),
+            encoding="utf-8",
+        )
+        items_path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in extracted_items) + ("\n" if extracted_items else ""),
+            encoding="utf-8",
+        )
+        ds_docs_path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in deepsearch_docs) + ("\n" if deepsearch_docs else ""),
+            encoding="utf-8",
+        )
+        topics_path.write_text(
+            "\n".join(dict.fromkeys(clean_topics)) + ("\n" if clean_topics else ""), encoding="utf-8"
+        )
+        (output_dir / "pdf_fallback_queue.jsonl").write_text(
+            "\n".join(
+                json.dumps({"stream": s, "url": u, "title": t[:200], "published_date": pd}, ensure_ascii=False)
+                for s, u, t, pd in pdf_fallback_urls
+            )
+            + ("\n" if pdf_fallback_urls else ""),
+            encoding="utf-8",
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 24))) as pool:
         futs = [pool.submit(_run_query, pair) for pair in active_queries]
         done_q = 0
         for fut in as_completed(futs):
             done_q += 1
             stream, _query, results = fut.result()
-            if done_q % 100 == 0:
+            if done_q % 250 == 0:
                 print(
                     f"[massive-tavily] {done_q}/{len(active_queries)} queries | "
                     f"tavily={ledger.tavily_used}/{ledger.max_tavily_credits} | "
                     f"docs={len(raw_docs)} items={len(extracted_items)} ds={len(deepsearch_docs)} "
-                    f"topics={len(clean_topics)} ({round(time.time() - t0, 1)}s)",
+                    f"topics={len(clean_topics)} pdf_q={len(pdf_fallback_urls)} ({round(time.time() - t0, 1)}s)",
                     flush=True,
                 )
+            if done_q % 1000 == 0:
+                _flush_checkpoint()
             for res in results:
                 url = str(res.get("url") or "").strip()
                 title = str(res.get("title") or "").strip()
@@ -588,7 +1191,14 @@ def run_massive_local_harvest(
                     # Queue ONLY high-value PDF/STEM/DeepSearch URLs with missing raw_content for Firecrawl fallback!
                     if (
                         firecrawl_key
-                        and stream in ("stem_olympiad_2026", "deepsearch_post_cutoff", "nonstem_analytical")
+                        and stream
+                        in (
+                            "stem_olympiad_2026",
+                            "deepsearch_post_cutoff",
+                            "nonstem_analytical",
+                            "engineering_circuits_2026",
+                            "systems_code_2026",
+                        )
                         and is_text_self_contained(snippet)
                     ):
                         pdf_fallback_urls.append((stream, url, title, pub_date))
@@ -634,6 +1244,18 @@ def run_massive_local_harvest(
                     item["split_group"] = f"web_url:{hashlib.sha256(url.encode()).hexdigest()[:16]}"
                     extracted_items.append(item)
 
+    # Persist sorted high-value PDF/JS fallback queue so an async Firecrawl worker can run concurrently without blocking!
+    pdf_fallback_urls.sort(key=lambda e: (0 if ".pdf" in e[1].lower() or "arxiv" in e[1].lower() else 1, e[0], e[1]))
+    pdf_queue_path = output_dir / "pdf_fallback_queue.jsonl"
+    pdf_queue_path.write_text(
+        "\n".join(
+            json.dumps({"stream": s, "url": u, "title": t[:200], "published_date": pd}, ensure_ascii=False)
+            for s, u, t, pd in pdf_fallback_urls
+        )
+        + ("\n" if pdf_fallback_urls else ""),
+        encoding="utf-8",
+    )
+
     # Firecrawl Precision Fallback strictly for PDF/JS URLs where Tavily returned no raw_content
     if firecrawl_key and pdf_fallback_urls and max_firecrawl_credits > 0:
 
@@ -660,8 +1282,23 @@ def run_massive_local_harvest(
                 "via_firecrawl_fallback": True,
             }
 
-        with ThreadPoolExecutor(max_workers=6) as fc_pool:
-            for rec in fc_pool.map(_fc_one, pdf_fallback_urls[: max_firecrawl_credits + 50]):
+        fc_batch = pdf_fallback_urls[: max_firecrawl_credits + 200]
+        print(
+            f"[massive-firecrawl] Starting precision PDF/JS fallback on {len(fc_batch)} URLs "
+            f"(cap={max_firecrawl_credits} credits)...",
+            flush=True,
+        )
+        fc_done = 0
+        with ThreadPoolExecutor(max_workers=10) as fc_pool:
+            for rec in fc_pool.map(_fc_one, fc_batch):
+                fc_done += 1
+                if fc_done % 100 == 0:
+                    print(
+                        f"[massive-firecrawl] {fc_done}/{len(fc_batch)} | "
+                        f"fc={ledger.firecrawl_used}/{ledger.max_firecrawl_credits} | docs={len(raw_docs)} "
+                        f"({round(time.time() - t0, 1)}s)",
+                        flush=True,
+                    )
                 if rec is None:
                     continue
                 raw_docs.append(rec)
@@ -728,8 +1365,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max_tavily_credits", type=int, default=6000)
     p.add_argument("--max_firecrawl_credits", type=int, default=400)
     p.add_argument("--max_results_per_query", type=int, default=8)
-    p.add_argument("--max_workers", type=int, default=12)
+    p.add_argument("--max_workers", type=int, default=24)
     p.add_argument("--streams", default=None, help="Optional comma-separated subset of streams.")
+    p.add_argument(
+        "--exclude_urls_jsonl", default=None, help="Optional prior raw_docs JSONL to skip already-seen URLs."
+    )
+    p.add_argument("--shared_tavily_cache", default=None, help="Optional shared Tavily query cache directory.")
     p.add_argument("--seed", type=int, default=2026)
     return p
 
@@ -750,6 +1391,8 @@ def main(argv: list[str] | None = None) -> int:
         max_results_per_query=args.max_results_per_query,
         max_workers=args.max_workers,
         streams_filter=streams,
+        exclude_urls_jsonl=Path(args.exclude_urls_jsonl) if args.exclude_urls_jsonl else None,
+        shared_tavily_cache=Path(args.shared_tavily_cache) if args.shared_tavily_cache else None,
         seed=args.seed,
     )
     return 0
