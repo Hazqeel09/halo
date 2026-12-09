@@ -83,6 +83,7 @@ from scripts.ft_meta.fisher_epistasis_merge import (
 )
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
 from scripts.ft_meta.launch_free_compute import build_hf_job_spec
+from scripts.ft_meta.massive_tavily_harvest import build_massive_tavily_query_bank, is_blocked_url
 from scripts.ft_meta.openrouter_frontier_compiler import (
     OpenRouterBudgetLedger,
     sanitize_atomic_sdpo_hint,
@@ -1716,6 +1717,40 @@ def test_invariant_25_arah_v133_campaign_controller_online_elond_shift_prequenti
     rf_b200 = compute_muse_hardware_roofline(batch_size=256, gpu="b200")
     assert rf_h200["raw_batch_speedup"] > 10.0 and rf_b200["raw_batch_speedup"] > 10.0
     assert rf_b200["dflash_speedup"] > 2.0 and rf_b200["sh_speedup"] == pytest.approx(5.333, abs=0.01)
+
+
+def test_invariant_26_massive_tavily_query_bank_diversity_uniqueness_and_paywall_blocking():
+    """Property I26: massive Tavily query matrix generates >= 2,400 unique queries covering all 7 streams with
+    zero duplicates, and is_blocked_url rejects paywalled homework mills while passing primary STEM/RFC/arXiv URLs."""
+    bank = build_massive_tavily_query_bank()
+    assert len(bank) >= 2400
+    lows = [q.lower() for _s, q in bank]
+    assert len(lows) == len(set(lows)), "Duplicate query detected in massive Tavily bank!"
+    streams = {s for s, _q in bank}
+    assert streams == {
+        "stem_olympiad_2026",
+        "systems_code_2026",
+        "atem_tool_schemas",
+        "deepsearch_post_cutoff",
+        "nonstem_analytical",
+        "ifeval_topic_seeds",
+        "calibration_post_cutoff_2026",
+    }
+    for bad in (
+        "https://www.chegg.com/homework-help/q1",
+        "https://coursehero.com/file/123",
+        "https://sub.quizlet.com/card",
+        "https://www.reddit.com/r/math",
+        "not-a-url",
+    ):
+        assert is_blocked_url(bad) is True
+    for good in (
+        "https://phys.libretexts.org/Bookshelves/University_Physics/ch1",
+        "https://arxiv.org/abs/2602.06036",
+        "https://online.fyziklani.cz/download/2025/solutions.pdf",
+        "https://openstax.org/books/university-physics-volume-2/pages/1-problems",
+    ):
+        assert is_blocked_url(good) is False
 
 
 if __name__ == "__main__":
