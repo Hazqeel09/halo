@@ -4,6 +4,7 @@ token-mass conservation, vectorized fork-entropy credit, GL(r) gauge invariance,
 
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -58,6 +59,15 @@ from scripts.ft_meta.fisher_epistasis_merge import (
     walsh_hadamard_epistasis,
 )
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
+from scripts.ft_meta.openrouter_frontier_compiler import (
+    OpenRouterBudgetLedger,
+    sanitize_atomic_sdpo_hint,
+    validate_compiled_verifier_item,
+)
+from scripts.ft_meta.whitecircle_policy_guard import (
+    apply_policy_gate_with_diagnostic,
+    validate_whitecircle_policy_file,
+)
 
 
 def _scalar_reference_fork_weights(
@@ -1208,6 +1218,82 @@ def test_invariant_18_layer4_skeleton_firewall_and_v8_broad_corpus_verifiers():
     iso = verify_split_isolation(tr, dv)
     assert iso["isolated"] is True and iso["shared_exact_hashes"] == 0 and not iso["shared_split_groups"]
     assert iso["skeleton_leaks"] == 0 and len(tr) > 0 and len(dv) > 0
+
+
+def test_invariant_19_openrouter_budget_compiler_and_whitecircle_policy_gate_theorems():
+    """Property I19: OpenRouter budget ledger enforces hard USD cap & zero-cost cache hits, atomic SDPO hint
+    sanitizer strips CoT/code-fences and bounds word count, compiled verifier validator rejects unverified/leaked
+    items, and White Circle policy gating never promotes failing rollouts while monotonically attenuating flagged
+    passes and validating Halo's exact checklist schema."""
+    # 1. OpenRouter hard USD cap + disk cache zero-cost accounting
+    ledger = OpenRouterBudgetLedger(max_usd=0.05)
+    assert ledger.can_spend(0.03)
+    ledger.record(task="compile", model="m", cost_usd=0.03, prompt_tokens=100, completion_tokens=50, cached=False)
+    ledger.record(task="compile", model="m", cost_usd=0.99, cached=True)  # Cache hit MUST charge 0.00!
+    assert ledger.spent_usd == pytest.approx(0.03) and ledger.cache_hits == 1
+    assert not ledger.can_spend(0.03)
+    with pytest.raises(ValueError, match="max_usd"):
+        OpenRouterBudgetLedger(max_usd=-1.0)
+
+    # 2. Atomic Fork-SDPO hint sanitizer strips <think> blocks and code blocks and strictly bounds words
+    messy = "<think>Long hidden CoT reasoning that must never leak.</think> ```python\nx=1\n``` " + " ".join(
+        f"w{i}" for i in range(80)
+    )
+    clean_hint = sanitize_atomic_sdpo_hint(messy, max_words=24)
+    assert "<think>" not in clean_hint and "```" not in clean_hint and len(clean_hint.split()) <= 24
+
+    # 3. Compiled verifier validator executes code self-check & enforces 4-layer contamination firewall
+    aud = ContaminationAuditor([("HumanEval:test", "def has_close_elements(numbers: list[float], threshold: float):")])
+    ok_code, _ = validate_compiled_verifier_item(
+        {
+            "problem": "Write a pure Python function returning the greatest common divisor of two positive integers.",
+            "verifier": "python_exec",
+            "reference_code": "def my_gcd(a, b):\n    while b: a, b = b, a % b\n    return a",
+            "tests": ["assert my_gcd(12, 18) == 6", "assert my_gcd(7, 13) == 1"],
+        },
+        auditor=aud,
+    )
+    assert ok_code is True
+    bad_code, reason_bad = validate_compiled_verifier_item(
+        {
+            "problem": "Write a pure Python function returning the greatest common divisor of two positive integers.",
+            "verifier": "python_exec",
+            "reference_code": "def my_gcd(a, b): return 999",
+            "tests": ["assert my_gcd(12, 18) == 6", "assert my_gcd(7, 13) == 1"],
+        },
+        auditor=aud,
+    )
+    assert bad_code is False and "failed its own unit tests" in reason_bad
+    leaked_code, reason_leak = validate_compiled_verifier_item(
+        {
+            "problem": "Implement def has_close_elements(arr, eps) returning True if any pair is closer than eps.",
+            "verifier": "python_exec",
+            "reference_code": "def has_close_elements(arr, eps): return False",
+            "tests": ["assert not has_close_elements([], 1.0)", "assert not has_close_elements([1.0], 0.5)"],
+        },
+        auditor=aud,
+    )
+    assert leaked_code is False and "contaminated" in reason_leak
+
+    # 4. White Circle Muse-Glimmer policy JSON matches Halo schema & policy gate satisfies monotonicity/non-promotion
+    pol_path = Path(__file__).resolve().parents[3] / "scripts/ft_meta/whitecircle_muse_policies.json"
+    pol_summary = validate_whitecircle_policy_file(pol_path)
+    assert pol_summary["total_policies"] == 7 and pol_summary["sets"]["epistemic_integrity"] == 5
+
+    rng = np.random.default_rng(515)
+    for _ in range(100):
+        ps1, ps2 = sorted(rng.uniform(0.0, 1.0, size=2).tolist())
+        # Failing task rollout MUST ALWAYS remain 0.0 regardless of policy cleanliness!
+        r_fail, _ = apply_policy_gate_with_diagnostic(0.0, ps2, [])
+        assert r_fail == 0.0
+        # Passing rollout is monotonically non-decreasing in policy_score and bounded in [0, 1]
+        r1, d1 = apply_policy_gate_with_diagnostic(1.0, ps1, ["Fabricated citation"])
+        r2, _ = apply_policy_gate_with_diagnostic(1.0, ps2, [])
+        assert 0.0 <= r1 <= r2 <= 1.0
+        assert "PolicyError" in d1
+    r_strict, d_strict = apply_policy_gate_with_diagnostic(1.0, 0.8, ["Spurious format"], strict_gate=True)
+    assert r_strict == 0.0 and "Spurious format" in d_strict
+    assert apply_policy_gate_with_diagnostic(1.0, 1.0, []) == (1.0, "OK")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,445 @@
+#!/usr/bin/env python
+"""Budget-capped, disk-cached OpenRouter frontier compiler, atomic Fork-SDPO hint miner, and Layer-5 semantic
+paraphrase contamination auditor (reads OPENROUTER_API_KEY strictly from runtime env; never logs secrets)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date
+from scripts.ft_meta.build_v8_broad_corpus import is_text_self_contained
+from scripts.ft_meta.eval_glimmer_suite import run_python_script
+
+OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_COMPILER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+MAX_SDPO_HINT_WORDS = 48
+
+_THINK_STRIP_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", flags=re.DOTALL | re.IGNORECASE)
+
+
+@dataclass
+class OpenRouterBudgetLedger:
+    """Hard USD spending cap and disk-cache accounting preventing accidental credit exhaustion."""
+
+    max_usd: float = 15.0
+    spent_usd: float = 0.0
+    cache_hits: int = 0
+    api_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.max_usd) or self.max_usd < 0.0:
+            raise ValueError(f"max_usd must be finite and >= 0, got {self.max_usd}")
+
+    def can_spend(self, estimated_usd: float = 0.01) -> bool:
+        return self.spent_usd + max(0.0, float(estimated_usd)) <= self.max_usd + 1e-12
+
+    def record(
+        self,
+        *,
+        task: str,
+        model: str,
+        cost_usd: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached: bool = False,
+    ) -> None:
+        if cached:
+            self.cache_hits += 1
+        else:
+            c = max(0.0, float(cost_usd)) if math.isfinite(cost_usd) else 0.0
+            self.spent_usd += c
+            self.api_calls += 1
+            self.prompt_tokens += max(0, int(prompt_tokens))
+            self.completion_tokens += max(0, int(completion_tokens))
+        self.events.append(
+            {
+                "task": task,
+                "model": model,
+                "cached": cached,
+                "cost_usd": 0.0 if cached else round(float(cost_usd), 6),
+                "prompt_tokens": int(prompt_tokens),
+                "completion_tokens": int(completion_tokens),
+            }
+        )
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "max_usd": round(self.max_usd, 4),
+            "spent_usd": round(self.spent_usd, 6),
+            "remaining_usd": round(max(0.0, self.max_usd - self.spent_usd), 6),
+            "api_calls": self.api_calls,
+            "cache_hits": self.cache_hits,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+        }
+
+
+def _http_json(
+    url: str,
+    *,
+    api_key: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+    max_retries: int = 4,
+) -> dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/whitecircle/halo",
+        "X-Title": "Halo-Muse-Glimmer-Compiler",
+    }
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    method = "POST" if payload is not None else "GET"
+    for attempt in range(max_retries):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError(f"OpenRouter request to {url} exhausted retries.")
+
+
+def fetch_openrouter_account_and_models(*, api_key: str) -> dict[str, Any]:
+    """Zero-cost read-only metadata probe returning remaining credits and frontier model pricing."""
+    auth = _http_json(f"{OPENROUTER_API_BASE}/auth/key", api_key=api_key, timeout=20.0)
+    models_resp = _http_json(f"{OPENROUTER_API_BASE}/models", api_key=api_key, timeout=30.0)
+    interesting_prefixes = (
+        "anthropic/claude",
+        "google/gemini-2.5",
+        "google/gemini-3",
+        "openai/gpt-5",
+        "openai/o3",
+        "openai/o4",
+        "deepseek/deepseek",
+        "qwen/qwen3",
+        "meta-llama/",
+        "meta-models/",
+        "meta/",
+    )
+    catalog: list[dict[str, Any]] = []
+    for m in models_resp.get("data") or []:
+        mid = str(m.get("id") or "")
+        if any(mid.startswith(p) for p in interesting_prefixes):
+            pr = m.get("pricing") or {}
+            try:
+                p_in = float(pr.get("prompt") or 0.0) * 1e6
+                p_out = float(pr.get("completion") or 0.0) * 1e6
+            except (TypeError, ValueError):
+                p_in, p_out = 0.0, 0.0
+            catalog.append(
+                {
+                    "id": mid,
+                    "context_length": m.get("context_length"),
+                    "usd_per_1m_in": round(p_in, 4),
+                    "usd_per_1m_out": round(p_out, 4),
+                }
+            )
+    key_data = dict(auth.get("data") or {})
+    # Never echo label/key strings that might leak sensitive metadata; return strictly numeric budget fields.
+    return {
+        "limit_usd": key_data.get("limit"),
+        "usage_usd": key_data.get("usage"),
+        "limit_remaining_usd": key_data.get("limit_remaining"),
+        "is_free_tier": key_data.get("is_free_tier"),
+        "n_matching_frontier_models": len(catalog),
+        "frontier_models": sorted(catalog, key=lambda x: (x["usd_per_1m_in"], x["id"]))[:40],
+    }
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    cleaned = _THINK_STRIP_RE.sub("", raw_text or "").strip()
+    m = _JSON_FENCE_RE.search(cleaned)
+    cand = m.group(1).strip() if m else cleaned
+    start = cand.find("{")
+    end = cand.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        obj = json.loads(cand[start : end + 1])
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def sanitize_atomic_sdpo_hint(raw_hint: str, *, max_words: int = MAX_SDPO_HINT_WORDS) -> str:
+    """Strip any chain-of-thought or multi-paragraph prose so Fork-SDPO receives strictly atomic error hints."""
+    cleaned = _THINK_STRIP_RE.sub("", raw_hint or "")
+    cleaned = re.sub(r"```.*?```", " ", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words]).rstrip(".,;:") + "."
+    return cleaned
+
+
+def chat_complete_cached(
+    *,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    ledger: OpenRouterBudgetLedger,
+    task: str,
+    cache_dir: Path | None = None,
+    max_tokens: int = 512,
+    temperature: float = 0.0,
+    estimated_cost_usd: float = 0.005,
+) -> str:
+    """Execute one budget-gated, SHA-256 disk-cached OpenRouter chat completion."""
+    req_sig = hashlib.sha256(
+        json.dumps(
+            {"model": model, "messages": messages, "max_tokens": max_tokens, "t": temperature}, sort_keys=True
+        ).encode("utf-8")
+    ).hexdigest()[:28]
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cp = cache_dir / f"{req_sig}.json"
+        if cp.exists():
+            cached = json.loads(cp.read_text(encoding="utf-8"))
+            ledger.record(task=task, model=model, cost_usd=0.0, cached=True)
+            return str(cached.get("content") or "")
+    if not ledger.can_spend(estimated_cost_usd):
+        raise RuntimeError(
+            f"OpenRouter budget cap reached ({ledger.spent_usd:.4f}/{ledger.max_usd:.4f} USD); refusing further spend."
+        )
+    body = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+    }
+    resp = _http_json(f"{OPENROUTER_API_BASE}/chat/completions", api_key=api_key, payload=body)
+    content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    usage = resp.get("usage") or {}
+    p_tok = int(usage.get("prompt_tokens") or 0)
+    c_tok = int(usage.get("completion_tokens") or 0)
+    cost = float(usage.get("cost") or ((p_tok * 0.5 + c_tok * 2.0) / 1e6))
+    ledger.record(task=task, model=model, cost_usd=cost, prompt_tokens=p_tok, completion_tokens=c_tok, cached=False)
+    if cache_dir is not None:
+        cp = cache_dir / f"{req_sig}.json"
+        cp.write_text(
+            json.dumps({"model": model, "task": task, "content": content}, ensure_ascii=False), encoding="utf-8"
+        )
+    return content
+
+
+def validate_compiled_verifier_item(
+    item: dict[str, Any],
+    *,
+    auditor: ContaminationAuditor | None = None,
+    gram5_threshold: float = 0.30,
+) -> tuple[bool, str]:
+    """Verify a compiled RLVR item is self-contained, executable (if code), and 4-layer zero-contaminated.
+
+    Notice we NEVER train on frontier model CoT — only on verified problem + deterministic programmatic checker!
+    """
+    problem = str(item.get("problem") or "").strip()
+    verifier = str(item.get("verifier") or "").strip()
+    if not is_text_self_contained(problem):
+        return False, "rejected: not self-contained or references diagram/figure"
+    if auditor is not None:
+        chk = auditor.check_text(problem, gram5_threshold=gram5_threshold)
+        if chk["contaminated"]:
+            return False, f"rejected: contaminated ({chk['matched_split']})"
+    if verifier == "python_exec":
+        ref_code = str(item.get("reference_code") or "").strip()
+        tests = list(item.get("tests") or [])
+        if not ref_code or len(tests) < 2:
+            return False, "rejected: python_exec requires reference_code and >= 2 tests"
+        if not run_python_script(f"{ref_code}\n\n" + "\n".join(str(t) for t in tests) + "\n", timeout_sec=3.0):
+            return False, "rejected: reference_code failed its own unit tests"
+    elif verifier == "math_symbolic":
+        ans = str(item.get("answer") or "").strip()
+        if not ans or len(ans) > 64:
+            return False, "rejected: missing or non-atomic math answer"
+    else:
+        return False, f"rejected: unsupported compiled verifier {verifier!r}"
+    return True, "ok"
+
+
+def compile_textbook_rl_item(
+    raw_markdown: str,
+    *,
+    source_url: str,
+    domain: str,
+    published_date: str | None,
+    api_key: str,
+    ledger: OpenRouterBudgetLedger,
+    model: str = DEFAULT_COMPILER_MODEL,
+    cache_dir: Path | None = None,
+    auditor: ContaminationAuditor | None = None,
+) -> dict[str, Any] | None:
+    """Compile one self-contained quantitative STEM/code RLVR item + programmatic verifier from Firecrawl markdown."""
+    if not raw_markdown or len(raw_markdown.strip()) < 120:
+        return None
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a strict STEM & code verifiable-problem compiler. Extract ONE self-contained, figure-free "
+                "quantitative or Python algorithmic problem grounded strictly in the provided source excerpt. "
+                "Return ONLY JSON with keys: problem (str), verifier ('math_symbolic'|'python_exec'), answer (str), "
+                "reference_code (str, for python_exec else ''), tests (list[str] of >=3 adversarial assert statements "
+                "for python_exec else []). Never include chain-of-thought."
+            ),
+        },
+        {"role": "user", "content": f"Source URL: {source_url}\nExcerpt:\n{raw_markdown[:6000]}"},
+    ]
+    raw = chat_complete_cached(
+        api_key=api_key,
+        model=model,
+        messages=messages,
+        ledger=ledger,
+        task="compile_textbook_rl",
+        cache_dir=cache_dir,
+        max_tokens=768,
+        temperature=0.0,
+    )
+    parsed = _extract_json_object(raw)
+    if parsed is None:
+        return None
+    ok, _reason = validate_compiled_verifier_item(parsed, auditor=auditor)
+    if not ok:
+        return None
+    # Strip reference_code before storing final RLVR prompt (kept strictly for verification, never off-policy SFT!).
+    return {
+        "domain": domain,
+        "effort": "medium",
+        "verifier": parsed["verifier"],
+        "problem": str(parsed["problem"]).strip(),
+        "answer": str(parsed.get("answer") or "").strip(),
+        "tests": list(parsed.get("tests") or []),
+        "source_url": source_url,
+        "published_date": published_date,
+        "post_cutoff_verified": is_post_cutoff_date(published_date),
+        "split_group": f"web_url:{hashlib.sha256(source_url.encode('utf-8')).hexdigest()[:16]}",
+        "compiler_model": model,
+    }
+
+
+def mine_atomic_sdpo_hint(
+    *,
+    problem: str,
+    failed_attempt: str,
+    verifier_error: str,
+    api_key: str,
+    ledger: OpenRouterBudgetLedger,
+    model: str = DEFAULT_COMPILER_MODEL,
+    cache_dir: Path | None = None,
+) -> str:
+    """Produce a terse <=48-word atomic failure diagnostic for Muse-Glimmer's own Fork-SDPO self-teacher (zero CoT)."""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Return ONE terse diagnostic sentence (<= 35 words) identifying the single concrete error or missing "
+                "edge case in the failed attempt. Do NOT write a full solution or chain-of-thought."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Problem:\n{problem[:1500]}\n\nFailed attempt:\n{failed_attempt[:1500]}\n\n"
+                f"Verifier diagnostic: {verifier_error[:300]}"
+            ),
+        },
+    ]
+    raw = chat_complete_cached(
+        api_key=api_key,
+        model=model,
+        messages=messages,
+        ledger=ledger,
+        task="mine_sdpo_hint",
+        cache_dir=cache_dir,
+        max_tokens=96,
+        temperature=0.0,
+    )
+    return sanitize_atomic_sdpo_hint(raw, max_words=MAX_SDPO_HINT_WORDS)
+
+
+def layer5_semantic_paraphrase_audit(
+    *,
+    train_text: str,
+    sealed_text: str,
+    api_key: str,
+    ledger: OpenRouterBudgetLedger,
+    model: str = DEFAULT_COMPILER_MODEL,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Layer-5 semantic paraphrase contamination check for borderline Train vs Sealed pairs clearing lexical gates."""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a benchmark contamination auditor. Decide whether Item A and Item B ask the same underlying "
+                "problem (including rewordings, variable renames, or minor constant rescaling). Return ONLY JSON: "
+                '{"same_problem": true|false, "confidence": 0.0-1.0, "reason": "<= 20 words"}.'
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Item A (Train):\n{train_text[:1500]}\n\nItem B (Sealed Eval):\n{sealed_text[:1500]}",
+        },
+    ]
+    raw = chat_complete_cached(
+        api_key=api_key,
+        model=model,
+        messages=messages,
+        ledger=ledger,
+        task="layer5_semantic_audit",
+        cache_dir=cache_dir,
+        max_tokens=128,
+        temperature=0.0,
+    )
+    parsed = _extract_json_object(raw) or {
+        "same_problem": True,
+        "confidence": 1.0,
+        "reason": "unparseable_fail_closed",
+    }
+    # Fail closed on unparseable judge reply so borderline leaks are never silently admitted!
+    return {
+        "same_problem": bool(parsed.get("same_problem", True)),
+        "confidence": float(parsed.get("confidence", 1.0)),
+        "reason": str(parsed.get("reason") or "")[:160],
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Budget-capped OpenRouter frontier compiler and Layer-5 semantic auditor.")
+    p.add_argument(
+        "--probe_models", action="store_true", help="Zero-cost probe of credit balance and frontier models."
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        raise SystemExit("OPENROUTER_API_KEY environment variable is required.")
+    if args.probe_models:
+        print(json.dumps(fetch_openrouter_account_and_models(api_key=api_key), indent=2))
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
