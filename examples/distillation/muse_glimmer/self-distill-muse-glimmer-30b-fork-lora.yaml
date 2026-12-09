@@ -1,6 +1,8 @@
 # Fork-SDPG self-distillation (LoRA) — Muse Glimmer 30B on OpenR1-Math-220k, on one GPU with room for 60 GB of
 # bf16 weights (RTX PRO 6000 96 GB / B200 / B300). Uses vocab-chunked distillation loss and Fork-Shielded OPD
 # (sdpg_fork_shield_quantile: 0.8) so privileged hindsight does not collapse high-entropy reasoning forks.
+# Note: raw OpenR1-Math-220k traces exceed 16k tokens (requiring max_length: 32768) and keep inline <think> tags;
+# for Muse Glimmer's native to=self reasoning channel, prepare rows via scripts/ft_meta/build_v4_effort_rft_dataset.py.
 # On SM120 (RTX PRO 6000), pass --attn_implementation=sdpa.
 # Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/distillation/self_distill.py <this config>
 
@@ -36,7 +38,7 @@ learning_rate: 5.0e-05
 lr_scheduler_type: cosine
 warmup_steps: 10
 num_train_epochs: 1.0
-max_length: 4096
+max_length: 32768
 
 # --- Output ---
 output_dir: checkpoints/self-distill-muse-glimmer-30b-fork-lora

@@ -76,10 +76,11 @@ class ConformalMartingaleGovernor:
             self._warmup_values.append(value)
             if len(self._warmup_values) >= self.warmup_steps:
                 self._anchor = _median(self._warmup_values)
-                # Seed past non-conformity scores from the warmup window so the first post-warmup step compares
-                # against the baseline regime without lookahead.
-                for w in self._warmup_values:
-                    self._scores.append(abs(w - self._anchor))
+                # Seed leave-one-out warmup non-conformity scores so calibration residuals are not biased downward
+                # relative to out-of-sample post-warmup steps.
+                for idx, w in enumerate(self._warmup_values):
+                    others = self._warmup_values[:idx] + self._warmup_values[idx + 1 :]
+                    self._scores.append(abs(w - _median(others)))
             return
 
         score = abs(value - self._anchor)

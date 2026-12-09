@@ -1360,18 +1360,39 @@ def build_v7_round2_prompt_pool(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Build zero-contamination v5 RLVR prompt pool for Muse-Glimmer-30B.")
-    p.add_argument("--crawled_jsonl", default="/mnt/halo/v3/crawled/frontier_science_1528_clean.jsonl")
-    p.add_argument("--output_dir", default="/mnt/halo/v5/rlvr_data")
+    p = argparse.ArgumentParser(
+        description="Build zero-contamination v5/v6/v7 RLVR prompt pools for Muse-Glimmer-30B."
+    )
+    p.add_argument("--pool", choices=("v5", "v6", "v7"), default="v5")
+    p.add_argument("--crawled_jsonl", default="frontier_science_1528_clean.jsonl")
+    p.add_argument("--exclude_jsonl", nargs="*", default=[])
+    p.add_argument("--output_dir", default="rlvr_prompts_out")
     p.add_argument("--n_shards", type=int, default=4)
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args(argv)
-    summary = build_v5_prompt_pool(
-        crawled_jsonl=Path(args.crawled_jsonl),
-        output_dir=Path(args.output_dir),
-        n_shards=args.n_shards,
-        seed=args.seed,
-    )
+    if args.pool == "v5":
+        summary = build_v5_prompt_pool(
+            crawled_jsonl=Path(args.crawled_jsonl),
+            output_dir=Path(args.output_dir),
+            n_shards=args.n_shards,
+            seed=args.seed,
+        )
+    elif args.pool == "v6":
+        if not args.exclude_jsonl:
+            raise ValueError("--pool v6 requires --exclude_jsonl pointing to the v5 prompt JSONL.")
+        summary = build_v6_delta_prompt_pool(
+            existing_v5_prompts=Path(args.exclude_jsonl[0]),
+            output_dir=Path(args.output_dir),
+            n_shards=args.n_shards,
+            seed=args.seed,
+        )
+    else:
+        summary = build_v7_round2_prompt_pool(
+            exclude_prompt_files=[Path(x) for x in args.exclude_jsonl],
+            output_dir=Path(args.output_dir),
+            n_shards=args.n_shards,
+            seed=args.seed,
+        )
     print(json.dumps(summary, indent=2), flush=True)
     return 0
 

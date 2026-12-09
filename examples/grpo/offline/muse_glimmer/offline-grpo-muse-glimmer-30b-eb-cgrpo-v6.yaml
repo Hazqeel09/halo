@@ -2,7 +2,8 @@
 # Zero off-policy SFT: preserves Meta's native low/medium reasoning calibration while combining non-negative
 # Chamberlain confounder debiasing, outcome-dominant difficulty-adaptive conciseness credit, Beta-Binomial
 # empirical-Bayes baselines, exact post-tokenization mass balancing, EOS protection, and fork-entropy credit.
-# Build prompts: python scripts/ft_meta/build_v5_rlvr_prompts.py
+# Build prompts: python scripts/ft_meta/build_v5_rlvr_prompts.py --pool v6 (plus G=8 on-policy rollouts)
+# Merge complementary checkpoints: scripts/ft_meta/fisher_epistasis_merge.py
 # Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py <this config>
 
 # --- Model ---
@@ -12,12 +13,11 @@ use_liger_kernel: false
 
 # --- Dataset ---
 dataset:
-- /mnt/halo/v6/rlvr_data/v6_onpolicy_curated_clean.jsonl
+- path/to/v6_onpolicy_curated_clean.jsonl
 reasoning_effort_field: reasoning_effort
 test_size: 0.04
 
 # --- Concise-EB-CGRPO Objective ---
-advantage_method: z_norm
 policy_gradient_formulation: reinforce
 min_log_prob: -4.0
 kl_beta: 0.04
@@ -35,7 +35,7 @@ use_chunked_grpo_logprobs: true
 use_peft: true
 lora_r: 32
 lora_alpha: 64
-lora_target_modules: .*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
 # --- Training (1.0 Single Epoch, Trust-Region Anchored) ---
 per_device_train_batch_size: 4

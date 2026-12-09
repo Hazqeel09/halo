@@ -69,9 +69,9 @@ def extract_boxed(text: str) -> str | None:
     m = re.findall(r"####\s*([^\n]+)", text)
     if m:
         return m[-1].strip()
-    m2 = re.findall(r"(?:final answer|answer is)[:\s]*\$?([^\n\.$]+)", text, flags=re.IGNORECASE)
+    m2 = re.findall(r"(?:final answer(?:\s+is)?|answer is)[:\s]*\$?([^\n$]+)", text, flags=re.IGNORECASE)
     if m2:
-        return m2[-1].strip()
+        return m2[-1].strip().rstrip(".")
     return None
 
 
@@ -725,18 +725,28 @@ def main(argv: list[str] | None = None) -> int:
             for x in items
         ]
         outcomes: list[int] = []
+        strict_outcomes: list[int] = []
         tok_lens: list[int] = []
+        content_closed = 0
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            raws, tids = _generate_batch(batch_txt, max_length=768, max_new=max_new, do_sample=False)
+            raws, tids = _generate_batch(batch_txt, max_length=1024, max_new=max_new, do_sample=False)
             for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
                 tok_lens.append(len(out_toks))
                 reasoning, content = parse_muse_generation(raw_sp)
-                pred = extract_boxed(content) or extract_boxed(reasoning)
-                outcomes.append(1 if math_equal(pred, items[start + j]["answer"]) else 0)
+                if content.strip():
+                    content_closed += 1
+                pred_strict = extract_boxed(content)
+                pred = pred_strict or extract_boxed(reasoning)
+                gold = items[start + j]["answer"]
+                outcomes.append(1 if math_equal(pred, gold) else 0)
+                strict_outcomes.append(1 if (pred_strict is not None and math_equal(pred_strict, gold)) else 0)
+        n_tot = max(1, len(items))
         return {
             "n": len(items),
             "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
+            "strict_content_boxed_pass1": round(float(np.mean(strict_outcomes)), 4) if strict_outcomes else 0.0,
+            "content_closed_rate": round(content_closed / n_tot, 4),
             "correct": int(sum(outcomes)),
             "mean_tokens": round(float(np.mean(tok_lens)), 1) if tok_lens else 0.0,
             "outcomes": outcomes,
@@ -763,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
             hits = [[0] * args.pass_k for _ in range(len(items))]
             for start in range(0, len(flat_txt), args.batch_size):
                 batch_txt = flat_txt[start : start + args.batch_size]
-                raws, tids = _generate_batch(batch_txt, max_length=768, max_new=max_new, do_sample=True, seed=seed)
+                raws, tids = _generate_batch(batch_txt, max_length=1024, max_new=max_new, do_sample=True, seed=seed)
                 for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
                     if s_idx == 0:
                         all_tok_lists.append(out_toks)

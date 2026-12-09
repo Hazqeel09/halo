@@ -18,17 +18,18 @@ from halo.trainers.grpo.objective.confounder_advantages import (
     compute_empirical_bayes_group_advantages,
     debias_group_rewards,
     extract_completion_confounders,
+    fit_chamberlain_confounder_weights,
     score_offline_groups,
 )
 from halo.trainers.grpo.objective.offline_loss import fork_entropy_credit_weights
-from scripts.ft_meta.audit_contamination import ContaminationAuditor
+from scripts.ft_meta.audit_contamination import ContaminationAuditor, normalize_for_audit
 from scripts.ft_meta.build_v4_effort_rft_dataset import make_glimmer_row, split_think_trace, strip_markdown_noise
 from scripts.ft_meta.crawl_frontier_science import (
     extract_fykos_problems,
     extract_verifiable_items,
     strip_project_euler_html,
 )
-from scripts.ft_meta.eval_glimmer_suite import certify_paired, math_equal
+from scripts.ft_meta.eval_glimmer_suite import certify_paired, extract_boxed, math_equal
 from scripts.ft_meta.fisher_epistasis_merge import fisher_pareto_merge_lora, walsh_hadamard_epistasis
 from scripts.ft_meta.holdout_guard import HoldoutGuard, e_bh_discoveries
 
@@ -473,9 +474,14 @@ def test_invariant_10_rlvr_truncation_never_rewards_bloat_and_concise_pass_domin
     rews.append([0.0, 0.0, 0.0, 0.0])
 
     z_by_g = extract_completion_confounders(comps)
-    cleaned, raw_beta, _, _, tier_gap = debias_group_rewards(rews, z_by_g, ridge_alpha=1.0, outcome_dominant=True)
-    assert tier_gap == pytest.approx(1.0)
+    raw_beta, _, _ = fit_chamberlain_confounder_weights(rews, z_by_g, ridge_alpha=1.0)
     assert raw_beta[0] < -0.1  # Confirmed negative empirical length correlation!
+    cleaned, eff_beta, _, eff_var, tier_gap = debias_group_rewards(
+        rews, z_by_g, ridge_alpha=1.0, outcome_dominant=True
+    )
+    assert tier_gap == pytest.approx(1.0)
+    assert eff_beta[0] == pytest.approx(0.0)  # Clamped effective beta accurately reported in diagnostics!
+    assert eff_var >= 0.0
     # Regression guard: bloated_pass MUST NOT beat concise_pass when beta_log_len < 0!
     for g in range(20):
         assert cleaned[g][0] >= cleaned[g][1] - 1e-12
@@ -509,16 +515,18 @@ def test_invariant_10_rlvr_truncation_never_rewards_bloat_and_concise_pass_domin
     assert concise_only[21] == cleaned[21]
     assert concise_only[20][0] > concise_only[20][1] > concise_only[20][2] > concise_only[20][3]
 
-    # Config validation: combined teacher + concise weight > 0.20 must be refused
+    # Config validation: combined teacher + concise weight > 0.20 and silent no-op advantage_method + JS refused
     with pytest.raises(ValueError, match="exceeds 0.20"):
         OfflineGRPOConfig(output_dir="/tmp/t", teacher_tiebreak_weight=0.15, concise_pass_weight=0.10)
     with pytest.raises(ValueError, match="concise_pass_weight"):
         OfflineGRPOConfig(output_dir="/tmp/t", concise_pass_weight=0.25)
+    with pytest.raises(ValueError, match="advantage_method"):
+        OfflineGRPOConfig(output_dir="/tmp/t", james_stein_baseline=True, advantage_method="z_norm")
 
 
 def test_invariant_11_empty_groups_and_holdout_guard_edge_cases(tmp_path):
-    """Property I11: empty completion groups never crash confounder stacking, and HoldoutGuard / e-BH reject invalid
-    alpha, NaN, and negative e-values cleanly."""
+    """Property I11: empty completion groups never crash confounder stacking, HoldoutGuard / e-BH enforce strict
+    invariants, audit_contamination strips v6/v7 code wrappers, and extract_boxed preserves decimals."""
     # Empty completion groups inside non-empty batch must not raise np.vstack([]) ValueError
     z_empty = extract_completion_confounders([[], []])
     assert len(z_empty) == 2
@@ -539,7 +547,8 @@ def test_invariant_11_empty_groups_and_holdout_guard_edge_cases(tmp_path):
     assert advs_empty == [[], []]
     assert diag_empty.n_completions == 0
 
-    # HoldoutGuard and e_bh_discoveries must reject invalid alpha, NaN, Inf, and negative e-values fail-fast
+    # HoldoutGuard and e_bh_discoveries must reject invalid alpha, NaN, Inf, negative e-values, and ledger tampering
+    assert e_bh_discoveries({}, alpha=0.05)["n_discoveries"] == 0
     with pytest.raises(ValueError, match="alpha"):
         HoldoutGuard(tmp_path / "bad.jsonl", max_sealed_queries=4, alpha=0.0)
     with pytest.raises(ValueError, match="alpha"):
@@ -550,6 +559,25 @@ def test_invariant_11_empty_groups_and_holdout_guard_edge_cases(tmp_path):
         e_bh_discoveries({"math": -1.0, "code": 5.0}, alpha=0.05)
     with pytest.raises(ValueError, match="finite and >= 0"):
         e_bh_discoveries({"math": float("inf")}, alpha=0.05)
+
+    ledger = tmp_path / "guard.jsonl"
+    g1 = HoldoutGuard(ledger, max_sealed_queries=2, alpha=0.05)
+    with pytest.raises(ValueError, match="binary 0/1"):
+        g1.record_sealed_comparison(candidate_name="a", baseline_name="b", benchmark_outcomes={"m": ([0, 2], [0, 1])})
+    g1.record_sealed_comparison(candidate_name="a", baseline_name="b", benchmark_outcomes={"m": ([1, 0], [0, 0])})
+    g_tamper = HoldoutGuard(ledger, max_sealed_queries=10, alpha=0.05)
+    with pytest.raises(RuntimeError, match="ledger mismatch"):
+        g_tamper.record_sealed_comparison(
+            candidate_name="c", baseline_name="b", benchmark_outcomes={"m": ([1, 1], [0, 0])}
+        )
+
+    # audit_contamination strips v6/v7 Python wrappers cleanly and extract_boxed keeps decimal answers
+    v6_code = (
+        "Write a clean, self-contained Python solution for the following task. "
+        "Put your complete Python code inside a single ```python ... ``` code block.\n\ndef foo(x): return x + 1"
+    )
+    assert normalize_for_audit(v6_code) == "def foo(x): return x + 1"
+    assert extract_boxed("Therefore the final answer is 3.14159.") == "3.14159"
 
 
 if __name__ == "__main__":

@@ -172,6 +172,23 @@ def debias_group_rewards(
     # On discrete/tiered verifiable RLVR, truncation & overthinking make failing rollouts longer (beta < 0).
     # Subtracting negative beta would add +|beta| * z and perversely reward verbosity/repetition; clamp to >= 0.
     effective_beta = np.maximum(beta, 0.0) if (outcome_dominant and tier_gap is not None) else beta
+    if np.array_equal(effective_beta, beta):
+        effective_var_removed = var_removed
+    elif not np.any(effective_beta != 0.0):
+        effective_var_removed = 0.0
+    else:
+        r_var_tot = 0.0
+        resid_var_tot = 0.0
+        for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
+            if len(rewards) < 2:
+                continue
+            r_t = np.asarray(rewards, dtype=np.float64)
+            r_t = r_t - float(np.mean(r_t))
+            z_t = z_mat - np.mean(z_mat, axis=0, keepdims=True)
+            res = r_t - (z_t @ effective_beta)
+            r_var_tot += float(np.dot(r_t, r_t))
+            resid_var_tot += float(np.dot(res, res))
+        effective_var_removed = max(0.0, 1.0 - resid_var_tot / r_var_tot) if r_var_tot > 1e-12 else 0.0
 
     cleaned: list[list[float]] = []
     for rewards, z_mat in zip(rewards_by_group, z_by_group, strict=True):
@@ -186,7 +203,7 @@ def debias_group_rewards(
             # (passing) rollout can never fall below a lower-tier (failing) rollout.
             delta = bound * np.tanh(delta / bound)
         cleaned.append((r_arr + delta).tolist())
-    return cleaned, beta, within_dof, var_removed, tier_gap
+    return cleaned, effective_beta, within_dof, effective_var_removed, tier_gap
 
 
 def apply_concise_pass_preference(

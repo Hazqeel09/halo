@@ -25,7 +25,7 @@ def e_bh_discoveries(e_values: Mapping[str, float], *, alpha: float = 0.05) -> d
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
     if not e_values:
-        return {"alpha": alpha, "n_tests": 0, "discoveries": [], "thresholds": {}}
+        return {"alpha": alpha, "n_tests": 0, "n_discoveries": 0, "discoveries": [], "thresholds": {}}
     validated: list[tuple[str, float]] = []
     for k, v in e_values.items():
         fv = float(v)
@@ -89,6 +89,15 @@ class HoldoutGuard:
         Raises ``RuntimeError`` if the sealed query budget has already been exhausted (prevents silent p-hacking).
         """
         prior = self._read_entries()
+        if prior:
+            prev_max = int(prior[0].get("max_sealed_queries", self.max_sealed_queries))
+            prev_alpha = float(prior[0].get("query_alpha", self.alpha / prev_max)) * prev_max
+            if prev_max != self.max_sealed_queries or abs(prev_alpha - self.alpha) > 1e-9:
+                raise RuntimeError(
+                    f"HoldoutGuard ledger mismatch at {self.ledger_path}: existing ledger was created with "
+                    f"max_sealed_queries={prev_max}, alpha={prev_alpha:.6g}, refusing new settings "
+                    f"max_sealed_queries={self.max_sealed_queries}, alpha={self.alpha:.6g}."
+                )
         if len(prior) >= self.max_sealed_queries:
             raise RuntimeError(
                 f"HoldoutGuard budget exhausted ({len(prior)}/{self.max_sealed_queries} sealed queries used at "
@@ -102,6 +111,8 @@ class HoldoutGuard:
         for bench, (out_a, out_b) in sorted(benchmark_outcomes.items()):
             a_list = [int(x) for x in out_a]
             b_list = [int(x) for x in out_b]
+            if any(v not in (0, 1) for v in a_list) or any(v not in (0, 1) for v in b_list):
+                raise ValueError(f"Benchmark {bench!r} outcomes must be binary 0/1 indicators.")
             bench_ids = [f"{bench}:{i}" for i in range(len(a_list))]
             cert = certify_paired(a_list, b_list, seed=seed, item_ids=bench_ids)
             per_bench[bench] = cert

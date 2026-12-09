@@ -252,14 +252,25 @@ class OfflineGRPOConfig(
         require_finite(owner, ge=0, token_balance_neg_ratio=self.token_balance_neg_ratio)
         require_finite(owner, ge=0, lt=1, fork_entropy_quantile=self.fork_entropy_quantile)
         require_finite(owner, ge=0, fork_entropy_boost=self.fork_entropy_boost)
+        if not (self.confounder_debias or self.teacher_tiebreak_weight > 0.0 or self.concise_pass_weight > 0.0):
+            reject_non_default_args(
+                "Offline GRPO with confounder_debias, teacher_tiebreak_weight, and concise_pass_weight off",
+                self,
+                "confounder_outcome_dominant",
+            )
         if not self.confounder_debias:
             reject_non_default_args(
                 "Offline GRPO with confounder_debias off",
                 self,
                 "confounder_ridge_alpha",
-                "confounder_outcome_dominant",
             )
-        if not self.james_stein_baseline:
+        if self.james_stein_baseline:
+            reject_non_default_args(
+                "Offline GRPO with james_stein_baseline on (replaces advantage_method with empirical-Bayes baselines)",
+                self,
+                "advantage_method",
+            )
+        else:
             reject_non_default_args(
                 "Offline GRPO with james_stein_baseline off",
                 self,

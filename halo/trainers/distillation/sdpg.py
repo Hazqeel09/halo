@@ -277,7 +277,7 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
                 ]
             )
             return div, None, None
-        wrong_fn = self._wrong_row_loss_fn()
+        wrong_fn = None if self.opd_positive_advantage_only else self._wrong_row_loss_fn()
         divs, h_stus, h_teas = [], [], []
         offset = 0
         for student, teacher in zip(term.logits, teacher_logits.split(rows), strict=True):
@@ -312,7 +312,7 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         one and without the adapters' dropout, as its eval-mode pass runs."""
         teacher = head.head_inputs(teacher_hidden.flatten(0, 1).index_select(0, positions), dropout=False)
         if entropies is not None and self.sdpg.sdpg_fork_shield_quantile > 0.0:
-            wrong_fn = self._wrong_row_loss_fn()
+            wrong_fn = None if self.opd_positive_advantage_only else self._wrong_row_loss_fn()
             if wrong_fn is not None and row_is_pos is not None:
                 div, wrong_div, h_stu, h_tea = projected_divergence_and_entropies(
                     self.sdpg_loss_fn,

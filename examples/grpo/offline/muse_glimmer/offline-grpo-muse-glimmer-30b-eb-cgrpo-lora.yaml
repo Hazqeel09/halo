@@ -2,6 +2,7 @@
 # Beta-Binomial Empirical Bayes baselines, token-mass conservation, negative EOS protection, 80/20 fork-token
 # entropy credit assignment, and zero-VRAM PEFT KL anchor. Fits on one GPU (RTX PRO 6000 96 GB / B200 / B300).
 # On SM120 (RTX PRO 6000), pass --attn_implementation=sdpa.
+# Build rollouts: python scripts/ft_meta/fork_tree_rollouts.py (superseded by pure on-policy v6 recipe)
 # Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/grpo/offline.py <this config>
 
 # --- Model ---

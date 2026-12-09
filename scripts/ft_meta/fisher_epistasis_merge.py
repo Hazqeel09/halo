@@ -167,6 +167,10 @@ def fisher_pareto_merge_lora(
         raise ValueError("adapter_dirs and weights must be non-empty sequences of equal length.")
     if not (0.0 <= fisher_floor <= 1.0):
         raise ValueError(f"fisher_floor must lie in [0, 1], got {fisher_floor}")
+    if any(not math.isfinite(float(w)) for w in weights):
+        raise ValueError(f"All merge weights must be finite, got {list(weights)}")
+    if target_rank is not None and int(target_rank) < 1:
+        raise ValueError(f"target_rank must be >= 1 when specified, got {target_rank}")
 
     paths = [Path(d) for d in adapter_dirs]
     configs = [json.loads((p / "adapter_config.json").read_text(encoding="utf-8")) for p in paths]
@@ -175,6 +179,10 @@ def fisher_pareto_merge_lora(
     if fisher_paths is not None:
         if len(fisher_paths) != len(paths):
             raise ValueError("fisher_paths length must match adapter_dirs length.")
+        has_any = any(fp is not None for fp in fisher_paths)
+        has_all = all(fp is not None for fp in fisher_paths)
+        if has_any and not has_all:
+            raise ValueError("fisher_paths must provide a Fisher file for every adapter or all None.")
         fishers = [load_file(str(fp)) if fp is not None else None for fp in fisher_paths]
     else:
         fishers = [None] * len(paths)
@@ -184,16 +192,22 @@ def fisher_pareto_merge_lora(
         if set(st.keys()) != ref_keys:
             raise ValueError(f"Adapter {idx} keys differ from adapter 0.")
 
+    def _adapter_scale(cfg: dict[str, Any], rank: int) -> float:
+        alpha = float(cfg["lora_alpha"])
+        if not (math.isfinite(alpha) and alpha > 0.0):
+            raise ValueError(f"lora_alpha must be finite and > 0, got {alpha}")
+        return alpha / (math.sqrt(float(rank)) if cfg.get("use_rslora") else float(rank))
+
     out_cfg = dict(configs[0])
-    out_r = int(target_rank or out_cfg["r"])
-    out_alpha = float(out_cfg["lora_alpha"])
-    out_scale = out_alpha / float(out_r)
+    out_r = int(target_rank) if target_rank is not None else int(out_cfg["r"])
+    out_scale = _adapter_scale(out_cfg, out_r)
     out_cfg["r"] = out_r
 
     # Group keys by module prefix (<prefix>.lora_A.weight, <prefix>.lora_B.weight)
     a_keys = sorted(k for k in ref_keys if k.endswith(".lora_A.weight"))
     merged: dict[str, torch.Tensor] = {}
     retained_energies: list[float] = []
+    n_fisher_weighted = 0
 
     for a_key in a_keys:
         b_key = a_key[: -len(".lora_A.weight")] + ".lora_B.weight"
@@ -203,8 +217,7 @@ def fisher_pareto_merge_lora(
         a_list = [st[a_key] for st in states]
         b_list = [st[b_key] for st in states]
         scales = [
-            float(w) * (float(cfg["lora_alpha"]) / float(cfg["r"])) / out_scale
-            for w, cfg in zip(weights, configs, strict=True)
+            float(w) * _adapter_scale(cfg, int(cfg["r"])) / out_scale for w, cfg in zip(weights, configs, strict=True)
         ]
 
         # Scale-invariant diagonal Fisher-Pareto row weighting on lora_B output channels when provided:
@@ -212,7 +225,12 @@ def fisher_pareto_merge_lora(
         # never let one expert dominate globally; zero-denom dead channels fall back cleanly to uniform 1.0.
         row_weights: list[torch.Tensor | None] | None = None
         if all(f is not None and b_key in f for f in fishers):
-            f_stack = [f[b_key].to(torch.float64).clamp(min=0.0) for f in fishers]  # type: ignore[index]
+            f_stack = []
+            for f in fishers:
+                ft = f[b_key].to(torch.float64)  # type: ignore[index]
+                if not torch.all(torch.isfinite(ft)):
+                    raise ValueError(f"Non-finite Fisher weight detected for {b_key}")
+                f_stack.append(ft.clamp(min=0.0))
             f_norm: list[torch.Tensor] = []
             for ft in f_stack:
                 fc = ft.mean(dim=-1) if ft.ndim == 2 else ft
@@ -229,15 +247,21 @@ def fisher_pareto_merge_lora(
                 else torch.zeros_like(fc)
                 for w, fc in zip(weights, f_norm, strict=True)
             ]
+            n_fisher_weighted += 1
 
         b_new, a_new, ret = _svd_compress_low_rank_sum(b_list, a_list, scales, out_r, row_weights=row_weights)
         merged[a_key] = a_new.contiguous()
         merged[b_key] = b_new.contiguous()
         retained_energies.append(ret)
 
-    # Copy any non-LoRA keys verbatim if present (e.g. modules_to_save)
+    # Linearly combine any non-LoRA keys (e.g. modules_to_save) using normalized float64 weights
+    w_tot = sum(float(w) for w in weights)
     for k in sorted(ref_keys - set(merged.keys())):
-        merged[k] = states[0][k].clone()
+        if abs(w_tot) > 1e-12 and states[0][k].is_floating_point():
+            acc = sum((float(w) / w_tot) * st[k].to(torch.float64) for w, st in zip(weights, states, strict=True))
+            merged[k] = acc.to(states[0][k].dtype).contiguous()
+        else:
+            merged[k] = states[0][k].clone()
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -250,5 +274,6 @@ def fisher_pareto_merge_lora(
         "target_rank": out_r,
         "mean_svd_energy_retained": float(np.mean(retained_energies)) if retained_energies else 1.0,
         "min_svd_energy_retained": float(np.min(retained_energies)) if retained_energies else 1.0,
-        "used_fisher_weighting": any(f is not None for f in fishers),
+        "used_fisher_weighting": n_fisher_weighted > 0,
+        "n_fisher_weighted_modules": n_fisher_weighted,
     }

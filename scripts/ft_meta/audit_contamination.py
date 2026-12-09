@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Top-lab four-layer contamination auditor (exact SHA-256, 13-word span, 5-gram containment, and numeric-skeleton
-overlap) checking training JSONL datasets against all 8 sealed evaluation splits, with optional scrubbing."""
+"""Three-layer contamination auditor (exact SHA-256, 13-word span, and 5-gram containment) checking training JSONL
+datasets against all 9 sealed evaluation splits, with optional scrubbing."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ _INSTRUCTION_PREFIXES = (
     "solve the following problem step by step. put only your final answer inside \\boxed{}.",
     "solve the following math problem step by step. put your final answer inside \\boxed{}.",
     "write a clean, self-contained python solution for the following task. put your final python code inside a single ```python ... ``` code block.",
+    "write a clean, self-contained python solution for the following task. put your complete python code inside a single ```python ... ``` code block.",
+    "complete the following python function cleanly and accurately. return the complete function implementation inside a single ```python ... ``` code block.",
 )
 
 

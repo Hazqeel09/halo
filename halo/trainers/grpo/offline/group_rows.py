@@ -343,15 +343,20 @@ def tokenize_offline_splits(
             gsize_col = tokenized["group_size"]
             pos_mass = 0.0
             neg_mass = 0.0
+            row_mean_loss = getattr(args, "loss_type", "dapo") == "grpo"
             for adv_val, c_ids, g_sz in zip(adv_col, comp_col, gsize_col, strict=True):
-                if abs(adv_val) <= 1e-12:
+                if abs(adv_val) <= 1e-12 or not c_ids:
                     continue
                 inv_g = 1.0 / max(1.0, float(g_sz))
                 if adv_val > 0.0:
-                    pos_mass += max(1.0, float(len(c_ids))) * inv_g * adv_val
+                    row_weight = 1.0 if row_mean_loss else float(len(c_ids))
+                    pos_mass += row_weight * inv_g * adv_val
                 else:
                     eff_len = sum(1 for tid in c_ids if tid not in stop_ids) if exclude_neg_stop else len(c_ids)
-                    neg_mass += (float(eff_len) if exclude_neg_stop else max(1.0, float(eff_len))) * inv_g * (-adv_val)
+                    if eff_len <= 0:
+                        continue
+                    row_weight = (float(eff_len) / float(len(c_ids))) if row_mean_loss else float(eff_len)
+                    neg_mass += row_weight * inv_g * (-adv_val)
             if neg_mass > token_balance_neg_ratio * pos_mass and neg_mass > 1e-12:
                 neg_scale = 0.0 if pos_mass <= 1e-12 else float((token_balance_neg_ratio * pos_mass) / neg_mass)
                 balanced_adv = [a * neg_scale if a < 0.0 else a for a in adv_col]
