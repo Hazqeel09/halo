@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import yaml
 from safetensors.torch import load_file, save_file
 
 import scripts.ft_meta.openrouter_frontier_compiler as ofc
@@ -2405,6 +2406,37 @@ def test_invariant_34_openrouter_reasoning_disabled_and_non_empty_cache_self_hea
         )
         is None
     )
+
+
+def test_invariant_35_unicode_line_separator_jsonl_safety_and_v9_cf_sdpo_yaml_contract(tmp_path):
+    """Property I35 (regression for str.splitlines() splitting JSONL on Unicode U+2028/U+2029/U+0085):
+    (a) ContaminationAuditor.audit_jsonl and from_sealed_cache parse ensure_ascii=False JSONL containing
+    Unicode line/paragraph separators losslessly without JSONDecodeError;
+    (b) v9 CF-Fork-SDPO YAML activates confidence_field with confidence_weight_opd=False so failed rollouts
+    (confidence=0.0) receive ZERO SFT cross-entropy while getting full forward_kl OPD redirection."""
+    cache_p = tmp_path / "sealed_u2028.jsonl"
+    aud0 = ContaminationAuditor([("TEST:u", "Sealed problem\u2028with line sep\u2029and para sep.")])
+    aud0.save_sealed_cache(cache_p)
+    aud1 = ContaminationAuditor.from_sealed_cache(cache_p)
+    assert len(aud1.sealed_meta) == 1
+
+    in_p = tmp_path / "train_u2028.jsonl"
+    out_p = tmp_path / "clean_u2028.jsonl"
+    rows = [
+        {"problem": "Compute 2 + 2\u2028line sep\u2029para sep\u0085nel.", "answer": "4"},
+        {"problem": "Sealed problem\u2028with line sep\u2029and para sep.", "answer": "0"},
+    ]
+    in_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    rep = aud1.audit_jsonl(in_p, gram5_threshold=0.30, scrub_output=out_p)
+    assert rep["train_rows_audited"] == 2 and rep["contaminated_rows"] == 1 and rep["clean_rows"] == 1
+
+    v9_yaml = Path("examples/distillation/muse_glimmer/self-distill-muse-glimmer-30b-v9-cf-fork-sdpo.yaml")
+    cfg = yaml.safe_load(v9_yaml.read_text(encoding="utf-8"))
+    assert cfg["confidence_field"] == "confidence"
+    assert cfg["confidence_weight_opd"] is False
+    assert cfg["sdpg_fork_wrong_loss"] == "forward_kl"
+    assert cfg["per_device_train_batch_size"] * cfg["gradient_accumulation_steps"] == 64
+    assert cfg["max_length"] >= 12288
 
 
 if __name__ == "__main__":

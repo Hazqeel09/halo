@@ -289,7 +289,8 @@ def run_two_probe_dapo_rollouts(
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Execute 2-probe DAPO dynamic sampling over a vLLM continuous-batching endpoint and write curated GRPO groups."""
-    rows = [json.loads(ln) for ln in prompts_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    with prompts_jsonl.open("r", encoding="utf-8") as fh:
+        rows = [json.loads(ln) for ln in fh if ln.strip()]
     if not rows:
         raise ValueError(f"Empty prompt file: {prompts_jsonl}")
 

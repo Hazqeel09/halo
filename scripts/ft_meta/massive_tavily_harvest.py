@@ -1063,14 +1063,15 @@ def run_massive_local_harvest(
 
     seen_urls: set[str] = set()
     if exclude_urls_jsonl is not None and exclude_urls_jsonl.exists():
-        for ln in exclude_urls_jsonl.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                try:
-                    u = str(json.loads(ln).get("url") or "").strip()
-                    if u:
-                        seen_urls.add(u)
-                except Exception:
-                    pass
+        with exclude_urls_jsonl.open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.strip():
+                    try:
+                        u = str(json.loads(ln).get("url") or "").strip()
+                        if u:
+                            seen_urls.add(u)
+                    except Exception:
+                        pass
     url_lock = threading.Lock()
     docs_path = output_dir / "massive_raw_docs.jsonl"
     items_path = output_dir / "massive_extracted_items.jsonl"

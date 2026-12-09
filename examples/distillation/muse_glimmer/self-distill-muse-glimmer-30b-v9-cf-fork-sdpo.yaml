@@ -1,8 +1,9 @@
 # v9.0 Utmost-ROI — Zero-Hindsight Counterfactual Rich-Feedback Fork-SDPO (CF-Fork-SDPO) on Muse-Glimmer-30B.
 # Feeds strictly atomic <=48-word verifier & White Circle PolicyError diagnostics (NEVER full gold CoT traces)
 # as privileged self-teacher context, shielded on top-20% decision forks, mode-covering forward KL on failed
-# rollouts (sdpg_fork_wrong_loss: forward_kl), and governed by our Ville-valid Post-Warmup Mid-Rank Conformal
-# Martingale (sdpg_martingale_alpha: 0.05). Fits 1x H200 (141 GB, HF Jobs / NVIDIA Brev) with chunked logits.
+# rollouts (sdpg_fork_wrong_loss: forward_kl with confidence=0.0 on fails so SFT never imitates wrong answers,
+# while confidence_weight_opd=false keeps full mode-covering forward_kl OPD!), governed by our Ville-valid
+# Post-Warmup Mid-Rank Conformal Martingale (sdpg_martingale_alpha: 0.05). Fits 1x B200 (180 GB) with chunked logits.
 # Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/distillation/self_distill.py <this config>
 
 # --- Model ---
@@ -13,6 +14,8 @@ use_liger_kernel: false
 # --- Dataset ---
 dataset: path/to/v9_cf_fork_sdpo_clean.jsonl
 conversation_field: messages
+confidence_field: confidence
+confidence_weight_opd: false
 test_size: 0.02
 
 # --- LoRA ---

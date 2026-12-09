@@ -168,17 +168,18 @@ def _load_hf_jsonl_repo_texts(ds_id: str, col: str, *, pattern: str) -> list[str
     texts: list[str] = []
     for fname in files:
         local = Path(hf_hub_download(ds_id, fname, repo_type="dataset"))
-        for line in local.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(rec, dict):
-                txt = _flatten_nested_text(rec.get(col))
-                if txt:
-                    texts.append(txt)
+        with local.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    txt = _flatten_nested_text(rec.get(col))
+                    if txt:
+                        texts.append(txt)
     return texts
 
 
@@ -276,15 +277,16 @@ class ContaminationAuditor:
         """Load a previously persisted sealed-split JSONL cache completely offline."""
         items: list[tuple[str, str]] = []
         counts: dict[str, int] = {}
-        for line in cache_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            sp = str(rec.get("split") or "cached")
-            txt = str(rec.get("text") or "")
-            if txt:
-                items.append((sp, txt))
-                counts[sp] = counts.get(sp, 0) + 1
+        with cache_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                sp = str(rec.get("split") or "cached")
+                txt = str(rec.get("text") or "")
+                if txt:
+                    items.append((sp, txt))
+                    counts[sp] = counts.get(sp, 0) + 1
         loaded = [f"{k} ({v})" for k, v in sorted(counts.items())]
         return cls(items, splits_loaded=loaded, splits_skipped=[])
 
@@ -437,7 +439,8 @@ class ContaminationAuditor:
         gram5_threshold: float = 0.35,
         scrub_output: Path | None = None,
     ) -> dict[str, Any]:
-        rows = [json.loads(ln) for ln in input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        with input_jsonl.open("r", encoding="utf-8") as fh:
+            rows = [json.loads(ln) for ln in fh if ln.strip()]
         exact_cnt = 0
         span13_cnt = 0
         gram5_cnt = 0

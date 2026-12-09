@@ -1204,7 +1204,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         clean_path = out_dir / "v8_broad_clean.jsonl"
         audit_rep = auditor.audit_jsonl(raw_path, gram5_threshold=0.30, scrub_output=clean_path)
-        clean_rows = [json.loads(ln) for ln in clean_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        with clean_path.open("r", encoding="utf-8") as fh:
+            clean_rows = [json.loads(ln) for ln in fh if ln.strip()]
         shortlist = auditor.shortlist_semantic_paraphrases(
             [extract_row_text(r) for r in clean_rows], cosine_threshold=0.42, top_k=200
         )
