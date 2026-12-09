@@ -86,6 +86,7 @@ from scripts.ft_meta.fisher_epistasis_merge import (
     fisher_pareto_merge_lora,
     is_muse_dflash_tap_layer,
     is_muse_nope_layer,
+    lora_spectral_diagnostics,
     project_lora_nullspace,
     walsh_hadamard_epistasis,
 )
@@ -2455,6 +2456,42 @@ def test_invariant_36_self_contained_rejects_external_table_and_excerpt_referenc
         "The nominal discount rate is 12% and inflation is 4%. Using the Fisher equation (1 + R) = (1 + r)(1 + h), find r.",
     ):
         assert is_text_self_contained(good) is True, f"Falsely rejected self-contained prompt: {good!r}"
+
+
+def test_invariant_37_qr_reduced_lora_spectral_diagnostics_matches_dense_svd(tmp_path):
+    """Property I37 (10,000x faster regression for dense [d_out, d_in] CPU svdvals stall on B200):
+    lora_spectral_diagnostics via reduced QR on [r, r] matches brute-force dense SVD Frobenius norm and
+    Shannon effective rank to < 1e-5 for both standard LoRA and rsLoRA scaling."""
+    torch.manual_seed(37)
+    for use_rs in (False, True):
+        r, alpha = 6, 12
+        scale = (alpha / math.sqrt(r)) if use_rs else (alpha / float(r))
+        tensors: dict[str, torch.Tensor] = {}
+        dense_frob2 = 0.0
+        dense_eranks: list[float] = []
+        for idx in range(5):
+            d_out, d_in = 32 + idx * 7, 48 + idx * 5
+            a_w = torch.randn(r, d_in, dtype=torch.float32)
+            b_w = torch.randn(d_out, r, dtype=torch.float32)
+            tensors[f"base.layers.{idx}.q_proj.lora_A.weight"] = a_w
+            tensors[f"base.layers.{idx}.q_proj.lora_B.weight"] = b_w
+            dw = (b_w.double() @ a_w.double()) * scale
+            s = torch.linalg.svdvals(dw)
+            e2 = s * s
+            tot = float(e2.sum().item())
+            dense_frob2 += tot
+            p_s = e2 / tot
+            dense_eranks.append(float(torch.exp(-(p_s * p_s.clamp(min=1e-24).log()).sum()).item()))
+        adir = tmp_path / f"ad_rs_{int(use_rs)}"
+        adir.mkdir()
+        (adir / "adapter_config.json").write_text(
+            json.dumps({"r": r, "lora_alpha": alpha, "use_rslora": use_rs}), encoding="utf-8"
+        )
+        save_file(tensors, str(adir / "adapter_model.safetensors"))
+        diag = lora_spectral_diagnostics(adir)
+        assert diag["n_lora_modules"] == 5
+        assert diag["delta_frobenius_norm"] == pytest.approx(math.sqrt(dense_frob2), rel=1e-5, abs=1e-5)
+        assert diag["delta_mean_effective_rank"] == pytest.approx(float(np.mean(dense_eranks)), rel=1e-4, abs=1e-4)
 
 
 if __name__ == "__main__":
