@@ -66,6 +66,7 @@ from scripts.ft_meta.build_v8_broad_corpus import (
     generate_formal_logic_sat_tasks,
     generate_full_ifeval_21_tasks,
     generate_full_ifeval_25_tasks,
+    generate_ifeval_longform_stress_tasks,
     is_text_self_contained,
     split_disjoint_train_dev_val,
     verify_split_isolation,
@@ -3134,6 +3135,75 @@ def test_invariant_48_arah_edit_conflict_diagnosis_and_project_out_nullspace_ort
     assert rep["projected_protected_leak_norm"] < 1e-12
     assert rep["projected_status"] == "composed_clean"
     assert rep["projected_weight_gaps_verified"] >= 2
+
+
+def test_invariant_49_longform_bidirectional_ifeval_generator_contract_and_verifier_parity():
+    """Property I49 (v14 IFEval-541 dip root-cause regression): generate_ifeval_longform_stress_tasks covers
+    high-threshold 'at least' (>=240 words, >=14 sentences, >=22 letters, >=4 highlights) AND bidirectional
+    'less than' (<=140 words) calibration, emits only SUPPORTED_IFEVAL_IDS, uses effort='medium', and matches
+    verify_ifeval_instruction strictly."""
+    topics = [f"Technical Topic {i}" for i in range(30)]
+    rows = generate_ifeval_longform_stress_tasks(36, topics=topics, seed=1449)
+    assert len(rows) == 36
+    max_min_words = 0
+    saw_less_than = False
+    max_min_sents = 0
+    max_min_letters = 0
+    max_min_highlights = 0
+    for r in rows:
+        assert r["effort"] == "medium"
+        assert r["verifier"] == "ifeval_official"
+        spec = json.loads(r["answer"])
+        ids, kws = spec["instruction_id_list"], spec["kwargs"]
+        assert len(ids) == len(kws) >= 2
+        for iid, kw in zip(ids, kws, strict=True):
+            assert iid in SUPPORTED_IFEVAL_IDS
+            if iid == "length_constraints:number_words":
+                if kw.get("relation") == "at least":
+                    max_min_words = max(max_min_words, int(kw["num_words"]))
+                elif kw.get("relation") == "less than":
+                    saw_less_than = True
+                    assert int(kw["num_words"]) <= 150
+            if iid == "length_constraints:number_sentences":
+                max_min_sents = max(max_min_sents, int(kw["num_sentences"]))
+            if iid == "keywords:letter_frequency":
+                max_min_letters = max(max_min_letters, int(kw["let_frequency"]))
+            if iid == "detectable_format:number_highlighted_sections":
+                max_min_highlights = max(max_min_highlights, int(kw["num_highlights"]))
+    assert max_min_words >= 300
+    assert saw_less_than is True
+    assert max_min_sents >= 15
+    assert max_min_letters >= 22
+    assert max_min_highlights >= 4
+
+    # Verify strict checker parity: short reply FAILS variant-0 (>=300 words) while long reply PASSES!
+    v0 = rows[0]
+    short_reply = "<<Technical Overview>> This short reply has far too few words."
+    assert verify_v8_completion(v0, "", short_reply)[0] == 0.0
+    spec0 = json.loads(v0["answer"])
+    min_w0 = int(spec0["kwargs"][0]["num_words"])
+    forb0 = set(spec0["kwargs"][2]["forbidden_words"])
+    filler_word = next(w for w in ("engineering", "component", "protocol", "system") if w not in forb0)
+    long_reply = "<<Technical Overview>> " + " ".join([filler_word] * (min_w0 + 25)) + "."
+    assert verify_v8_completion(v0, "", long_reply)[0] == 1.0
+
+
+def test_invariant_50_v14_deadzone_yaml_config_and_verified_teacher_routing_contract():
+    """Property I50 (v14 production YAML + V-MOPD contract): offline-grpo-muse-glimmer-30b-v14-deadzone.yaml
+    validates strictly through OfflineGRPOConfig with concise_think_only=True, concise_deadzone_chars=400.0,
+    std-free LOO-PRESS EB-Dr.GRPO, and /tmp/ output_dir (outside repo tree per AGENTS.md)."""
+    v14_yaml = Path("examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v14-deadzone.yaml")
+    assert v14_yaml.exists()
+    raw = yaml.safe_load(v14_yaml.read_text(encoding="utf-8"))
+    cfg_fields = {k: v for k, v in raw.items() if k in OfflineGRPOConfig.__dataclass_fields__}
+    cfg = OfflineGRPOConfig(**cfg_fields)
+    assert cfg.concise_think_only is True
+    assert cfg.concise_deadzone_chars == 400.0
+    assert cfg.confounder_debias is True and cfg.confounder_auto_ridge is True
+    assert cfg.james_stein_baseline is True and cfg.james_stein_std_free is True
+    assert cfg.concise_pass_weight == 0.12 and cfg.effort_quantile_k0 == 0.12
+    assert cfg.kl_beta >= 0.04
+    assert str(cfg.output_dir).startswith("/tmp/")
 
 
 if __name__ == "__main__":

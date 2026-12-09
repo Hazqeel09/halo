@@ -811,6 +811,255 @@ def generate_full_ifeval_25_tasks(
 generate_full_ifeval_21_tasks = generate_full_ifeval_25_tasks
 
 
+def generate_ifeval_longform_stress_tasks(
+    n_items: int,
+    *,
+    topics: list[str] | None = None,
+    seed: int = 202614,
+    domain: str = "ifeval_longform_v14",
+    source: str = "synthetic_ifeval_longform_v14",
+) -> list[dict[str, Any]]:
+    """Generate long-form and bidirectional length-calibrated multi-constraint IFEval tasks covering high-threshold
+    'at least' word/sentence/letter/keyword/highlight/paragraph constraints alongside tight upper-bound calibration."""
+    rng = random.Random(seed)
+    topic_pool = list(topics) if topics else list(_DEFAULT_TOPICS)
+    closers = (
+        "All technical specifications verified.",
+        "End of comprehensive analysis.",
+        "Further evaluation remains ongoing.",
+        "This concludes the engineering brief.",
+    )
+    keywords_pool = (
+        "resilience",
+        "calibration",
+        "stability",
+        "efficiency",
+        "throughput",
+        "architecture",
+        "reliability",
+        "optimization",
+        "mechanism",
+        "benchmark",
+        "integration",
+        "diagnostics",
+    )
+    forb_pool = ("very", "simply", "actually", "basically", "obviously", "trivial", "merely", "just")
+    letters_pool = ("r", "s", "t", "n", "l", "c", "m", "p")
+    rows: list[dict[str, Any]] = []
+    for i in range(n_items):
+        topic = topic_pool[i % len(topic_pool)]
+        variant = i % 12
+        if variant == 0:
+            min_w = rng.choice([300, 350, 400, 450, 500, 550])
+            forb = [forb_pool[i % len(forb_pool)], forb_pool[(i + 3) % len(forb_pool)]]
+            ids = ["length_constraints:number_words", "detectable_format:title", "keywords:forbidden_words"]
+            kws = [{"num_words": min_w, "relation": "at least"}, {}, {"forbidden_words": forb}]
+            prompt = (
+                f"Write a detailed, thorough technical essay on {topic}. "
+                f"Include a title wrapped in <<double angle brackets>>, write at least {min_w} words, "
+                f"and never use the forbidden words '{forb[0]}' or '{forb[1]}'."
+            )
+        elif variant == 1:
+            min_s = rng.choice([16, 18, 20, 24, 28])
+            min_h = rng.choice([4, 5, 6, 7])
+            ids = ["length_constraints:number_sentences", "detectable_format:number_highlighted_sections"]
+            kws = [{"num_sentences": min_s, "relation": "at least"}, {"num_highlights": min_h}]
+            prompt = (
+                f"Provide an in-depth explanation of {topic}. Your response must contain at least {min_s} complete "
+                f"sentences and highlight at least {min_h} distinct technical concepts using *single asterisks* "
+                f"or **double asterisks**."
+            )
+        elif variant == 2:
+            min_w = rng.choice([280, 320, 380, 440])
+            ch = letters_pool[i % len(letters_pool)]
+            min_ch = rng.choice([22, 28, 34, 40])
+            ids = ["length_constraints:number_words", "keywords:letter_frequency", "punctuation:no_comma"]
+            kws = [
+                {"num_words": min_w, "relation": "at least"},
+                {"letter": ch, "let_frequency": min_ch, "let_relation": "at least"},
+                {},
+            ]
+            prompt = (
+                f"Write an extended analysis of {topic} using clear declarative prose. "
+                f"Follow every rule strictly: write at least {min_w} words, include the letter '{ch}' "
+                f"at least {min_ch} times, and do not use any commas anywhere in your reply."
+            )
+        elif variant == 3:
+            kw = keywords_pool[i % len(keywords_pool)]
+            freq = rng.choice([4, 5, 6, 7])
+            min_w = rng.choice([280, 340, 420, 480])
+            ids = ["keywords:frequency", "length_constraints:number_words", "detectable_content:postscript"]
+            kws = [
+                {"keyword": kw, "frequency": freq, "relation": "at least"},
+                {"num_words": min_w, "relation": "at least"},
+                {"postscript_marker": "P.S."},
+            ]
+            prompt = (
+                f"Write a comprehensive design report on {topic}. Write at least {min_w} words, "
+                f"use the exact word '{kw}' at least {freq} times, and finish with a postscript starting with 'P.S.'."
+            )
+        elif variant == 4:
+            n_sec = rng.choice([3, 4, 5])
+            min_s = rng.choice([15, 18, 22, 25])
+            min_h = rng.choice([5, 6, 7, 8])
+            ids = [
+                "detectable_format:multiple_sections",
+                "length_constraints:number_sentences",
+                "detectable_format:number_highlighted_sections",
+            ]
+            kws = [
+                {"section_spliter": "SECTION", "num_sections": n_sec},
+                {"num_sentences": min_s, "relation": "at least"},
+                {"num_highlights": min_h},
+            ]
+            prompt = (
+                f"Produce a multi-part technical guide to {topic}. Organize it into at least {n_sec} sections "
+                f"labeled 'SECTION 1' through 'SECTION {n_sec}', include at least {min_s} sentences overall, "
+                f"and highlight at least {min_h} key terms with *asterisks*."
+            )
+        elif variant == 5:
+            n_par = rng.choice([3, 4, 5])
+            min_w = rng.choice([300, 360, 420, 500])
+            closer = closers[i % len(closers)]
+            ids = [
+                "length_constraints:number_paragraphs",
+                "length_constraints:number_words",
+                "startend:end_checker",
+            ]
+            kws = [
+                {"num_paragraphs": n_par},
+                {"num_words": min_w, "relation": "at least"},
+                {"end_phrase": closer},
+            ]
+            prompt = (
+                f"Discuss {topic} in EXACTLY {n_par} well-developed paragraphs separated by '***' on its own line. "
+                f"Write at least {min_w} words total, and end your response with the exact sentence: {closer}"
+            )
+        elif variant == 6:
+            n_bul = rng.choice([5, 6, 7, 8])
+            min_w = rng.choice([260, 320, 380])
+            kw1 = keywords_pool[i % len(keywords_pool)]
+            kw2 = keywords_pool[(i + 5) % len(keywords_pool)]
+            ids = [
+                "detectable_format:number_bullet_lists",
+                "length_constraints:number_words",
+                "keywords:existence",
+            ]
+            kws = [
+                {"num_bullets": n_bul},
+                {"num_words": min_w, "relation": "at least"},
+                {"keywords": [kw1, kw2]},
+            ]
+            prompt = (
+                f"Provide a thorough breakdown of {topic} using EXACTLY {n_bul} detailed markdown bullet points "
+                f"(each line starting with '- ' or '* '). Write at least {min_w} words total and include both "
+                f"'{kw1}' and '{kw2}'."
+            )
+        elif variant == 7:
+            ch = letters_pool[(i + 2) % len(letters_pool)]
+            min_ch = rng.choice([25, 32, 40])
+            n_ph = rng.choice([4, 5, 6])
+            min_s = rng.choice([14, 18, 22])
+            ids = [
+                "keywords:letter_frequency",
+                "detectable_content:number_placeholders",
+                "length_constraints:number_sentences",
+            ]
+            kws = [
+                {"letter": ch, "let_frequency": min_ch, "let_relation": "at least"},
+                {"num_placeholders": n_ph},
+                {"num_sentences": min_s, "relation": "at least"},
+            ]
+            prompt = (
+                f"Draft an operational runbook template for {topic}. Write at least {min_s} sentences, "
+                f"include at least {n_ph} bracketed placeholders such as [owner] and [threshold], "
+                f"and ensure the letter '{ch}' appears at least {min_ch} times."
+            )
+        elif variant == 8:
+            min_cap = rng.choice([12, 16, 20, 24])
+            min_w = rng.choice([240, 300, 360])
+            ids = [
+                "change_case:capital_word_frequency",
+                "length_constraints:number_words",
+                "detectable_format:title",
+            ]
+            kws = [
+                {"capital_frequency": min_cap, "capital_relation": "at least"},
+                {"num_words": min_w, "relation": "at least"},
+                {},
+            ]
+            prompt = (
+                f"Write a technical advisory bulletin about {topic}. Include a title inside <<double angle brackets>>, "
+                f"write at least {min_w} words, and use at least {min_cap} ALL-CAPITAL emphasis words."
+            )
+        elif variant == 9:
+            n_par = rng.choice([3, 4])
+            nth = rng.choice([2, n_par])
+            lead = keywords_pool[i % len(keywords_pool)].capitalize()
+            min_w = rng.choice([260, 330, 400])
+            ids = ["length_constraints:nth_paragraph_first_word", "length_constraints:number_words"]
+            kws = [
+                {"num_paragraphs": n_par, "nth_paragraph": nth, "first_word": lead},
+                {"num_words": min_w, "relation": "at least"},
+            ]
+            prompt = (
+                f"Write EXACTLY {n_par} paragraphs separated by blank lines analyzing {topic}. "
+                f"Paragraph {nth} must start with the exact word '{lead}', and the entire response must contain "
+                f"at least {min_w} words."
+            )
+        elif variant == 10:
+            min_w = rng.choice([300, 360, 420])
+            kw = keywords_pool[(i + 1) % len(keywords_pool)]
+            freq = rng.choice([3, 4, 5])
+            ids = ["combination:two_responses", "length_constraints:number_words", "keywords:frequency"]
+            kws = [
+                {},
+                {"num_words": min_w, "relation": "at least"},
+                {"keyword": kw, "frequency": freq, "relation": "at least"},
+            ]
+            prompt = (
+                f"Present TWO distinct engineering perspectives on {topic}, separated by '******' on its own line. "
+                f"Across both responses combined, write at least {min_w} words and use the word '{kw}' "
+                f"at least {freq} times."
+            )
+        else:
+            max_w = rng.choice([85, 100, 120, 140])
+            min_s = rng.choice([5, 6, 7])
+            forb = [forb_pool[i % len(forb_pool)]]
+            ids = [
+                "length_constraints:number_words",
+                "length_constraints:number_sentences",
+                "keywords:forbidden_words",
+            ]
+            kws = [
+                {"num_words": max_w, "relation": "less than"},
+                {"num_sentences": min_s, "relation": "at least"},
+                {"forbidden_words": forb},
+            ]
+            prompt = (
+                f"Summarize {topic} in strictly fewer than {max_w} words while using at least {min_s} distinct "
+                f"sentences. Do not use the word '{forb[0]}'."
+            )
+
+        unknown = [iid for iid in ids if iid not in SUPPORTED_IFEVAL_IDS]
+        if unknown:
+            raise AssertionError(f"Generated unsupported IFEval instruction IDs: {unknown}")
+        rows.append(
+            {
+                "id": f"ifeval_lf_{seed}_{i}",
+                "domain": domain,
+                "split_group": f"ifeval_lf_topic:{i % len(topic_pool)}",
+                "effort": "medium",
+                "verifier": "ifeval_official",
+                "problem": prompt,
+                "answer": json.dumps({"instruction_id_list": ids, "kwargs": kws}, sort_keys=True),
+                "source": source,
+                "published_date": "2026-12-10",
+            }
+        )
+    return rows
+
+
 def verify_ifeval_with_diagnostic(content: str, spec_json: str) -> tuple[float, str]:
     """Verify official Google IFEval constraints + zero boxed/ATEM leak, returning violated IDs for Fork-SDPO."""
     if not content or not content.strip():
