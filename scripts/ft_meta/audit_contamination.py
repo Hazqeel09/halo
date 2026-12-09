@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import re
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +202,7 @@ class ContaminationAuditor:
         self.code_sig_index: dict[str, int] = {}
         self.splits_loaded: list[str] = list(splits_loaded or [])
         self.splits_skipped: list[dict[str, str]] = list(splits_skipped or [])
+        self._sealed_embed_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
         for split_name, raw_text in sealed_texts:
             norm = normalize_for_audit(raw_text)
@@ -288,26 +290,25 @@ class ContaminationAuditor:
 
     @staticmethod
     def _hashed_embed(texts: list[str], *, dim: int = 2048) -> np.ndarray:
-        """Deterministic blake2b-hashed word-unigram/bigram + char-4gram L2-normalized embedding matrix ``[N, dim]``."""
+        """Deterministic CRC32-hashed word-unigram/bigram + char-4gram L2-normalized embedding matrix ``[N, dim]``."""
         mat = np.zeros((len(texts), dim), dtype=np.float32)
+        crc32 = zlib.crc32
         for row_i, raw in enumerate(texts):
             norm = normalize_for_audit(raw)
             toks = re.findall(r"[a-z0-9]+", norm)
+            compact = norm[:400]
             feats: list[str] = list(toks)
-            feats.extend(f"bi:{toks[j]}_{toks[j + 1]}" for j in range(len(toks) - 1))
-            compact = norm[:600]
-            feats.extend(f"c4:{compact[j : j + 4]}" for j in range(max(0, len(compact) - 3)))
+            feats.extend(f"b:{toks[j]}_{toks[j + 1]}" for j in range(len(toks) - 1))
+            feats.extend(f"c:{compact[j : j + 4]}" for j in range(0, max(0, len(compact) - 3), 2))
             if not feats:
                 continue
+            row = mat[row_i]
             for feat in feats:
-                digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=4).digest()
-                val = int.from_bytes(digest, "little")
-                bucket = val % dim
-                sign = 1.0 if (val & 1) == 0 else -1.0
-                mat[row_i, bucket] += sign
-            nrm = float(np.linalg.norm(mat[row_i]))
+                val = crc32(feat.encode("utf-8"))
+                row[val % dim] += 1.0 if (val & 1) == 0 else -1.0
+            nrm = float(np.linalg.norm(row))
             if nrm > 1e-12:
-                mat[row_i] /= nrm
+                row /= nrm
         return mat
 
     def shortlist_semantic_paraphrases(
@@ -319,18 +320,21 @@ class ContaminationAuditor:
         dim: int = 2048,
         use_cuda: bool = True,
     ) -> list[dict[str, Any]]:
-        """Layer-4.5 fast GPU/CPU semantic paraphrase shortlister feeding borderline pairs to Layer-5 LLM audit."""
+        """Layer-4.5 fast cached GPU/CPU semantic paraphrase shortlister feeding borderline pairs to Layer-5 audit."""
         if not train_texts or not self.sealed_norm_texts:
             return []
-        q_mat = self._hashed_embed(train_texts, dim=dim)
-        s_mat = self._hashed_embed(self.sealed_norm_texts, dim=dim)
-        # Apply sublinear IDF-like column scaling based on sealed corpus document frequency.
-        df = np.count_nonzero(s_mat, axis=0).astype(np.float32)
-        idf = np.log((1.0 + len(self.sealed_norm_texts)) / (1.0 + df)) + 1.0
-        q_mat = q_mat * idf
-        s_mat = s_mat * idf
+        cached = self._sealed_embed_cache.get(dim)
+        if cached is None:
+            s_raw = self._hashed_embed(self.sealed_norm_texts, dim=dim)
+            df = np.count_nonzero(s_raw, axis=0).astype(np.float32)
+            idf = np.log((1.0 + len(self.sealed_norm_texts)) / (1.0 + df)) + 1.0
+            s_mat = s_raw * idf
+            s_mat /= np.maximum(np.linalg.norm(s_mat, axis=1, keepdims=True), 1e-12)
+            self._sealed_embed_cache[dim] = (s_mat, idf)
+        else:
+            s_mat, idf = cached
+        q_mat = self._hashed_embed(train_texts, dim=dim) * idf
         q_mat /= np.maximum(np.linalg.norm(q_mat, axis=1, keepdims=True), 1e-12)
-        s_mat /= np.maximum(np.linalg.norm(s_mat, axis=1, keepdims=True), 1e-12)
 
         if use_cuda and torch is not None and torch.cuda.is_available():
             qt = torch.from_numpy(q_mat).to("cuda")
