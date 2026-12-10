@@ -4292,5 +4292,66 @@ def test_invariant_72_token_balance_extreme_alpha_and_grader_harness_hash_purity
     assert h1 == h2 and len(h1) == 64 and all(c in "0123456789abcdef" for c in h1)
 
 
+def test_invariant_73_v15_1_asymmetric_upper_tail_loopbreaker_protects_low_medium_hard_and_deep_thinking():
+    """Property I73 (v15.1 Asymmetric Upper-Tail Loop-Breaker invariants):
+    (1) Protected efforts ('low,medium') receive EXACT 0.0 shaping regardless of thinking length (100 vs 40,000 chars).
+    (2) Hard 1/6 groups (pass_rate < 0.33) receive EXACT 0.0 shaping even on xhigh.
+    (3) On xhigh (>=2/6 pass, deadzone_chars=1200 -> 12,000 chars ~3,000t free), productive deep thinking <=12,000 chars
+        receives EXACT equal advantage, whereas a pathological 36,000-char (~9,000t) circular loop receives strictly lower
+        advantage while still strictly dominating every failing completion (outcome dominance)."""
+
+    def _msg(think_len: int) -> list[dict[str, str]]:
+        return [{"role": "assistant", "reasoning_content": "t" * think_len, "content": "\\boxed{42}"}]
+
+    comps = [
+        [_msg(100), _msg(40000), _msg(200), _msg(5000), _msg(100), _msg(200)],  # g0: low (protected)
+        [_msg(100), _msg(40000), _msg(200), _msg(5000), _msg(100), _msg(200)],  # g1: medium (protected)
+        [_msg(4000), _msg(36000), _msg(5000), _msg(6000), _msg(7000), _msg(8000)],  # g2: xhigh 1/6 (hard gate)
+        [_msg(4000), _msg(10000), _msg(36000), _msg(8000), _msg(20000), _msg(36000)],  # g3: xhigh 3/6 (loop contrast)
+    ]
+    rews = [
+        [1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    ]
+    effs = ["low", "medium", "xhigh", "xhigh"]
+    advs, _ = score_offline_groups(
+        comps,
+        rews,
+        advantage_method="grpo",
+        best_completion_emphasis=0.0,
+        confounder_debias=False,
+        confounder_ridge_alpha=1.0,
+        confounder_outcome_dominant=True,
+        james_stein_baseline=True,
+        james_stein_prior_strength=0.5,
+        james_stein_std_free=True,
+        concise_pass_weight=0.08,
+        concise_think_only=True,
+        concise_deadzone_chars=1200.0,
+        concise_zero_penalty_efforts="low,medium",
+        concise_min_pass_rate=0.33,
+        effort_quantile_k0=0.14,
+        effort_quantile_tau=2.5,
+        effort_quantile_rho=0.65,
+        effort_quantile_c_max=0.12,
+        efforts_by_group=effs,
+    )
+    # (1) low & medium: exact identical advantages for 100-char vs 40,000-char passes and all fails!
+    for g_idx in (0, 1):
+        assert advs[g_idx][0] == pytest.approx(advs[g_idx][1], abs=1e-12)
+        assert advs[g_idx][0] == pytest.approx(advs[g_idx][2], abs=1e-12)
+        assert advs[g_idx][3] == pytest.approx(advs[g_idx][4], abs=1e-12)
+    # (2) xhigh 1/6 hard group: fails receive exact identical advantages regardless of 5k vs 36k length!
+    assert advs[2][1] == pytest.approx(advs[2][2], abs=1e-12)
+    assert advs[2][0] > advs[2][1]
+    # (3) xhigh 3/6 loop-contrast group: 4k & 10k passes (both <= 12k deadzone!) are IDENTICAL, while 36k loop is
+    #     strictly lower than both AND still strictly higher than every failing rollout!
+    assert advs[3][0] == pytest.approx(advs[3][1], abs=1e-12)
+    assert advs[3][1] > advs[3][2] + 1e-3
+    assert advs[3][2] > max(advs[3][3:]) + 1e-3
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

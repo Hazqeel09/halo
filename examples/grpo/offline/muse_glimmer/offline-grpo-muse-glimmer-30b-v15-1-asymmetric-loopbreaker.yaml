@@ -1,0 +1,89 @@
+# v15.1 Asymmetric Upper-Tail Loop-Breaker + Defensive Code RLVR on meta-models/Muse-Glimmer-30B.
+# Continues cleanly from v15_trackA_luspo_r64 (100% 34-split-clean, ZERO v14 weights) to combine v15's full-depth
+# Both-Closed intelligence with ThinkPrune/LASER/MiniMax-M4 upper-tail overthinking loop elimination:
+#   - concise_zero_penalty_efforts: "low,medium" -> EXACT 0.0 length penalty on IFEval, Code, and MMLU-Pro!
+#   - concise_min_pass_rate: 0.33 -> Lazy difficulty gate: EXACT 0.0 penalty on 1/6 hard breakthroughs!
+#   - concise_think_only: true + concise_deadzone_chars: 1200.0 -> ~1,500t FREE on high, ~3,000t FREE on xhigh!
+#   - effort_quantile_rho: 0.65 + effort_quantile_tau: 2.5 -> prunes ONLY pathological >Q_65 circular loops!
+#   - loss_type: dapo (LUSPO arXiv:2602.05261) + drop_degenerate_groups: true + kl_beta: 0.04 (PBA anchor).
+
+# --- Model (merged v15_trackA_luspo_r64 overridden dynamically at runtime; composed back onto base at r=64) ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+
+# --- Dataset (overridden dynamically at runtime) ---
+dataset:
+- v15_1_loopbreaker_dapo_clean.jsonl
+reasoning_effort_field: reasoning_effort
+test_size: 0.02
+
+# --- Asymmetric Upper-Tail Loop-Breaker LUSPO-DAPO + Std-Free EB + PBA Anchor ---
+loss_type: dapo
+policy_gradient_formulation: reinforce
+drop_degenerate_groups: true
+min_log_prob: -3.0
+kl_beta: 0.04
+confounder_debias: false
+concise_pass_weight: 0.08
+concise_think_only: true
+concise_deadzone_chars: 1200.0
+concise_zero_penalty_efforts: "low,medium"
+concise_min_pass_rate: 0.33
+effort_quantile_k0: 0.14
+effort_quantile_tau: 2.5
+effort_quantile_rho: 0.65
+effort_quantile_turn_weight: 0.5
+effort_quantile_c_max: 0.12
+james_stein_baseline: true
+james_stein_prior_strength: 0.5
+james_stein_std_free: true
+token_balance_neg_ratio: 1.0
+negative_exclude_eos: true
+fork_entropy_quantile: 0.80
+fork_entropy_boost: 1.5
+use_chunked_grpo_logprobs: true
+adam_beta1: 0.9
+adam_epsilon: 1.0e-08
+
+# --- LoRA (r=32 trust-region delta -> exact SVD composed with v15_trackA_luspo_r64 onto base at r=64) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training (1.0 Trust-Region Epoch, 32-Row Effective Batch, 8K ThinkPrune Completion Budget) ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 6.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 5
+num_train_epochs: 1.0
+max_grad_norm: 1.0
+max_prompt_length: 3072
+max_completion_length: 8192
+
+# --- Output & Logging ---
+output_dir: /tmp/v15-1-loopbreaker-muse-glimmer-30b
+eval_strategy: "no"
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42
+data_seed: 42
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- Chat Template ---
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
