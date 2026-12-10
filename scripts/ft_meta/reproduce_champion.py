@@ -54,12 +54,25 @@ def build_reproduction_plan(
     stage_datasets: list[str | Path],
     stage_configs: list[Path],
     target_rank: int = 64,
+    topology: str = "sequential",
+    adapter_weights: list[float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Construct the exact ordered, zero-placeholder reproduction stages from stock Muse-Glimmer-30B base."""
+    """Construct the exact ordered, zero-placeholder reproduction stages from stock Muse-Glimmer-30B base.
+
+    ``topology='sequential'`` chains each stage through an intermediate merged model; ``topology='parallel'`` trains
+    every track clean-slate directly on ``BASE_MODEL_ID`` (zero intermediate 56 GB disk merges) and composes them in
+    one final float64 SVD step onto base.
+    """
     if len(stage_datasets) != len(stage_configs) or not stage_datasets:
         raise ValueError("stage_datasets and stage_configs must be non-empty lists of equal length.")
     if target_rank < 1:
         raise ValueError(f"target_rank must be >= 1, got {target_rank}")
+    if topology not in ("sequential", "parallel"):
+        raise ValueError(f"topology must be 'sequential' or 'parallel', got {topology!r}")
+    weights = [1.0] * len(stage_datasets) if adapter_weights is None else [float(w) for w in adapter_weights]
+    if len(weights) != len(stage_datasets) or any(w <= 0.0 for w in weights):
+        raise ValueError(f"adapter_weights must have length {len(stage_datasets)} with positive values, got {weights}")
+
     steps: list[dict[str, Any]] = []
     prev_model = BASE_MODEL_ID
     prior_adapters: list[str] = []
@@ -71,25 +84,31 @@ def build_reproduction_plan(
             if is_distill
             else repo / "scripts/training/grpo/offline.py"
         )
+        stage_base = BASE_MODEL_ID if topology == "parallel" else prev_model
+        merged_out = None if topology == "parallel" else str(work_dir / f"merged_after_stage_{idx}")
         steps.append(
             {
                 "stage": idx,
                 "kind": "self_distill" if is_distill else "offline_grpo",
+                "topology": topology,
                 "train_script": str(train_script),
                 "config": str(cfg_path),
                 "dataset": str(ds_path),
-                "model_name_or_path": prev_model,
+                "model_name_or_path": stage_base,
                 "output_dir": str(stage_out),
-                "merged_output_dir": str(work_dir / f"merged_after_stage_{idx}"),
+                "merged_output_dir": merged_out,
             }
         )
         prior_adapters.append(str(stage_out))
-        prev_model = str(work_dir / f"merged_after_stage_{idx}")
+        if merged_out is not None:
+            prev_model = merged_out
     steps.append(
         {
             "stage": len(stage_datasets) + 1,
             "kind": "svd_compose_on_base",
+            "topology": topology,
             "adapters": prior_adapters,
+            "weights": weights,
             "target_rank": int(target_rank),
             "output_dir": str(work_dir / f"champion_composed_on_base_r{int(target_rank)}"),
         }
@@ -126,6 +145,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stage_datasets", nargs="+", required=True, help="Ordered verified JSONL datasets per stage.")
     p.add_argument("--stage_configs", nargs="+", required=True, help="Ordered Halo YAML configs per stage.")
     p.add_argument("--target_rank", type=int, default=64, help="Final SVD composed stock-PEFT LoRA rank on base.")
+    p.add_argument(
+        "--topology",
+        choices=("sequential", "parallel"),
+        default="sequential",
+        help="'sequential' chains stages via merged checkpoints; 'parallel' trains every track directly on base.",
+    )
+    p.add_argument(
+        "--adapter_weights",
+        nargs="+",
+        type=float,
+        default=None,
+        help="Optional per-stage merge weights for final SVD composition (defaults to 1.0 per stage).",
+    )
     p.add_argument("--dry_run", action="store_true", help="Print & emit verified execution plan without running GPUs.")
     return p
 
@@ -142,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
         stage_datasets=[_resolve_dataset_ref(p) for p in args.stage_datasets],
         stage_configs=[Path(p).resolve() for p in args.stage_configs],
         target_rank=args.target_rank,
+        topology=args.topology,
+        adapter_weights=args.adapter_weights,
     )
     manifest = {"provenance": prov, "plan": plan}
     (work_dir / "reproduction_plan.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -167,13 +201,13 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run([sys.executable, step["train_script"], str(mat_cfg)], cwd=str(repo), env=env, check=True)
         ckpt = _resolve_latest_ckpt(Path(step["output_dir"]))
         resolved_adapters.append(ckpt)
-        if idx + 1 < len(train_steps):
+        if idx + 1 < len(train_steps) and step.get("merged_output_dir"):
             _merge_adapter_into_model(step["model_name_or_path"], ckpt, Path(step["merged_output_dir"]))
 
     compose_step = plan[-1]
     cinfo = fisher_pareto_merge_lora(
         resolved_adapters,
-        [1.0] * len(resolved_adapters),
+        list(compose_step.get("weights") or [1.0] * len(resolved_adapters)),
         Path(compose_step["output_dir"]),
         target_rank=int(compose_step["target_rank"]),
     )

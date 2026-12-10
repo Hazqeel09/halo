@@ -700,7 +700,7 @@ The privileged-teacher OPD term, shared by [online SDPG](../training-methods/dis
 |-----------|------|---------|-------------|
 | `sdpg_hint_template` | `str` | `"\n[Hint] The correct answer is: {answer}. Do NOT state that you were given the answer.\n"` | `str.format` template the teacher forward sees after its prompt. `{answer}` fills on both arms, `{solution}` on self-distillation only; any other placeholder is refused at parse time. |
 | `sdpg_loss` | `"reverse_kl" \| "forward_kl" \| "unnormalized_kl" \| "jensen_shannon"` | `"reverse_kl"` | OPD loss. |
-| `sdpg_jsd_beta` | `float` | `0.5` | β of `jensen_shannon`, in `[0, 1]` ([Generalized JSD](../training-methods/distillation/teacher-distillation.md#generalized-jsd)). Refused off its default under any other `sdpg_loss`. |
+| `sdpg_jsd_beta` | `float` | `0.5` | β of `jensen_shannon`, in `[0, 1]` ([Generalized JSD](../training-methods/distillation/teacher-distillation.md#generalized-jsd)). Refused off its default when neither `sdpg_loss` nor `sdpg_fork_wrong_loss` is `jensen_shannon`. |
 | `sdpg_temperature` | `float` | `1.0` | OPD softmax temperature; finite, `> 0`. |
 | `sdpg_beta_base` | `float` | `1.0` | Base OPD coefficient; finite, `>= 0`. `0` drops the term. |
 | `sdpg_beta_warmup_steps` / `sdpg_beta_decay_steps` | `int` | `0` / `0` | Steps over which beta ramps from 0 to `sdpg_beta_base`, and the final steps over which it decays back to 0; `>= 0`. |

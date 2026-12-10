@@ -301,34 +301,35 @@ def main(argv: list[str] | None = None) -> int:
     fykos_cnt = 0
     crawled_path = Path(args.crawled_jsonl)
     if crawled_path.exists():
-        for ln in crawled_path.read_text(encoding="utf-8").splitlines():
-            if fykos_cnt >= args.n_fykos_phys:
-                break
-            if not ln.strip():
-                continue
-            rec = json.loads(ln)
-            dom = str(rec.get("domain") or "")
-            if "physics" not in dom:
-                continue
-            prob = strip_markdown_noise(str(rec.get("problem") or ""))
-            sol = strip_markdown_noise(str(rec.get("solution") or ""))
-            ans = str(rec.get("answer") or "").strip()
-            if len(sol) < 140 or len(sol) > 4200 or not ans:
-                continue
-            up = (
-                "Solve the following physics problem step by step. Put ONLY your final numerical answer inside "
-                "\\boxed{}.\n\n" + prob
-            )
-            final_msg = f"Following the derivation above, the final answer is $\\boxed{{{ans}}}$."
-            if _try_add(
-                user_prompt=up,
-                content=final_msg,
-                reasoning_content=sol,
-                reasoning_effort="medium",
-                domain="firecrawl_fykos_physics",
-                source=str(rec.get("source_url") or "fykos-firecrawl"),
-            ):
-                fykos_cnt += 1
+        with crawled_path.open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if fykos_cnt >= args.n_fykos_phys:
+                    break
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                dom = str(rec.get("domain") or "")
+                if "physics" not in dom:
+                    continue
+                prob = strip_markdown_noise(str(rec.get("problem") or ""))
+                sol = strip_markdown_noise(str(rec.get("solution") or ""))
+                ans = str(rec.get("answer") or "").strip()
+                if len(sol) < 140 or len(sol) > 4200 or not ans:
+                    continue
+                up = (
+                    "Solve the following physics problem step by step. Put ONLY your final numerical answer inside "
+                    "\\boxed{}.\n\n" + prob
+                )
+                final_msg = f"Following the derivation above, the final answer is $\\boxed{{{ans}}}$."
+                if _try_add(
+                    user_prompt=up,
+                    content=final_msg,
+                    reasoning_content=sol,
+                    reasoning_effort="medium",
+                    domain="firecrawl_fykos_physics",
+                    source=str(rec.get("source_url") or "fykos-firecrawl"),
+                ):
+                    fykos_cnt += 1
     print(f"[v4-rft] Firecrawl FYKOS Physics Brawl collected: {fykos_cnt}", flush=True)
 
     # 4. Execution-Verified Python Code (nvidia/OpenCodeReasoning CC-BY-4.0 + MBPP sanitized train/val)

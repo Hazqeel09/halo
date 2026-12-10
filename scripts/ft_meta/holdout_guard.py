@@ -66,7 +66,8 @@ class HoldoutGuard:
     def _read_entries(self) -> list[dict[str, Any]]:
         if not self.ledger_path.exists():
             return []
-        return [json.loads(ln) for ln in self.ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        with self.ledger_path.open("r", encoding="utf-8") as fh:
+            return [json.loads(ln) for ln in fh if ln.strip()]
 
     @property
     def entries(self) -> list[dict[str, Any]]:

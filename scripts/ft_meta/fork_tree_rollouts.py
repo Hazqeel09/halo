@@ -290,16 +290,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # 4. Crawled Tavily+Firecrawl frontier items (Rosalind bio / Physics Brawl / Olympiad)
     if args.crawled_jsonl and Path(args.crawled_jsonl).exists():
-        for ln in Path(args.crawled_jsonl).read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            rec = json.loads(ln)
-            _add_math_prompt(
-                str(rec.get("problem") or ""),
-                str(rec.get("answer") or ""),
-                f"crawled_{rec.get('domain', 'stem')}",
-                verifier=str(rec.get("verifier") or "math_symbolic"),
-            )
+        with Path(args.crawled_jsonl).open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                _add_math_prompt(
+                    str(rec.get("problem") or ""),
+                    str(rec.get("answer") or ""),
+                    f"crawled_{rec.get('domain', 'stem')}",
+                    verifier=str(rec.get("verifier") or "math_symbolic"),
+                )
 
     # 5. MBPP sanitized train + validation (strictly disjoint from MBPP test & HumanEval!)
     code_cnt = 0

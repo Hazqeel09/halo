@@ -77,8 +77,8 @@ class SDPGArguments(ValidatedConfig):
     sdpg_jsd_beta: float = field(
         default=0.5,
         metadata={
-            "help": "Generalized-JSD β in [0, 1] for sdpg_loss: jensen_shannon. 0 = forward KL, 1 = reverse KL, "
-            "0.5 = symmetric JSD. Refused off its default under any other sdpg_loss."
+            "help": "Generalized-JSD β in [0, 1] for sdpg_loss or sdpg_fork_wrong_loss: jensen_shannon. 0 = forward "
+            "KL, 1 = reverse KL, 0.5 = symmetric JSD. Refused off its default when neither loss is jensen_shannon."
         },
     )
     sdpg_temperature: float = field(
@@ -158,7 +158,7 @@ class SDPGArguments(ValidatedConfig):
         # Divides both distributions' logits: zero NaNs the OPD loss without a raise, a negative one inverts them.
         require_finite(type(self).__name__, gt=0, sdpg_temperature=self.sdpg_temperature)
         require_finite(type(self).__name__, ge=0, le=1, sdpg_jsd_beta=self.sdpg_jsd_beta)
-        if self.sdpg_loss != "jensen_shannon":
+        if self.sdpg_loss != "jensen_shannon" and self.sdpg_fork_wrong_loss != "jensen_shannon":
             reject_non_default_args(f"The OPD term under sdpg_loss={self.sdpg_loss}", self, "sdpg_jsd_beta")
         # A NaN coefficient NaNs every loss; a negative one trains the student away from the teacher.
         require_finite(type(self).__name__, ge=0, sdpg_beta_base=self.sdpg_beta_base)

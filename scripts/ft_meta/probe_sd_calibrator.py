@@ -14,13 +14,85 @@ import numpy as np
 
 from scripts.ft_meta.build_v8_broad_corpus import compute_calibration_metrics
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", flags=re.DOTALL | re.IGNORECASE)
+_MUSE_SELF_CHANNEL_RE = re.compile(
+    r"(?:<\|start\|>assistant)?\s*to=self<\|message\|>.*?(?:<\|eom\|>|<\|eot\|>|$)",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_MUSE_CTRL_TAG_RE = re.compile(r"(?:<\|start\|>assistant\s*)?to=user<\|message\|>|<\|[^|]+\|>", flags=re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```.*?```", flags=re.DOTALL)
-_BOXED_RE = re.compile(r"\\boxed\{[^{}]*\}")
 _ANSWER_LEAK_RE = re.compile(
     r"\b(?:the\s+(?:correct|gold|final)\s+answer\s+is|gold\s+solution[:\s]|answer\s*[:=]\s*[^\s,;]+)",
     flags=re.IGNORECASE,
 )
+
+
+def _strip_boxed_balanced(text: str, repl: str = "[REDACTED]") -> str:
+    """Replace balanced or truncated ``\\boxed{...}`` / ``\\fbox{...}`` spans regardless of nested brace depth."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        matched = None
+        for cmd in ("\\boxed{", "\\fbox{"):
+            if text.startswith(cmd, i):
+                matched = cmd
+                break
+        if matched is None:
+            out.append(text[i])
+            i += 1
+            continue
+        depth = 1
+        j = i + len(matched)
+        while j < n and depth > 0:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+            j += 1
+        out.append(repl)
+        i = j
+    return "".join(out)
+
+
+def sanitize_zero_hindsight_diagnostic(
+    diagnostic: str,
+    *,
+    forbidden_answer: str | None = None,
+    max_words: int = 48,
+) -> str:
+    """Strip CoT channels (``<think>``, Muse ``to=self``), code fences, nested ``\\boxed{...}``, answer-leak phrases,
+    and exact or 1-character ``forbidden_answer`` tokens so Fork-SDPO receives strictly zero-hindsight diagnostics."""
+    cleaned = _THINK_BLOCK_RE.sub(" ", str(diagnostic or ""))
+    cleaned = _MUSE_SELF_CHANNEL_RE.sub(" ", cleaned)
+    cleaned = _MUSE_CTRL_TAG_RE.sub(" ", cleaned)
+    cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
+    cleaned = _strip_boxed_balanced(cleaned, "[REDACTED]")
+    cleaned = _ANSWER_LEAK_RE.sub("[REDACTED]", cleaned)
+    if forbidden_answer is not None:
+        ans = str(forbidden_answer).strip()
+        if len(ans) >= 2:
+            cleaned = re.sub(re.escape(ans), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+        elif len(ans) == 1:
+            if ans.isalpha():
+                cleaned = re.sub(
+                    rf"\b(?:option|choice|answer|letter)\s*\(?{re.escape(ans)}\)?\b",
+                    "[REDACTED]",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                )
+                cleaned = re.sub(rf"\b{re.escape(ans.upper())}\b", "[REDACTED]", cleaned)
+            else:
+                cleaned = re.sub(
+                    rf"(?<![0-9A-Za-z_]){re.escape(ans)}(?![0-9A-Za-z_])",
+                    "[REDACTED]",
+                    cleaned,
+                )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words]).rstrip(".,;:") + "."
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -221,21 +293,10 @@ def format_cf_sdpo_teacher_prompt(
 ) -> str:
     """Build a zero-hindsight-leakage Counterfactual Fork-SDPO self-teacher prompt carrying ONLY an atomic diagnostic.
 
-    Strips ``<think>...</think>``, fenced code blocks, ``\\boxed{...}``, explicit gold-answer phrases, and optional
-    exact ``forbidden_answer`` strings so the teacher learns error recovery rather than hindsight copying.
+    Strips ``<think>...</think>``, Muse ``to=self`` channels, fenced code blocks, nested ``\\boxed{...}``, explicit
+    gold-answer phrases, and optional ``forbidden_answer`` tokens (including 1-char MCQ/digit answers).
     """
-    cleaned = _THINK_BLOCK_RE.sub(" ", str(diagnostic or ""))
-    cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
-    cleaned = _BOXED_RE.sub("[REDACTED]", cleaned)
-    cleaned = _ANSWER_LEAK_RE.sub("[REDACTED]", cleaned)
-    if forbidden_answer:
-        ans = str(forbidden_answer).strip()
-        if len(ans) >= 2:
-            cleaned = re.sub(re.escape(ans), "[REDACTED]", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    words = cleaned.split()
-    if len(words) > max_words:
-        cleaned = " ".join(words[:max_words]).rstrip(".,;:") + "."
+    cleaned = sanitize_zero_hindsight_diagnostic(diagnostic, forbidden_answer=forbidden_answer, max_words=max_words)
     if not cleaned:
         cleaned = "TaskError: previous attempt failed programmatic verification; check boundary cases and derivation."
     return (

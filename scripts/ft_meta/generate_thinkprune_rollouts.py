@@ -103,7 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    items = [json.loads(ln) for ln in Path(args.prompts_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    with Path(args.prompts_jsonl).open("r", encoding="utf-8") as fh:
+        items = [json.loads(ln) for ln in fh if ln.strip()]
 
     tok = AutoTokenizer.from_pretrained(args.model_name_or_path, revision=args.model_revision)
     if args.chat_template and Path(args.chat_template).exists():

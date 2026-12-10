@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Four-and-a-half-layer contamination firewall (exact SHA-256, 13-word span, 5-gram containment, anti-paraphrase
-numeric/code-signature skeleton, plus GPU/CPU hashed-TFIDF semantic shortlister) auditing against 24 sealed splits."""
+numeric/code-signature skeleton, plus GPU/CPU hashed-TFIDF semantic shortlister) auditing against 34 sealed splits."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import re
+import unicodedata
 import zlib
 from pathlib import Path
 from typing import Any
@@ -40,10 +41,20 @@ CORE_SEALED_SPLITS: tuple[tuple[str, str | None, str, str], ...] = (
 )
 
 EXTENDED_SEALED_SPLITS: tuple[tuple[str, str | None, str, str], ...] = (
+    ("MathArena/aime_2026", None, "train", "problem"),
+    ("MathArena/hmmt_feb_2026", None, "train", "problem"),
+    ("MathArena/hmmt_feb_2025", None, "train", "problem"),
+    ("MathArena/brumo_2025", None, "train", "problem"),
+    ("bigcode/bigcodebench", None, "v0.1.4", "instruct_prompt"),
+    ("bigcode/bigcodebench", None, "v0.1.4", "code_prompt"),
+    ("TIGER-Lab/TheoremQA", None, "test", "Question"),
+    ("evalplus/humanevalplus", None, "test", "prompt"),
+    ("evalplus/mbppplus", None, "test", "prompt"),
+    ("derek-thomas/ScienceQA", None, "test", "question"),
     ("Hothan/OlympiadBench", "OE_TO_maths_en_COMP", "train", "question"),
     ("Hothan/OlympiadBench", "OE_TO_physics_en_COMP", "train", "question"),
     ("m-a-p/SuperGPQA", None, "train", "question"),
-    ("livecodebench/code_generation_lite", "release_v5", "test", "question_content"),
+    ("livecodebench/code_generation_lite", "release_v6", "test", "question_content"),
     ("gorilla-llm/Berkeley-Function-Calling-Leaderboard", None, "train", "question"),
     ("basicv8vc/SimpleQA", None, "test", "problem"),
     ("MMMU/MMMU", "Math", "validation", "question"),
@@ -67,15 +78,18 @@ _INSTRUCTION_PREFIXES = (
     "complete the following python function cleanly and accurately. return the complete function implementation inside a single ```python ... ``` code block.",
 )
 
-_NUM_LITERAL_RE = re.compile(r"(?<![a-zA-Z_])(?:\d+\.\d+|\d+/\d+|\d+(?:\^\d+)?)(?![a-zA-Z_])")
+_NUM_LITERAL_RE = re.compile(
+    r"(?<![a-zA-Z_])(?:\d+(?:\.\d+)?[eE][+-]?\d+|\d+\.\d+|\d+/\d+|\d+(?:\^\d+)?)(?![a-zA-Z_])"
+)
 _DEF_SIG_RE = re.compile(r"\bdef\s+([a-zA-Z_][a-zA-Z0-9_]{3,})\s*\(([^)]{0,120})\)")
 _GENERIC_FUNC_NAMES = frozenset({"main", "solve", "test", "helper", "compute", "calculate", "process", "solution"})
 _TRIVIAL_NUMS = frozenset({"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})
 
 
 def normalize_for_audit(text: str) -> str:
-    """Strip common instruction wrappers, LaTeX formatting noise, and collapse whitespace."""
-    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    """Normalize NFKC Unicode homoglyphs, strip common instruction wrappers & LaTeX noise, and collapse whitespace."""
+    raw = unicodedata.normalize("NFKC", text or "").replace("\u2212", "-")
+    low = re.sub(r"\s+", " ", raw.strip().lower())
     for pref in _INSTRUCTION_PREFIXES:
         if low.startswith(pref):
             low = low[len(pref) :].strip()

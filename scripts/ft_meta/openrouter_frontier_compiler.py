@@ -27,6 +27,7 @@ from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cu
 from scripts.ft_meta.build_v8_broad_corpus import is_text_self_contained  # noqa: E402
 from scripts.ft_meta.eval_glimmer_suite import run_python_script  # noqa: E402
 from scripts.ft_meta.mill_verifier_gate import run_minimill_gate  # noqa: E402
+from scripts.ft_meta.probe_sd_calibrator import sanitize_zero_hindsight_diagnostic  # noqa: E402
 
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_COMPILER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
@@ -191,15 +192,14 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
         return None
 
 
-def sanitize_atomic_sdpo_hint(raw_hint: str, *, max_words: int = MAX_SDPO_HINT_WORDS) -> str:
-    """Strip any chain-of-thought or multi-paragraph prose so Fork-SDPO receives strictly atomic error hints."""
-    cleaned = _THINK_STRIP_RE.sub("", raw_hint or "")
-    cleaned = re.sub(r"```.*?```", " ", cleaned, flags=re.DOTALL)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    words = cleaned.split()
-    if len(words) > max_words:
-        cleaned = " ".join(words[:max_words]).rstrip(".,;:") + "."
-    return cleaned
+def sanitize_atomic_sdpo_hint(
+    raw_hint: str,
+    *,
+    max_words: int = MAX_SDPO_HINT_WORDS,
+    forbidden_answer: str | None = None,
+) -> str:
+    """Strip CoT channels, code fences, nested ``\\boxed{...}``, and answer leaks so Fork-SDPO gets atomic hints."""
+    return sanitize_zero_hindsight_diagnostic(raw_hint, forbidden_answer=forbidden_answer, max_words=max_words)
 
 
 def chat_complete_cached(
@@ -626,6 +626,7 @@ def mine_atomic_sdpo_hint(
     ledger: OpenRouterBudgetLedger,
     model: str = DEFAULT_COMPILER_MODEL,
     cache_dir: Path | None = None,
+    forbidden_answer: str | None = None,
 ) -> str:
     """Produce a terse <=48-word atomic failure diagnostic for Muse-Glimmer's own Fork-SDPO self-teacher (zero CoT)."""
     messages = [
@@ -655,7 +656,7 @@ def mine_atomic_sdpo_hint(
         temperature=0.0,
         reasoning_enabled=False,
     )
-    return sanitize_atomic_sdpo_hint(raw, max_words=MAX_SDPO_HINT_WORDS)
+    return sanitize_atomic_sdpo_hint(raw, max_words=MAX_SDPO_HINT_WORDS, forbidden_answer=forbidden_answer)
 
 
 def layer5_semantic_paraphrase_audit(

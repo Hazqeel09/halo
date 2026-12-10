@@ -222,6 +222,10 @@ def compute_paired_serving_receipts(
     lat_ratio = (cand_lat / max(base_lat, 1e-9)) if (base_lat is not None and cand_lat is not None) else None
     base_tps = (float(tot_tok_a) / max(base_lat, 1e-9)) if base_lat is not None else None
     cand_tps = (float(tot_tok_b) / max(cand_lat, 1e-9)) if cand_lat is not None else None
+    tok_a_arr = np.asarray(tokens_a, dtype=np.float64)
+    tok_b_arr = np.asarray(tokens_b, dtype=np.float64)
+    mean_tok_a = float(np.mean(tok_a_arr))
+    mean_tok_b = float(np.mean(tok_b_arr))
     return {
         "n_items": n,
         "base_solved": tot_sol_a,
@@ -229,6 +233,14 @@ def compute_paired_serving_receipts(
         "base_tokens_per_solve": round(tok_per_solve_a, 2),
         "cand_tokens_per_solve": round(tok_per_solve_b, 2),
         "tokens_per_solve_reduction_pct": round(100.0 * (1.0 - tok_per_solve_b / max(tok_per_solve_a, 1e-9)), 2),
+        "base_tok_p50": round(float(np.percentile(tok_a_arr, 50)), 2),
+        "base_tok_p90": round(float(np.percentile(tok_a_arr, 90)), 2),
+        "base_tok_p99": round(float(np.percentile(tok_a_arr, 99)), 2),
+        "cand_tok_p50": round(float(np.percentile(tok_b_arr, 50)), 2),
+        "cand_tok_p90": round(float(np.percentile(tok_b_arr, 90)), 2),
+        "cand_tok_p99": round(float(np.percentile(tok_b_arr, 99)), 2),
+        "straggler_ratio_base": round(float(np.max(tok_a_arr)) / max(mean_tok_a, 1e-9), 3),
+        "straggler_ratio_cand": round(float(np.max(tok_b_arr)) / max(mean_tok_b, 1e-9), 3),
         "order_debiased_mean_latency_sec": round(mean_lat_all, 4),
         "abba_drift_cancelled": abba_exact,
         "base_order_debiased_latency_sec": round(base_lat, 4) if base_lat is not None else None,

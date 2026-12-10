@@ -17,6 +17,7 @@ import yaml
 from safetensors.torch import load_file, save_file
 
 import scripts.ft_meta.openrouter_frontier_compiler as ofc
+from halo.configs.distillation import SDPGArguments
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.trainers.distillation.divergences import fork_shield_weights
 from halo.trainers.distillation.martingale_governor import ConformalMartingaleGovernor
@@ -43,6 +44,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_token_objective,
     pg_token_weights,
 )
+from halo.trainers.grpo.offline.offline_rules import reject_presharded_pooled_advantages
 from scripts.ft_meta.arah_campaign_controller import (
     audit_right_censoring_and_simpson,
     audit_shift_and_goodhart_guard,
@@ -95,6 +97,7 @@ from scripts.ft_meta.eval_glimmer_suite import (
     certify_paired,
     decompose_strict_vs_flexible,
     extract_boxed,
+    extract_mcq_letter,
     math_equal,
     normalize_benchmark_names,
     verify_ifeval_instruction,
@@ -133,9 +136,10 @@ from scripts.ft_meta.openrouter_frontier_compiler import (
 from scripts.ft_meta.probe_sd_calibrator import (
     fit_probe_sd_ridge_press,
     format_cf_sdpo_teacher_prompt,
+    sanitize_zero_hindsight_diagnostic,
     weighted_conformal_abstention_threshold,
 )
-from scripts.ft_meta.reproduce_champion import _resolve_dataset_ref, build_reproduction_plan
+from scripts.ft_meta.reproduce_champion import BASE_MODEL_ID, _resolve_dataset_ref, build_reproduction_plan
 from scripts.ft_meta.vllm_dapo_rollouts import (
     MUSE_EFFORT_BUDGETS,
     MuseLayerResidualResetHook,
@@ -1494,7 +1498,7 @@ def test_invariant_21_24split_cache_layer45_gpu_cpu_parity_threadsafe_ledger_and
     target doc index or accepts bogus citations on abstentions."""
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    assert len(SEALED_SPLITS) == 24
+    assert len(SEALED_SPLITS) == 34
     sealed = [
         ("MATH-500:test", "Compute the sum of all prime divisors of 2026 modulo 97."),
         ("GPQA:test", "Calculate the zero-point vibrational energy of a diatomic harmonic oscillator."),
@@ -3631,6 +3635,260 @@ def test_invariant_58_arah_eval_contracts_machine_checked_invariance():
     ]
     verdict = check_contract(_score_fn, contract, inputs)
     assert verdict.passed is True, f"Contract failed with counterexample: {verdict.counterexample}"
+
+
+def test_invariant_59_presharded_effort_quantile_guard_and_sdpg_wrong_loss_jsd_beta():
+    """Property I59 (CE-11 & CE-12 root-cause fixes):
+    (1) reject_presharded_pooled_advantages MUST reject presharded DDP datasets when effort_quantile_k0 > 0, while
+        passing when all split-level options are off or presharded=False.
+    (2) SDPGArguments MUST accept non-default sdpg_jsd_beta when sdpg_fork_wrong_loss='jensen_shannon' (with
+        sdpg_fork_shield_quantile > 0), while STILL rejecting non-default sdpg_jsd_beta when neither loss is JSD."""
+    # (1) CE-11: presharded guard covers effort_quantile_k0
+    cfg_eq = OfflineGRPOConfig(output_dir="/tmp/ce11_eq", effort_quantile_k0=0.12)
+    with pytest.raises(ValueError, match="effort_quantile_k0"):
+        reject_presharded_pooled_advantages(cfg_eq, presharded=True)
+    # Unsharded or plain GRPO passes cleanly
+    reject_presharded_pooled_advantages(cfg_eq, presharded=False)
+    reject_presharded_pooled_advantages(OfflineGRPOConfig(output_dir="/tmp/ce11_plain"), presharded=True)
+
+    # (2) CE-12: sdpg_jsd_beta legal when sdpg_fork_wrong_loss == 'jensen_shannon'
+    ok_args = SDPGArguments(
+        sdpg_loss="reverse_kl",
+        sdpg_fork_shield_quantile=0.8,
+        sdpg_fork_wrong_loss="jensen_shannon",
+        sdpg_jsd_beta=0.25,
+    )
+    assert ok_args.sdpg_jsd_beta == pytest.approx(0.25)
+    # Still refused when neither sdpg_loss nor sdpg_fork_wrong_loss is jensen_shannon (preserving upstream contract)
+    with pytest.raises(ValueError, match=r"sdpg_loss=reverse_kl does not support these config fields.*sdpg_jsd_beta"):
+        SDPGArguments(sdpg_loss="reverse_kl", sdpg_jsd_beta=0.25)
+    with pytest.raises(ValueError, match=r"sdpg_loss=reverse_kl does not support these config fields.*sdpg_jsd_beta"):
+        SDPGArguments(
+            sdpg_loss="reverse_kl",
+            sdpg_fork_shield_quantile=0.8,
+            sdpg_fork_wrong_loss="forward_kl",
+            sdpg_jsd_beta=0.25,
+        )
+
+
+def test_invariant_60_mcq_latex_wrapper_safety_and_hardened_ifeval_verifiers():
+    """Property I60 (CE-13 root-cause fixes):
+    (1) extract_mcq_letter strips LaTeX macros before regex matching so \\boxed{\\mathbf{B}2} returns 'B' (NEVER 'A'
+        from \\MATHBF!) and lowercase 'a' articles never shadow uppercase option letters.
+    (2) number_sentences handles titles/abbreviations (Dr., Prof., U.S., e.g., p.m.) and numbered lists cleanly.
+    (3) constrained_response rejects contradictory dual-option answers; number_highlighted_sections counts
+        ***bold italic*** without matching ******; two_responses requires exact 6-asterisk delimiter."""
+    # (1) MCQ LaTeX macro & lowercase-article immunity
+    assert extract_mcq_letter(r"Therefore $\boxed{\mathbf{B}2}$.", "") == "B"
+    assert extract_mcq_letter(r"$\boxed{\mathrm{C}.}$", "") == "C"
+    assert extract_mcq_letter(r"$\boxed{\text{a choice: D}}$", "") == "D"
+    assert extract_mcq_letter(r"$\boxed{\left(\textbf{E}\right)}$", "") == "E"
+    assert extract_mcq_letter(r"$\boxed{{\bf F}}$", "") == "F"
+    assert extract_mcq_letter(r"$\boxed{b}$", "") == "B"
+
+    # (2) Abbreviation- & numbered-list-safe sentence splitting
+    s1 = "Dr. Smith met Prof. Lee at 3.14 p.m. in the U.S. today."
+    assert verify_ifeval_instruction(
+        s1, "length_constraints:number_sentences", {"num_sentences": 1, "relation": "exact"}
+    )
+    s2 = "1. Eat fruit (e.g. apples).\n2. Drink water."
+    assert verify_ifeval_instruction(
+        s2, "length_constraints:number_sentences", {"num_sentences": 2, "relation": "exact"}
+    )
+    s3 = 'She said "Hello!" Then she left. Wait... really?'
+    assert verify_ifeval_instruction(
+        s3, "length_constraints:number_sentences", {"num_sentences": 3, "relation": "exact"}
+    )
+
+    # (3) Contradictory constrained_response MUST fail; single clean answer passes
+    assert verify_ifeval_instruction("My answer is yes.", "detectable_format:constrained_response", {}) is True
+    assert (
+        verify_ifeval_instruction(
+            "My answer is yes. Actually my answer is no.", "detectable_format:constrained_response", {}
+        )
+        is False
+    )
+
+    # (4) Highlighted sections & exact 6-asterisk two_responses
+    assert verify_ifeval_instruction(
+        "Use ***bold italic*** and **bold** and *italic*.",
+        "detectable_format:number_highlighted_sections",
+        {"num_highlights": 3},
+    )
+    assert not verify_ifeval_instruction(
+        "Separator only: ******", "detectable_format:number_highlighted_sections", {"num_highlights": 1}
+    )
+    assert verify_ifeval_instruction("First reply.\n******\nSecond reply.", "combination:two_responses", {}) is True
+    assert verify_ifeval_instruction("First reply.\n*******\nSecond reply.", "combination:two_responses", {}) is False
+
+
+def test_invariant_61_34split_2026_firewall_unicode_nfkc_and_scientific_notation():
+    """Property I61 (CE-14 root-cause fixes): SEALED_SPLITS includes ALL 2025-2026 frontier benchmarks (34 splits),
+    normalize_for_audit collapses Unicode NFKC homoglyphs & math minus signs, and Layer-4 structural skeletons catch
+    scientific-notation physics paraphrases (e.g. 1.12e4, 6.674e-11)."""
+    ds_ids = {s[0] for s in SEALED_SPLITS}
+    for required in (
+        "MathArena/aime_2026",
+        "MathArena/hmmt_feb_2026",
+        "MathArena/hmmt_feb_2025",
+        "MathArena/brumo_2025",
+        "bigcode/bigcodebench",
+        "TIGER-Lab/TheoremQA",
+        "evalplus/humanevalplus",
+        "evalplus/mbppplus",
+        "derek-thomas/ScienceQA",
+        "livecodebench/code_generation_lite",
+    ):
+        assert required in ds_ids, f"Missing 2025-2026 sealed benchmark {required} in SEALED_SPLITS!"
+    assert len(SEALED_SPLITS) == 34
+
+    # Unicode NFKC homoglyph & mathematical italic leak MUST trigger exact Layer-1 match!
+    sealed = [
+        ("MathArena/aime_2026:train", "Compute the sum of all prime divisors of 2026 modulo 97."),
+        (
+            "TIGER-Lab/TheoremQA:test",
+            "An asteroid has mass 6.674e-11 kg, escape speed 1.12e4 m/s, radius 3.0e8 m, and flux 1.5e+3 W.",
+        ),
+    ]
+    aud = ContaminationAuditor(sealed)
+    homoglyph = "Ｃｏｍｐｕｔｅ 𝑡ℎ𝑒 𝑠𝑢𝑚 𝑜𝑓 𝑎𝑙𝑙 𝑝𝑟𝑖𝑚𝑒 𝑑𝑖𝑣𝑖𝑠𝑜𝑟𝑠 𝑜𝑓 ２０２６ 𝑚𝑜𝑑𝑢𝑙𝑜 ９７."
+    hit1 = aud.check_text(homoglyph)
+    assert hit1["contaminated"] is True and hit1["exact_match"] is True
+    assert hit1["matched_split"] == "MathArena/aime_2026:train"
+
+    # Reworded physics problem with Unicode minus in scientific notation MUST trigger Layer-4 numeric skeleton!
+    sci_paraphrase = (
+        "Given flux 1.5e+3, gravitational constant 6.674e\u221211, distance 3.0e8, and velocity 1.12e4, find work."
+    )
+    sk_sealed, _ = extract_structural_skeletons(sealed[1][1])
+    sk_para, _ = extract_structural_skeletons(sci_paraphrase)
+    assert sk_sealed is not None and sk_sealed == sk_para
+    hit4 = aud.check_text(sci_paraphrase)
+    assert hit4["contaminated"] is True and hit4["skeleton_match"] is True
+    assert hit4["matched_split"] == "TIGER-Lab/TheoremQA:test"
+
+
+def test_invariant_62_zero_hindsight_redaction_nested_boxed_muse_channel_and_single_char():
+    """Property I62 (CE-15 root-cause fixes): BOTH format_cf_sdpo_teacher_prompt and sanitize_atomic_sdpo_hint MUST
+    strip balanced/truncated nested \\boxed{\\frac{3}{4}}, Muse to=self thinking channels, and 1-char MCQ/digit
+    forbidden answers ('C', 'A', '7') without corrupting lowercase English articles like 'a'."""
+    # Nested & truncated \boxed{} + Muse to=self channel
+    raw_diag = (
+        "<|start|>assistant to=self<|message|>secret scratchpad answer is 999<|eom|>"
+        r"to=user<|message|>Check denominator scaling; avoid \boxed{\frac{3}{4}} and \boxed{\sqrt{2"
+    )
+    out_p = format_cf_sdpo_teacher_prompt("Solve the fraction.", raw_diag, forbidden_answer="3/4")
+    out_h = sanitize_atomic_sdpo_hint(raw_diag, forbidden_answer="3/4")
+    for text in (out_p, out_h):
+        assert "secret scratchpad" not in text
+        assert "999" not in text
+        assert r"\frac{3}{4}" not in text
+        assert r"\sqrt{2" not in text
+        assert "to=self" not in text
+
+    # 1-char MCQ letter 'A' & 'C' redacted while preserving lowercase article 'a'
+    mcq_diag_a = "You missed a boundary sign; Option A is right and A matches conservation."
+    clean_a = sanitize_zero_hindsight_diagnostic(mcq_diag_a, forbidden_answer="A")
+    assert " a boundary " in clean_a
+    assert "Option A" not in clean_a and " A " not in clean_a
+    mcq_diag_c = "Check option c carefully; choice (C) satisfies parity."
+    clean_c = sanitize_atomic_sdpo_hint(mcq_diag_c, forbidden_answer="C")
+    assert "option c" not in clean_c.lower() and "(C)" not in clean_c
+
+    # 1-digit math answer '7' redacted cleanly
+    dig_diag = "Remainder step off by one: value equals 7 rather than 5."
+    clean_7 = format_cf_sdpo_teacher_prompt("Find mod 11.", dig_diag, forbidden_answer="7")
+    assert " 7 " not in clean_7
+
+
+def test_invariant_63_unicode_line_separator_jsonl_safety_and_static_repo_scan(tmp_path):
+    """Property I63 (CE-16 root-cause fix): HoldoutGuard survives Unicode U+2028/U+2029 separators inside JSONL
+    entries, and static scan over EVERY scripts/ft_meta/*.py file proves ZERO .read_text(...).splitlines() JSONL
+    readers remain anywhere in the ft-meta pipeline."""
+    ledger = tmp_path / "unicode_ledger.jsonl"
+    hg = HoldoutGuard(ledger, max_sealed_queries=4, alpha=0.05)
+    weird_name = "v15\u2028line_sep\u2029para_sep_cand"
+    hg.record_sealed_comparison(
+        candidate_name=weird_name,
+        baseline_name="base",
+        benchmark_outcomes={"math": ([1, 0, 1, 1], [0, 0, 1, 0])},
+    )
+    entries = hg.entries
+    assert len(entries) == 1 and entries[0]["candidate"] == weird_name
+
+    # Static source scan over EVERY script in scripts/ft_meta/ ensuring 0 .read_text(...).splitlines() calls!
+    ft_dir = Path(__file__).resolve().parents[3] / "scripts/ft_meta"
+    offenders: list[str] = []
+    for py_f in sorted(ft_dir.glob("*.py")):
+        src = py_f.read_text(encoding="utf-8")
+        if ".read_text(" in src and ".splitlines(" in src:
+            for lineno, line in enumerate(src.split("\n"), start=1):
+                if ".read_text(" in line and ".splitlines(" in line:
+                    offenders.append(f"{py_f.name}:{lineno}")
+    assert offenders == [], f"Unsafe .read_text().splitlines() JSONL readers found: {offenders}"
+
+
+def test_invariant_64_parallel_reproduction_straggler_receipts_and_live_arah_dopt_synthesis(tmp_path):
+    """Property I64 (CE-17 + serving straggler audit + live arah D-optimal & orthogonal synthesis):
+    (1) build_reproduction_plan(..., topology='parallel') trains every track clean-slate on BASE_MODEL_ID with ZERO
+        56 GB intermediate disk merges (merged_output_dir is None) and preserves custom adapter_weights.
+    (2) compute_paired_serving_receipts reports exact token p50/p90/p99 and straggler_ratio diagnosing tail stalls.
+    (3) Live arah.fb.epistasis.select_active_probes_d_optimal & arah.eval.synthesis.synthesize_orthogonal_ensemble
+        produce valid D-optimal probe sets and orthogonal multi-stream ensembles."""
+    repo = Path(__file__).resolve().parents[3]
+    plan_par = build_reproduction_plan(
+        repo=repo,
+        work_dir=tmp_path / "v15_par",
+        stage_datasets=["Hazqeel09/trackA_xhigh", "Hazqeel09/trackB_lowmed"],
+        stage_configs=[tmp_path / "trackA_grpo.yaml", tmp_path / "trackB_grpo.yaml"],
+        target_rank=64,
+        topology="parallel",
+        adapter_weights=[1.0, 0.75],
+    )
+    assert len(plan_par) == 3
+    assert plan_par[0]["model_name_or_path"] == BASE_MODEL_ID and plan_par[0]["merged_output_dir"] is None
+    assert plan_par[1]["model_name_or_path"] == BASE_MODEL_ID and plan_par[1]["merged_output_dir"] is None
+    assert plan_par[2]["topology"] == "parallel" and plan_par[2]["weights"] == [1.0, 0.75]
+    with pytest.raises(ValueError, match="topology"):
+        build_reproduction_plan(
+            repo=repo,
+            work_dir=tmp_path / "bad",
+            stage_datasets=["a"],
+            stage_configs=[tmp_path / "a.yaml"],
+            topology="invalid",
+        )
+
+    # (2) Serving straggler diagnostic on a finite batch with 1 extreme outlier
+    toks_base = [500] * 19 + [5000]
+    toks_cand = [300] * 19 + [4500]
+    rec = compute_paired_serving_receipts([20.0, 19.0], [19.2, 20.2], toks_base, toks_cand, [1] * 20, [1] * 20)
+    assert rec["cand_tok_p50"] == 300.0 and rec["base_tok_p50"] == 500.0
+    assert rec["straggler_ratio_cand"] > 8.0 and rec["straggler_ratio_base"] > 6.0
+
+    # (3) Live arah D-optimal probe design (4 probes from 16 grid points) & orthogonal multi-stream synthesis
+    ensure_arah_importable()
+    from arah.eval.synthesis import SensorStreamSpec, synthesize_orthogonal_ensemble  # noqa: PLC0415
+    from arah.fb.epistasis import select_active_probes_d_optimal  # noqa: PLC0415
+
+    # 16 candidate hyperparameter grid vectors in R^4 -> select 4 D-optimal probes
+    rng = np.random.default_rng(1564)
+    grid = np.array([[1.0, a, b, a * b] for a in (-1.0, -0.3, 0.3, 1.0) for b in (-1.0, -0.3, 0.3, 1.0)])
+    dopt = select_active_probes_d_optimal(grid, k=4)
+    assert len(dopt.selected_indices) == 4 and len(set(dopt.selected_indices)) == 4
+    assert dopt.min_eigenvalue > 0.0 and math.isfinite(dopt.log_det)
+
+    # Orthogonal multi-stream ensemble combining two complementary low-noise sensors
+    n_tr, n_ev = 48, 24
+    z1 = rng.normal(size=(n_tr + n_ev, 2))
+    z2 = rng.normal(size=(n_tr + n_ev, 2))
+    y_all = 1.5 * z1[:, 0] - 0.8 * z1[:, 1] + 1.2 * z2[:, 0] + rng.normal(0.0, 0.1, size=n_tr + n_ev)
+    s1 = SensorStreamSpec(name="trackA_nope", train_features=z1[:n_tr], eval_features=z1[n_tr:])
+    s2 = SensorStreamSpec(name="trackB_swa", train_features=z2[:n_tr], eval_features=z2[n_tr:])
+    ens = synthesize_orthogonal_ensemble([s1, s2], y_all[:n_tr], y_eval=y_all[n_tr:], seed=42)
+    assert ens.all_streams_unreliable is False
+    assert len(ens.retained_streams) == 2
+    assert ens.ensemble_loo_mse < ens.best_single_loo_mse
+    assert ens.ensemble_eval_mse is not None and ens.ensemble_eval_mse < ens.best_single_eval_mse
 
 
 if __name__ == "__main__":

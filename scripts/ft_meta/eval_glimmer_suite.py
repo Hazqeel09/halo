@@ -291,13 +291,39 @@ def run_python_script(script: str, timeout_sec: float = 3.0) -> bool:
         return False
 
 
+def _strip_latex_wrappers(text: str) -> str:
+    """Unwrap nested LaTeX font/text macros and strip command names so MCQ/IFEval parsers never match macro letters."""
+    cur = text
+    for _ in range(4):
+        prev = cur
+        cur = re.sub(r"\{\\(?:rm|bf|it|sf|tt)\s+([^{}]*)\}", r"\1", cur)
+        cur = re.sub(
+            r"\\(?:text|mathrm|mathbf|textbf|textrm|textit|operatorname|mbox)\s*\{([^{}]*)\}",
+            r"\1",
+            cur,
+        )
+        if cur == prev:
+            break
+    return re.sub(r"\\[a-zA-Z]+", " ", cur)
+
+
 def extract_mcq_letter(content: str, reasoning: str) -> str | None:
     boxed = extract_boxed(content) or extract_boxed(reasoning)
     if boxed:
-        m = re.search(r"\b([A-J])\b", boxed.upper())
+        cleaned = _strip_latex_wrappers(boxed).strip()
+        m_exact = re.fullmatch(r"[\s\(\)\[\].:$]*([A-J])[\s\(\)\[\].:$]*", cleaned.upper())
+        if m_exact:
+            return m_exact.group(1)
+        m_kw = re.findall(r"(?:answer is|option|choice)\s*\(?([A-J])\)?", cleaned, flags=re.IGNORECASE)
+        if m_kw:
+            return m_kw[-1].upper()
+        m_upper = re.search(r"\b([A-J])\b", cleaned)
+        if m_upper:
+            return m_upper.group(1)
+        m = re.search(r"\b([A-J])\b", cleaned.upper())
         if m:
             return m.group(1)
-        m2 = re.search(r"([A-J])", boxed.upper())
+        m2 = re.search(r"([A-J])", cleaned.upper())
         if m2:
             return m2.group(1)
     m3 = re.findall(r"(?:answer is|option|choice)\s*\(?([A-J])\)?", content, flags=re.IGNORECASE)
@@ -509,6 +535,31 @@ def _check_relation(count: int, target: int, relation: str | None) -> bool:
     return count >= target
 
 
+_SENTENCE_ABBREV_RE = re.compile(
+    r"\b(?:dr|mr|mrs|ms|prof|sr|jr|st|mt|vs|etc|fig|no|vol|rev|gen|col|lt|sgt|capt|inc|ltd|corp|co|"
+    r"jan|feb|mar|apr|aug|sep|sept|oct|nov|dec)\.(?=\s)",
+    flags=re.IGNORECASE,
+)
+_SENTENCE_DOTTED_ABBREV_RE = re.compile(
+    r"\b(?:e\.g|i\.e|ph\.d|m\.d|b\.a|m\.s|a\.m|p\.m|u\.s\.a|u\.s|u\.k)\.",
+    flags=re.IGNORECASE,
+)
+
+
+def _count_sentences(text: str) -> int:
+    """Abbreviation- and numbered-list-safe pure-Python sentence counter aligned with Google IFEval Punkt splitting."""
+    if not text.strip():
+        return 0
+    s = _SENTENCE_DOTTED_ABBREV_RE.sub(lambda m: m.group(0).replace(".", "\u0000"), text)
+    s = _SENTENCE_ABBREV_RE.sub(lambda m: m.group(0)[:-1] + "\u0000", s)
+    # Protect line-leading numbered list indices ("1. Item") so they don't count as separate sentences.
+    s = re.sub(r"(?m)(^\s*\d+)\.(?=\s+\S)", lambda m: m.group(1) + "\u0000", s)
+    # Protect mid-sentence ellipsis followed by lowercase continuation ("wait... really?").
+    s = re.sub(r"\.\.\.(?=\s+[a-z])", "\u0000\u0000\u0000", s)
+    parts = [p.strip() for p in re.split(r"[.!?]+(?:[\"')\]]*)(?:\s+|$)", s) if re.search(r"\w", p)]
+    return len(parts)
+
+
 def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, Any]) -> bool:
     """Exact pure-Python verifier for ALL 25 official Google IFEval programmatic constraints."""
     text = response.strip()
@@ -518,8 +569,7 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         words = re.findall(r"\b\w+\b", text)
         return _check_relation(len(words), int(kw.get("num_words") or 0), kw.get("relation"))
     if instruction_id == "length_constraints:number_sentences":
-        sents = [s for s in re.split(r"[.!?]+(?:\s+|$)", text) if s.strip()]
-        return _check_relation(len(sents), int(kw.get("num_sentences") or 0), kw.get("relation"))
+        return _check_relation(_count_sentences(text), int(kw.get("num_sentences") or 0), kw.get("relation"))
     if instruction_id == "length_constraints:number_paragraphs":
         raw_paras = re.split(r"\s*\*\*\*\s*", text)
         if not raw_paras or any(not p.strip() for p in raw_paras):
@@ -565,7 +615,10 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         bullets = re.findall(r"(?m)^\s*(?:\*|-)\s+\S+", text)
         return len(bullets) == int(kw.get("num_bullets") or 0)
     if instruction_id == "detectable_format:number_highlighted_sections":
-        hits = re.findall(r"\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n]+\*(?!\*)", text)
+        hits = re.findall(
+            r"(?<!\*)\*\*\*[^*\n]+\*\*\*(?!\*)|(?<!\*)\*\*[^*\n]+\*\*(?!\*)|(?<!\*)\*[^*\n]+\*(?!\*)",
+            text,
+        )
         return len(hits) >= int(kw.get("num_highlights") or 1)
     if instruction_id == "detectable_format:title":
         return bool(re.search(r"<<[^<>\n]+>>", text))
@@ -576,7 +629,7 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
         return len(hits) >= int(kw.get("num_sections") or 1)
     if instruction_id == "detectable_format:constrained_response":
         low = text.lower()
-        return any(opt in low for opt in _CONSTRAINED_RESPONSES)
+        return sum(1 for opt in _CONSTRAINED_RESPONSES if opt in low) == 1
     if instruction_id == "detectable_content:number_placeholders":
         return len(re.findall(r"\[[^\[\]\n]+\]", text)) >= int(kw.get("num_placeholders") or 1)
     if instruction_id == "detectable_content:postscript":
@@ -603,7 +656,7 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
             return False
         return text.lower().startswith(pr)
     if instruction_id == "combination:two_responses":
-        parts = [p.strip() for p in re.split(r"\*{6}", text)]
+        parts = [p.strip() for p in re.split(r"(?<!\*)\*{6}(?!\*)", text)]
         return len(parts) == 2 and bool(parts[0]) and bool(parts[1]) and parts[0].lower() != parts[1].lower()
     if instruction_id == "language:response_language":
         return _detect_response_language(text, str(kw.get("language") or ""))

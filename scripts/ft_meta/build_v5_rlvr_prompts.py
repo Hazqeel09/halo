@@ -541,7 +541,8 @@ def build_v5_prompt_pool(
     # 1. Firecrawl+Tavily frontier science corpus: 120 concise Euler (low) + 100 FYKOS Physics Brawl (medium)
     c_euler = c_phys = 0
     if crawled_jsonl.exists():
-        all_c = [json.loads(ln) for ln in crawled_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        with crawled_jsonl.open("r", encoding="utf-8") as fh:
+            all_c = [json.loads(ln) for ln in fh if ln.strip()]
         euler_c = [r for r in all_c if r.get("domain") == "math_algo_euler"]
         # Prioritize shorter/earlier Euler problems so base Muse-Glimmer has genuine mixed pass rates
         euler_c.sort(key=lambda r: len(str(r.get("problem") or "")))
@@ -867,18 +868,19 @@ def build_v6_delta_prompt_pool(
     for pfile in exclude_prompt_files:
         if not pfile.exists():
             continue
-        for ln in pfile.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            r = json.loads(ln)
-            up = str(r.get("user_prompt") or "")
-            if not up and isinstance(r.get("prompt"), list) and r["prompt"]:
-                up = str(r["prompt"][0].get("content") or "")
-            if up:
-                seen.add(hashlib.sha256(re.sub(r"\s+", " ", up.lower()).encode()).hexdigest())
-                if "\n\n" in up:
-                    tail = up.split("\n\n", 1)[1]
-                    seen.add(hashlib.sha256(re.sub(r"\s+", " ", tail.lower()).encode()).hexdigest())
+        with pfile.open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                up = str(r.get("user_prompt") or "")
+                if not up and isinstance(r.get("prompt"), list) and r["prompt"]:
+                    up = str(r["prompt"][0].get("content") or "")
+                if up:
+                    seen.add(hashlib.sha256(re.sub(r"\s+", " ", up.lower()).encode()).hexdigest())
+                    if "\n\n" in up:
+                        tail = up.split("\n\n", 1)[1]
+                        seen.add(hashlib.sha256(re.sub(r"\s+", " ", tail.lower()).encode()).hexdigest())
 
     blocked = 0
     prompts: list[dict[str, Any]] = []
@@ -1145,15 +1147,16 @@ def build_v7_round2_prompt_pool(
     for pfile in exclude_prompt_files:
         if not pfile.exists():
             continue
-        for ln in pfile.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            r = json.loads(ln)
-            up = str(r.get("user_prompt") or "")
-            if not up and isinstance(r.get("prompt"), list) and r["prompt"]:
-                up = str(r["prompt"][0].get("content") or "")
-            if up:
-                seen.update(_prompt_dedup_keys(up))
+        with pfile.open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                up = str(r.get("user_prompt") or "")
+                if not up and isinstance(r.get("prompt"), list) and r["prompt"]:
+                    up = str(r["prompt"][0].get("content") or "")
+                if up:
+                    seen.update(_prompt_dedup_keys(up))
 
     blocked = 0
     prompts: list[dict[str, Any]] = []
