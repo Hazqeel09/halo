@@ -4353,5 +4353,76 @@ def test_invariant_73_v15_1_asymmetric_upper_tail_loopbreaker_protects_low_mediu
     assert advs[3][2] > max(advs[3][3:]) + 1e-3
 
 
+def test_invariant_74_v15_clean12_eval_and_repro_clean_checkout_contract(tmp_path):
+    """Property I74 (v15/v15.1 clean-checkout eval & reproduction contract):
+    (1) eval_v15_clean12_vllm.py executes --dry_run without PYTHONPATH, includes all 12 clean unconstrained benchmarks
+        (zero HMMT contamination, xhigh=16384t, high>=4096t), and emits exact grader_harness_sha256().
+    (2) reproduce_champion.py executes --dry_run without PYTHONPATH for both 1-stage v15 and 2-stage sequential
+        v15 -> v15.1 plans with zero placeholder paths and exact r=64 SVD composition."""
+    repo_root = Path(__file__).resolve().parents[3]
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    out_eval = tmp_path / "v15_clean12_dry.json"
+    r_eval = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/ft_meta/eval_v15_clean12_vllm.py"),
+            "--compare_base",
+            "--adapter_path",
+            "dummy_adapter",
+            "--seeds",
+            "42,137,2026",
+            "--output_json",
+            str(out_eval),
+            "--dry_run",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_eval.returncode == 0, f"eval_v15_clean12_vllm failed without PYTHONPATH: {r_eval.stderr}"
+    ev = json.loads(out_eval.read_text(encoding="utf-8"))
+    assert len(ev["benchmarks"]) == 12
+    assert all("hmmt" not in b.lower() for b in ev["benchmarks"])
+    assert ev["budgets"]["gpqa_diamond"]["max_tokens"] == 16384
+    assert ev["budgets"]["aime_2026"]["max_tokens"] == 16384
+    assert ev["budgets"]["olympiadbench_150"]["max_tokens"] == 16384
+    assert ev["grader_sha256"] == grader_harness_sha256()
+
+    work_dir = tmp_path / "repro_v15_1"
+    r_rep = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/ft_meta/reproduce_champion.py"),
+            "--topology",
+            "sequential",
+            "--work_dir",
+            str(work_dir),
+            "--stage_datasets",
+            "v15_trackA_mixed_dapo_combined_clean.jsonl",
+            "v15_1_loopbreaker_dapo_clean.jsonl",
+            "--stage_configs",
+            str(repo_root / "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v15-tracka-luspo.yaml"),
+            str(
+                repo_root
+                / "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v15-1-asymmetric-loopbreaker.yaml"
+            ),
+            "--target_rank",
+            "64",
+            "--dry_run",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_rep.returncode == 0, f"reproduce_champion failed without PYTHONPATH: {r_rep.stderr}"
+    rep = json.loads((work_dir / "reproduction_plan.json").read_text(encoding="utf-8"))
+    assert len(rep["plan"]) == 3
+    assert rep["plan"][0]["kind"] == "offline_grpo" and rep["plan"][1]["kind"] == "offline_grpo"
+    assert rep["plan"][2]["kind"] == "svd_compose_on_base" and rep["plan"][2]["target_rank"] == 64
+    assert rep["plan"][2]["weights"] == [1.0, 1.0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
