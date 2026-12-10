@@ -1,4 +1,4 @@
-# v15.0 Clean-Slate Capability RLVR — LUSPO (arXiv:2602.05261) Length-Unbiased Dr.GRPO + Std-Free Beta-Binomial EB +
+# v15.0 Clean-Slate Capability RLVR — LUSPO (arXiv:2602.05261) Length-Unbiased DAPO + Std-Free Beta-Binomial EB +
 # PBA (arXiv:2607.20543) Base KL Anchoring + Fork-Entropy Credit directly on fresh meta-models/Muse-Glimmer-30B.
 # Zero length penalties (concise_pass_weight=0, effort_quantile_k0=0, confounder_debias=false), drop_degenerate_groups=true,
 # single r=64 stock-PEFT LoRA directly on base (zero intermediate merges, zero v6-v14 brevity debt).
@@ -15,11 +15,13 @@ dataset:
 reasoning_effort_field: reasoning_effort
 test_size: 0.02
 
-# --- Clean-Slate LUSPO Dr.GRPO + Std-Free EB + PBA Base Anchor (ZERO Length/Brevity Pressure!) ---
-loss_type: dr_grpo
+# --- Clean-Slate LUSPO Token-Equal DAPO + Std-Free EB + PBA Base Anchor (ZERO Length/Brevity Pressure!) ---
+# loss_type=dapo eliminates GRPO's 1/|tau| length-collapse dilution (LUSPO arXiv:2602.05261) while normalizing by the
+# step's exact supervised token count (O(1) gradient scale independent of max_completion_length=12288).
+loss_type: dapo
 policy_gradient_formulation: reinforce
 drop_degenerate_groups: true
-min_log_prob: -3.5
+min_log_prob: -3.0
 kl_beta: 0.03
 confounder_debias: false
 concise_pass_weight: 0.0
@@ -32,8 +34,8 @@ negative_exclude_eos: true
 fork_entropy_quantile: 0.80
 fork_entropy_boost: 1.5
 use_chunked_grpo_logprobs: true
-adam_beta1: 0.85
-adam_epsilon: 1.0e-06
+adam_beta1: 0.9
+adam_epsilon: 1.0e-08
 
 # --- LoRA (Single clean r=64 stock-PEFT adapter directly on base — zero SVD merge loss) ---
 use_peft: true
@@ -47,7 +49,7 @@ gradient_accumulation_steps: 32
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
-learning_rate: 6.0e-06
+learning_rate: 7.0e-06
 weight_decay: 0.01
 lr_scheduler_type: cosine
 warmup_steps: 5

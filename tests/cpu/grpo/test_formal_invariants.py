@@ -3468,7 +3468,10 @@ def test_invariant_53_mopd_rosd_error_localization_neg_logp_floor_and_luspo_leng
     assert torch.all(g2[:6] == 0.0), f"Valid prefix tokens leaked gradient under ROSD: {g2}"
     assert float(g2[6].abs().item()) > 0.0 and float(g2[7].abs().item()) > 0.0
 
-    # (3) Sequence-level gradient parity across 32x length difference (50t vs 1600t) under loss_type='grpo'
+    # (3) Verify exact per-token vs per-sequence gradient behavior across 32x length ratio (50t vs 1600t):
+    #     - loss_type='grpo' divides by |tau| (equal sequence sum, shrinking long-trace per-token grad by 32x).
+    #     - loss_type='dapo' & 'dr_grpo' eliminate 1/|tau| dilution (exact equal per-token grad across 50t vs 1600t).
+    #     - loss_type='dapo' keeps O(1) gradient magnitude strictly invariant to max_completion_length (4096 vs 12288).
     t_long = 1600
     t_short = 50
     logps = torch.full((2, t_long), -1.0, requires_grad=True)
@@ -3483,8 +3486,21 @@ def test_invariant_53_mopd_rosd_error_localization_neg_logp_floor_and_luspo_leng
     seq_grad_sum_short = float(logps.grad[0, :t_short].abs().sum().item())
     seq_grad_sum_long = float(logps.grad[1, :t_long].abs().sum().item())
     assert abs(seq_grad_sum_short - seq_grad_sum_long) < 1e-6, (
-        f"LUSPO sequence gradient imbalance: short={seq_grad_sum_short} vs long={seq_grad_sum_long}"
+        f"GRPO sequence gradient imbalance: short={seq_grad_sum_short} vs long={seq_grad_sum_long}"
     )
+
+    # DAPO eliminates 1/|tau| dilution (exact equal per-token grad) AND is strictly invariant to max_completion_length!
+    dapo_grads: list[float] = []
+    for cap in (4096, 12288):
+        lp_d = torch.full((2, t_long), -1.0, requires_grad=True)
+        pt_d, _ = offline_token_objective(lp_d, lp_d.detach(), adv_l, policy_gradient_formulation="reinforce")
+        l_dapo = offline_loss(pt_d, mask_l, gs, loss_type="dapo", max_completion_length=cap)
+        l_dapo.backward()
+        g_short_tok = float(lp_d.grad[0, 0].abs().item())
+        g_long_tok = float(lp_d.grad[1, 0].abs().item())
+        assert abs(g_short_tok - g_long_tok) < 1e-8, f"DAPO per-token imbalance: {g_short_tok} vs {g_long_tok}"
+        dapo_grads.append(g_long_tok)
+    assert abs(dapo_grads[0] - dapo_grads[1]) < 1e-8, f"DAPO grad depended on max_completion_length: {dapo_grads}"
 
 
 def test_invariant_54_iso_cts_bf16_noise_floor_blocks_quantization_amplification(tmp_path):
