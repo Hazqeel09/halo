@@ -30,9 +30,12 @@ from scripts.ft_meta.eval_glimmer_suite import (  # noqa: E402
     extract_boxed,
     extract_mcq_letter,
     extract_python_code,
+    grader_harness_sha256,
+    is_closed,
     math_equal,
     parse_muse_generation,
     run_python_script,
+    sort_indices_by_length,
     verify_ifeval_row,
 )
 
@@ -159,24 +162,35 @@ def match_theoremqa_bool(pred: str | None, gold: str) -> bool:
             break
     p = re.sub(r"\\[,;!:.\s]", "", s).strip(" .${}").lower()
     g = gold.strip().lower()
-    if g in ("true", "yes", "1"):
-        return p in ("true", "yes", "1")
-    if g in ("false", "no", "0"):
-        return p in ("false", "no", "0")
+    if g in ("true", "yes"):
+        return p in ("true", "yes")
+    if g in ("false", "no"):
+        return p in ("false", "no")
     return p == g
 
 
 def prepend_missing_prompt_imports(code: str, prompt_prefix: str, entry_point: str) -> str:
-    """Preserve prompt-provided imports/header without overwriting a model's own ``def <entry_point>`` definition."""
+    """Preserve top-level AST prompt imports without injecting docstring prose lines starting with ``from ``."""
     if not prompt_prefix:
         return code
     if entry_point and f"def {entry_point}" not in code:
         return prompt_prefix + "\n" + code
     import_lines: list[str] = []
-    for ln in prompt_prefix.splitlines():
-        stripped = ln.strip()
-        if stripped.startswith(("import ", "from ")) and stripped not in code:
-            import_lines.append(ln)
+    try:
+        tree = ast.parse(prompt_prefix)
+        src_lines = prompt_prefix.splitlines()
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                stmt = "\n".join(src_lines[node.lineno - 1 : (node.end_lineno or node.lineno)]).strip()
+                if stmt and stmt not in code:
+                    import_lines.append(stmt)
+    except SyntaxError:
+        # Fallback for partial stubs: scan ONLY unindented top-level lines strictly before the first def/class!
+        for ln in prompt_prefix.splitlines():
+            if ln.startswith(("def ", "class ")):
+                break
+            if ln.startswith(("import ", "from ")) and ln.strip() not in code:
+                import_lines.append(ln.strip())
     return ("\n".join(import_lines) + "\n" + code) if import_lines else code
 
 
@@ -210,7 +224,14 @@ def _score_bcb(args: tuple[str, str, str, str]) -> int:
     if not code.strip():
         return 0
     code = prepend_missing_prompt_imports(code, code_prompt, entry_point)
-    script = f"{code}\n\n{test_block}\n\nif __name__ == '__main__':\n    unittest.main(verbosity=0)\n"
+    script = (
+        f"{code}\n\n{test_block}\n\n"
+        "if __name__ == '__main__':\n"
+        "    import unittest as _ut\n"
+        "    _res = _ut.main(verbosity=0, exit=False)\n"
+        "    if not _res.result.wasSuccessful() or _res.result.testsRun == 0:\n"
+        "        raise SystemExit(1)\n"
+    )
     return 1 if run_python_script(script, timeout_sec=10.0) else 0
 
 
@@ -407,6 +428,8 @@ def main(argv: list[str] | None = None) -> int:
         "compare_base": bool(args.compare_base),
         "benchmarks": benches,
         "seeds": seeds,
+        "budget_mode": args.budget_mode,
+        "grader_sha256": grader_harness_sha256(),
         "provenance": _repo_provenance(repo),
     }
     if args.dry_run:
@@ -457,6 +480,9 @@ def main(argv: list[str] | None = None) -> int:
     def _gen(
         prompts: list[str], *, max_new: int, lr: LoRARequest | None, seed: int, temp: float
     ) -> tuple[list[str], list[int], list[str]]:
+        # Fixed sorted-length batch layout eliminates prompt-order BF16 split-KV jitter across runs (CE-7).
+        order, inv = sort_indices_by_length(prompts)
+        ordered_prompts = [prompts[i] for i in order]
         sp = SamplingParams(
             temperature=temp,
             top_p=0.95 if temp > 0 else 1.0,
@@ -465,11 +491,11 @@ def main(argv: list[str] | None = None) -> int:
             skip_special_tokens=False,
             seed=seed,
         )
-        outs = llm.generate(prompts, sp, lora_request=lr)
+        outs = llm.generate(ordered_prompts, sp, lora_request=lr)
         return (
-            [o.outputs[0].text for o in outs],
-            [len(o.outputs[0].token_ids) for o in outs],
-            [str(getattr(o.outputs[0], "finish_reason", "unknown")) for o in outs],
+            [outs[inv[i]].outputs[0].text for i in range(len(prompts))],
+            [len(outs[inv[i]].outputs[0].token_ids) for i in range(len(prompts))],
+            [str(getattr(outs[inv[i]].outputs[0], "finish_reason", "unknown")) for i in range(len(prompts))],
         )
 
     results_by_seed: dict[str, Any] = {}
@@ -511,17 +537,26 @@ def main(argv: list[str] | None = None) -> int:
                             for x in items
                         ]
                         raws, lens, freasons = _gen(prompts, max_new=cap, lr=lr, seed=seed, temp=temp)
-                        outs_s, outs_l = [], []
-                        for raw, x in zip(raws, items, strict=True):
+                        outs_s, outs_l, closed_flags = [], [], []
+                        for raw, fr, x in zip(raws, freasons, items, strict=True):
                             rt, ct = parse_muse_generation(raw)
-                            ps = extract_boxed(ct)
-                            pf = ps or extract_boxed(rt)
+                            closed = is_closed(ct, fr)
+                            closed_flags.append(closed)
+                            ps = extract_boxed(ct) if closed else None
+                            pf = extract_boxed(ct) or extract_boxed(rt)
                             if str(x.get("answer_type") or "") == "bool":
-                                outs_s.append(int(match_theoremqa_bool(ps, x["answer"])))
+                                outs_s.append(int(closed and match_theoremqa_bool(ps, x["answer"])))
                                 outs_l.append(int(match_theoremqa_bool(pf, x["answer"])))
                             else:
-                                outs_s.append(int(ps is not None and math_equal(ps, x["answer"])))
-                                outs_l.append(int(math_equal(pf, x["answer"])))
+                                allow_round = bk == "theoremqa_300" and str(x.get("answer_type") or "") == "float"
+                                outs_s.append(
+                                    int(
+                                        closed
+                                        and ps is not None
+                                        and math_equal(ps, x["answer"], allow_decimal_rounding=allow_round)
+                                    )
+                                )
+                                outs_l.append(int(math_equal(pf, x["answer"], allow_decimal_rounding=allow_round)))
                         arm_res[bk] = {
                             "n": len(items),
                             "effort": eff,
@@ -529,9 +564,11 @@ def main(argv: list[str] | None = None) -> int:
                             "strict_pass1": round(float(np.mean(outs_s)), 4),
                             "lenient_pass1": round(float(np.mean(outs_l)), 4),
                             "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
+                            "closed_rate": round(float(np.mean(closed_flags)), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs_s,
                             "outcomes": outs_l,
+                            "closed_flags": closed_flags,
                             "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
@@ -563,9 +600,12 @@ def main(argv: list[str] | None = None) -> int:
                             for x in items
                         ]
                         raws, lens, freasons = _gen(prompts, max_new=cap, lr=lr, seed=seed, temp=temp)
+                        closed_flags = [
+                            is_closed(parse_muse_generation(r)[1], fr) for r, fr in zip(raws, freasons, strict=True)
+                        ]
                         outs_s = [
-                            int(extract_mcq_letter(parse_muse_generation(r)[1], "") == x["answer"])
-                            for r, x in zip(raws, items, strict=True)
+                            int(cl and extract_mcq_letter(parse_muse_generation(r)[1], "") == x["answer"])
+                            for r, cl, x in zip(raws, closed_flags, items, strict=True)
                         ]
                         outs_l = [
                             int(extract_mcq_letter(*parse_muse_generation(r)[::-1]) == x["answer"])
@@ -578,9 +618,11 @@ def main(argv: list[str] | None = None) -> int:
                             "strict_pass1": round(float(np.mean(outs_s)), 4),
                             "lenient_pass1": round(float(np.mean(outs_l)), 4),
                             "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
+                            "closed_rate": round(float(np.mean(closed_flags)), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs_s,
                             "outcomes": outs_l,
+                            "closed_flags": closed_flags,
                             "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
@@ -594,7 +636,10 @@ def main(argv: list[str] | None = None) -> int:
                             for x in items
                         ]
                         raws, lens, freasons = _gen(prompts, max_new=code_cap, lr=lr, seed=seed, temp=temp)
-                        outs = list(
+                        closed_flags = [
+                            is_closed(parse_muse_generation(r)[1], fr) for r, fr in zip(raws, freasons, strict=True)
+                        ]
+                        outs_raw = list(
                             pool.map(
                                 _score_hep,
                                 [
@@ -603,15 +648,18 @@ def main(argv: list[str] | None = None) -> int:
                                 ],
                             )
                         )
+                        outs = [int(cl and o) for cl, o in zip(closed_flags, outs_raw, strict=True)]
                         arm_res[bk] = {
                             "n": len(items),
                             "effort": "medium",
                             "max_tokens": code_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
                             "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
+                            "closed_rate": round(float(np.mean(closed_flags)), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "closed_flags": closed_flags,
                             "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
@@ -627,7 +675,10 @@ def main(argv: list[str] | None = None) -> int:
                             for x in items
                         ]
                         raws, lens, freasons = _gen(prompts, max_new=code_cap, lr=lr, seed=seed, temp=temp)
-                        outs = list(
+                        closed_flags = [
+                            is_closed(parse_muse_generation(r)[1], fr) for r, fr in zip(raws, freasons, strict=True)
+                        ]
+                        outs_raw = list(
                             pool.map(
                                 _score_mbpp_plus,
                                 [
@@ -636,15 +687,18 @@ def main(argv: list[str] | None = None) -> int:
                                 ],
                             )
                         )
+                        outs = [int(cl and o) for cl, o in zip(closed_flags, outs_raw, strict=True)]
                         arm_res[bk] = {
                             "n": len(items),
                             "effort": "medium",
                             "max_tokens": code_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
                             "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
+                            "closed_rate": round(float(np.mean(closed_flags)), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "closed_flags": closed_flags,
                             "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
@@ -658,7 +712,10 @@ def main(argv: list[str] | None = None) -> int:
                             for x in items
                         ]
                         raws, lens, freasons = _gen(prompts, max_new=code_cap, lr=lr, seed=seed, temp=temp)
-                        outs = list(
+                        closed_flags = [
+                            is_closed(parse_muse_generation(r)[1], fr) for r, fr in zip(raws, freasons, strict=True)
+                        ]
+                        outs_raw = list(
                             pool.map(
                                 _score_bcb,
                                 [
@@ -667,15 +724,18 @@ def main(argv: list[str] | None = None) -> int:
                                 ],
                             )
                         )
+                        outs = [int(cl and o) for cl, o in zip(closed_flags, outs_raw, strict=True)]
                         arm_res[bk] = {
                             "n": len(items),
                             "effort": "medium",
                             "max_tokens": code_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
                             "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
+                            "closed_rate": round(float(np.mean(closed_flags)), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "closed_flags": closed_flags,
                             "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
@@ -684,9 +744,12 @@ def main(argv: list[str] | None = None) -> int:
                         raws, lens, freasons = _gen(
                             [_render(x["prompt"], "low") for x in items], max_new=if_cap, lr=lr, seed=seed, temp=temp
                         )
+                        closed_flags = [
+                            is_closed(parse_muse_generation(r)[1], fr) for r, fr in zip(raws, freasons, strict=True)
+                        ]
                         outs = [
-                            int(verify_ifeval_row(parse_muse_generation(r)[1], x))
-                            for r, x in zip(raws, items, strict=True)
+                            int(cl and verify_ifeval_row(parse_muse_generation(r)[1], x))
+                            for r, cl, x in zip(raws, closed_flags, items, strict=True)
                         ]
                         arm_res[bk] = {
                             "n": len(items),
@@ -694,9 +757,11 @@ def main(argv: list[str] | None = None) -> int:
                             "max_tokens": if_cap,
                             "strict_pass1": round(float(np.mean(outs)), 4),
                             "stop_rate": round(float(np.mean([fr == "stop" for fr in freasons])), 4),
+                            "closed_rate": round(float(np.mean(closed_flags)), 4),
                             "mean_tokens": round(float(np.mean(lens)), 1),
                             "strict_outcomes": outs,
                             "outcomes": outs,
+                            "closed_flags": closed_flags,
                             "finish_reasons": freasons,
                         }
                         raw_dump[bk] = raws
@@ -709,6 +774,20 @@ def main(argv: list[str] | None = None) -> int:
                 pa = [v for bk in benches for v in seed_rep["candidate"][bk]["strict_outcomes"]]
                 pb = [v for bk in benches for v in seed_rep["base"][bk]["strict_outcomes"]]
                 seed_rep["paired_candidate_vs_base_pooled_strict"] = certify_paired(pa, pb)
+                # Also report strict paired delta ONLY on items where BOTH Base and Candidate closed naturally!
+                ca_bc: list[int] = []
+                ba_bc: list[int] = []
+                for bk in benches:
+                    b_cl = seed_rep["base"][bk]["closed_flags"]
+                    c_cl = seed_rep["candidate"][bk]["closed_flags"]
+                    b_o = seed_rep["base"][bk]["strict_outcomes"]
+                    c_o = seed_rep["candidate"][bk]["strict_outcomes"]
+                    for i_item in range(len(b_o)):
+                        if b_cl[i_item] and c_cl[i_item]:
+                            ca_bc.append(c_o[i_item])
+                            ba_bc.append(b_o[i_item])
+                if ca_bc:
+                    seed_rep["paired_both_closed_pooled_strict"] = certify_paired(ca_bc, ba_bc)
             results_by_seed[str(seed)] = seed_rep
 
     final = {**plan, "results_by_seed": results_by_seed, "elapsed_sec": round(time.time() - t0, 1)}

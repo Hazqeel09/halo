@@ -55,6 +55,39 @@ def _strip_boxed_balanced(text: str, repl: str = "[REDACTED]") -> str:
     return "".join(out)
 
 
+_SPELLED_INTS: dict[str, str] = {
+    "0": "zero",
+    "1": "one",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+    "10": "ten",
+    "11": "eleven",
+    "12": "twelve",
+    "13": "thirteen",
+    "14": "fourteen",
+    "15": "fifteen",
+    "16": "sixteen",
+    "17": "seventeen",
+    "18": "eighteen",
+    "19": "nineteen",
+    "20": "twenty",
+}
+_ORDINAL_MCQ: dict[str, tuple[str, ...]] = {
+    "A": ("first", "1st"),
+    "B": ("second", "2nd"),
+    "C": ("third", "3rd"),
+    "D": ("fourth", "4th"),
+    "E": ("fifth", "5th"),
+    "F": ("sixth", "6th"),
+}
+
+
 def sanitize_zero_hindsight_diagnostic(
     diagnostic: str,
     *,
@@ -62,7 +95,7 @@ def sanitize_zero_hindsight_diagnostic(
     max_words: int = 48,
 ) -> str:
     """Strip CoT channels (``<think>``, Muse ``to=self``), code fences, nested ``\\boxed{...}``, answer-leak phrases,
-    and exact or 1-character ``forbidden_answer`` tokens so Fork-SDPO receives strictly zero-hindsight diagnostics."""
+    and exact/spelled/fraction-decimal/spaced/ordinal ``forbidden_answer`` leaks so Fork-SDPO is strictly zero-hindsight."""
     cleaned = _THINK_BLOCK_RE.sub(" ", str(diagnostic or ""))
     cleaned = _MUSE_SELF_CHANNEL_RE.sub(" ", cleaned)
     cleaned = _MUSE_CTRL_TAG_RE.sub(" ", cleaned)
@@ -73,21 +106,42 @@ def sanitize_zero_hindsight_diagnostic(
         ans = str(forbidden_answer).strip()
         if len(ans) >= 2:
             cleaned = re.sub(re.escape(ans), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+            # Redact spaced-digit obfuscations (e.g. "4 2" for "42").
+            if ans.isdigit():
+                spaced = r"\s+".join(re.escape(ch) for ch in ans)
+                cleaned = re.sub(rf"(?<!\d){spaced}(?!\d)", "[REDACTED]", cleaned)
+            # Redact equivalent decimal form for simple fractions (e.g. "3/4" -> "0.75").
+            m_fr = re.fullmatch(r"([+-]?\d+)/(\d+)", ans)
+            if m_fr and int(m_fr.group(2)) != 0:
+                dec = f"{int(m_fr.group(1)) / int(m_fr.group(2)):.6g}"
+                if len(dec) >= 2:
+                    cleaned = re.sub(rf"(?<![0-9.]){re.escape(dec)}(?![0-9.])", "[REDACTED]", cleaned)
         elif len(ans) == 1:
             if ans.isalpha():
+                u_ans = ans.upper()
                 cleaned = re.sub(
                     rf"\b(?:option|choice|answer|letter)\s*\(?{re.escape(ans)}\)?\b",
                     "[REDACTED]",
                     cleaned,
                     flags=re.IGNORECASE,
                 )
-                cleaned = re.sub(rf"\b{re.escape(ans.upper())}\b", "[REDACTED]", cleaned)
+                cleaned = re.sub(rf"\b{re.escape(u_ans)}\b", "[REDACTED]", cleaned)
+                if u_ans in _ORDINAL_MCQ:
+                    ords = "|".join(_ORDINAL_MCQ[u_ans])
+                    cleaned = re.sub(
+                        rf"\b(?:{ords})\s+(?:option|choice|answer|letter)\b",
+                        "[REDACTED]",
+                        cleaned,
+                        flags=re.IGNORECASE,
+                    )
             else:
                 cleaned = re.sub(
                     rf"(?<![0-9A-Za-z_]){re.escape(ans)}(?![0-9A-Za-z_])",
                     "[REDACTED]",
                     cleaned,
                 )
+        if ans in _SPELLED_INTS:
+            cleaned = re.sub(rf"\b{_SPELLED_INTS[ans]}\b", "[REDACTED]", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     words = cleaned.split()
     if len(words) > max_words:

@@ -24,7 +24,11 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from scripts.ft_meta.audit_contamination import ContaminationAuditor, is_post_cutoff_date  # noqa: E402
+from scripts.ft_meta.audit_contamination import (  # noqa: E402
+    ContaminationAuditor,
+    is_blocked_benchmark_source_url,  # noqa: E402
+    is_post_cutoff_date,
+)
 from scripts.ft_meta.build_v8_broad_corpus import (  # noqa: E402
     CreditBudgetLedger,
     _extract_doc_snippet_from_markdown,
@@ -67,9 +71,11 @@ _CLEAN_TOPIC_REJECT_RE = re.compile(
 
 
 def is_blocked_url(url: str) -> bool:
-    """Reject paywalled homework mills and social video sites before extraction or Firecrawl fallback."""
+    """Reject paywalled homework mills, social video sites, and benchmark/contest mirrors before harvesting."""
     m = re.match(r"^https?://([^/]+)", (url or "").strip().lower())
     if not m:
+        return True
+    if is_blocked_benchmark_source_url(url):
         return True
     host = m.group(1)
     return any(host == dom or host.endswith("." + dom) for dom in BLOCKED_DOMAINS)

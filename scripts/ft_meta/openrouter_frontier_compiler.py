@@ -683,27 +683,37 @@ def layer5_semantic_paraphrase_audit(
             "content": f"Item A (Train):\n{train_text[:1500]}\n\nItem B (Sealed Eval):\n{sealed_text[:1500]}",
         },
     ]
-    raw = chat_complete_cached(
-        api_key=api_key,
-        model=model,
-        messages=messages,
-        ledger=ledger,
-        task="layer5_semantic_audit",
-        cache_dir=cache_dir,
-        max_tokens=160,
-        temperature=0.0,
-        reasoning_enabled=False,
-        response_format={"type": "json_object"},
-    )
+    try:
+        raw = chat_complete_cached(
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            ledger=ledger,
+            task="layer5_semantic_audit",
+            cache_dir=cache_dir,
+            max_tokens=160,
+            temperature=0.0,
+            reasoning_enabled=False,
+            response_format={"type": "json_object"},
+        )
+    except Exception as exc:
+        # Fail closed on budget exhaustion or API failure so borderline leaks are NEVER silently admitted!
+        return {
+            "same_problem": True,
+            "confidence": 1.0,
+            "fail_closed": True,
+            "reason": f"budget_or_api_fail_closed: {str(exc)[:120]}",
+        }
     parsed = _extract_json_object(raw) or {
         "same_problem": True,
         "confidence": 1.0,
+        "fail_closed": True,
         "reason": "unparseable_fail_closed",
     }
-    # Fail closed on unparseable judge reply so borderline leaks are never silently admitted!
     return {
         "same_problem": bool(parsed.get("same_problem", True)),
         "confidence": float(parsed.get("confidence", 1.0)),
+        "fail_closed": bool(parsed.get("fail_closed", False)),
         "reason": str(parsed.get("reason") or "")[:160],
     }
 

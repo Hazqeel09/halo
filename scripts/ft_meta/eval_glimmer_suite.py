@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -79,9 +80,13 @@ def _clean_math(text: str | None) -> str:
     if not text:
         return ""
     s = text.strip().strip("$").strip()
-    s = s.replace("{,}", "")
+    # Strip escaped dollar currency signs (e.g. \$50 -> 50) without touching math syntax.
+    s = s.replace("\\$", "")
+    # Strip thousands-grouping {, } ONLY before exact 3-digit groups (so 1{,}000 -> 1000, while 1{,}2 stays 1,2!).
+    s = re.sub(r"(?<=\d)\{,\}(?=\d{3}(?!\d))", "", s)
+    s = s.replace("{,}", ",")
     # Strip classic TeX {\rm ...}, {\bf ...} and nested LaTeX text/font wrappers cleanly.
-    for _ in range(3):
+    for _ in range(4):
         prev = s
         s = re.sub(r"\{\\(?:rm|bf|it|sf|tt)\s+([^{}]*)\}", r"\1", s)
         for pat in (
@@ -91,7 +96,7 @@ def _clean_math(text: str | None) -> str:
             r"\\;",
             r"\\!",
             r"\\:",
-            r"\\ ",
+            r"(?<!\\)\\ ",  # Escaped space only — NEVER eat the second backslash of a matrix row break `\\ `!
             r"\\quad",
             r"\\qquad",
             r"\\text\{([^{}]*)\}",
@@ -107,17 +112,34 @@ def _clean_math(text: str | None) -> str:
             s = re.sub(pat, r"\1" if "([^{}]*)" in pat else "", s)
         if s == prev:
             break
-    # Normalize single-token braced subscripts (e.g. 52_{8} -> 52_8, 204_{5} -> 204_5).
-    s = re.sub(r"_\{([0-9A-Za-z]+)\}", r"_\1", s)
+    # Normalize brace-less LaTeX commands (\dfrac/\tfrac -> \frac, \frac 59 / \frac9{19} / \dfrac1x, 5\sqrt5).
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
-    s = re.sub(r"\\frac(\d)(\d)", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\frac\s+(\d)\s+(\d)(?!\d)", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\frac\s+(\d)(\d)(?!\d)", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])\s*\{([^{}]+)\}", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*([0-9a-zA-Z])(?![0-9a-zA-Z])", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])([0-9a-zA-Z])(?![0-9a-zA-Z])", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\sqrt\s+([0-9a-zA-Z])(?![0-9a-zA-Z])", r"\\sqrt{\1}", s)
+    s = re.sub(r"\\sqrt([0-9a-zA-Z])(?![0-9a-zA-Z])", r"\\sqrt{\1}", s)
+    # Normalize degree notation (90^{\circ}, 90^\circ, 90°) and single-token braced subscripts (52_{8} -> 52_8).
+    s = re.sub(r"\^\{?\\circ\}?", "°", s)
+    s = re.sub(r"_\{([0-9A-Za-z]+)\}", r"_\1", s)
     return s.replace(" ", "").rstrip(".")
 
 
+_INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
+_VAR_LHS_RE = re.compile(r"^(?:\\[a-zA-Z]+|[a-zA-Z])(?:_\{?[0-9a-zA-Z\\]+\}?)?(?:/[a-zA-Z0-9_\\]+)?$")
+_INEQ_RE = re.compile(r"(?:\\le|\\ge|\\leq|\\geq|\\ne|<|>)")
+_DECIMAL_PLACES_RE = re.compile(r"^[+-]?\d+\.(\d+)$")
+_PROSE_UNITS = (
+    "inches|inch|feet|foot|ft|miles|mile|yards|yard|meters|meter|metres|metre|seconds|second|hours|hour|"
+    "minutes|minute|days|day|years|year|degrees|degree|dollars|dollar|cents|cent|units|unit|squareunits|"
+    "cubicinches|squareinches|percent|pct"
+)
 _MULTI_CHAR_SI_UNITS = (
     "kg|mg|cm|mm|km|um|nm|ms|us|ns|min|hr|yr|kN|MN|kJ|MJ|eV|keV|MeV|GeV|TeV|kW|MW|mW|Pa|kPa|MPa|GPa|atm|bar|"
     "Hz|kHz|MHz|GHz|mV|kV|mA|uA|mC|uC|uF|nF|pF|mH|uH|mT|uT|mol|mmol|rad|sr|deg|Ohm|ohm|mL|ly|pc|AU|amu|Da|"
-    "cal|kcal|erg|dyn|Wb|lm|lx|Bq|Gy|Sv"
+    f"cal|kcal|erg|dyn|Wb|lm|lx|Bq|Gy|Sv|{_PROSE_UNITS}"
 )
 _SINGLE_CHAR_SI_UNITS = "m|s|g|N|J|W|V|A|C|F|H|T|K|L|h"
 _ANY_SI_UNIT = f"(?:{_MULTI_CHAR_SI_UNITS}|{_SINGLE_CHAR_SI_UNITS})"
@@ -130,14 +152,15 @@ _COMPOUND_OR_MULTI_UNIT_RE = re.compile(
 _EXPLICIT_SEP_UNIT_RE = re.compile(
     rf"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:{_ANY_SI_UNIT}{_UNIT_EXP}(?:/{_ANY_SI_UNIT}{_UNIT_EXP})?)"
 )
-_RAW_UNIT_SEP_RE = re.compile(r"\d(?:\^\{?[+-]?\d+\}?)?(?:\s|\\,|\\;|\\:|\\!|\\text\{|\\mathrm\{)+[a-zA-Z]")
+_RAW_UNIT_SEP_RE = re.compile(r"\d(?:\^\{?[+-]?\d+\}?)?(?:\s|\\,|\\;|\\:|\\!|\\text\{|\\mathrm\{|\\mbox\{)+[a-zA-Z]")
 
 
 def _parse_numeric_value(
     s: str, *, allow_trailing_units: bool = False, has_explicit_unit_sep: bool = False
 ) -> float | None:
     """Parse a clean numeric or LaTeX scientific-notation string (e.g. ``4.86\\cdot10^{4}``) into float64."""
-    t = s.replace("\\%", "").rstrip("%").replace(",", "").strip()
+    # Only strip thousands commas before exact 3-digit groups so "1,2" is NEVER parsed as 12!
+    t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s.replace("\\%", "").rstrip("%").strip())
     if not t:
         return None
     # Normalize LaTeX scientific notation: 4.86\cdot10^{4} or 4.86\times10^{-3} -> 4.86e4 / 4.86e-3
@@ -153,8 +176,8 @@ def _parse_numeric_value(
     except ValueError:
         pass
     if allow_trailing_units:
-        # Match ONLY validated SI/physics units (never math variables like x, i, e, n, pi!). Single-letter SI units
-        # (m, s, g, ...) require an explicit separator (space, \,, \text{}, \mathrm{}) in the raw prediction.
+        # Match ONLY validated SI/physics/prose units (never math variables like x, i, e, n, pi!). Single-letter SI
+        # units (m, s, g, ...) require an explicit separator (space, \,, \text{}, \mathrm{}, \mbox{}) in the raw text.
         m = _COMPOUND_OR_MULTI_UNIT_RE.fullmatch(t)
         if m is None and has_explicit_unit_sep:
             m = _EXPLICIT_SEP_UNIT_RE.fullmatch(t)
@@ -167,52 +190,117 @@ def _parse_numeric_value(
     return None
 
 
-def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> bool:
-    """Deterministic exact, numeric, and symbolic (SymPy) equivalence check for math and physics answers."""
-    cp, cg = _clean_math(pred), _clean_math(gold)
-    if not cp or not cg:
-        return False
-    # Handle valid trailing reformulations like "3<\lambda\le 4, i.e. \lambda\in(3,4]" or "i.e. the range is (2,\infty)"
-    # when the ground truth contains no "i.e.".
-    if "i.e." not in cg.lower() and re.search(r"i\.e\.", cp, flags=re.IGNORECASE):
-        tail = re.split(r"i\.e\.", cp, flags=re.IGNORECASE)[-1]
-        tail = re.sub(r"^(?:therangeis|theintervalis|thesolutionis|so|hence|thus)", "", tail, flags=re.IGNORECASE)
-        if tail:
-            cp = tail
-    # Handle set/interval membership wrappers like "x\in\{3,5,7\}" or "\lambda\in(3,4]" vs "3,5,7" or "(3,4]".
-    if "\\in" not in cg and "\\in" in cp:
-        in_parts = cp.split("\\in")
-        if len(in_parts) == 2 and in_parts[1]:
+def _strip_validated_prefix(expr: str, other: str) -> str:
+    """Strip sound symbolic/inequality wrappers (``x = val``, ``x \\in {set}``, ``3<x<=4 i.e. (3,4]``, consistent
+    chained ``\\approx``) WITHOUT allowing adversarial hacks like ``0 i.e. 42``, ``y \\in 42``, or ``x = 0 = 42``."""
+    out = expr
+    # 1. Valid trailing reformulation ONLY when prefix is an inequality/relation (NEVER bare number like "0 i.e. 42").
+    if "i.e." not in other.lower() and re.search(r"i\.e\.", out, flags=re.IGNORECASE):
+        ie_parts = re.split(r"i\.e\.", out, maxsplit=1, flags=re.IGNORECASE)
+        if len(ie_parts) == 2 and _INEQ_RE.search(ie_parts[0]):
+            tail = re.sub(
+                r"^(?:therangeis|theintervalis|thesolutionis|so|hence|thus)", "", ie_parts[1], flags=re.IGNORECASE
+            )
+            if tail:
+                out = tail
+    # 2. Set/interval membership ONLY when LHS is a valid variable AND RHS is a set/interval (NEVER "y \in 42").
+    if "\\in" not in other and "\\in" in out:
+        in_parts = out.split("\\in")
+        if len(in_parts) == 2 and _VAR_LHS_RE.fullmatch(in_parts[0]) and in_parts[1]:
             rhs = in_parts[1]
-            if rhs.startswith("\\{") and rhs.endswith("\\}") and not (cg.startswith("\\{") and cg.endswith("\\}")):
-                rhs = rhs[2:-2]
-            cp = rhs
-    # Handle valid model responses like "\boxed{x = 42}", "\boxed{V_2/V_1 = 4.5}", "\boxed{\approx 7.5}", or
-    # "\boxed{T \approx 4.86 \cdot 10^4}" when the ground-truth answer contains no relation symbol.
+            if rhs.startswith(("\\{", "(", "[")):
+                if (
+                    rhs.startswith("\\{")
+                    and rhs.endswith("\\}")
+                    and not (other.startswith("\\{") and other.endswith("\\}"))
+                ):
+                    rhs = rhs[2:-2]
+                out = rhs
+    # 3. Single equation assignment (e.g. "m_{\max}=n^2-n-1" or "T\approx 4.86e4") OR consistent chained \approx.
     rel_pat = r"(?:\\approx|\\simeq|\\sim|=)"
-    if not re.search(rel_pat, cg) and re.search(rel_pat, cp):
-        parts = re.split(rel_pat, cp)
-        if len(parts) >= 2 and all("," not in p and ";" not in p for p in parts[:-1]) and parts[-1]:
-            cp = parts[-1]
+    if not re.search(rel_pat, other) and re.search(rel_pat, out):
+        parts = re.split(rel_pat, out)
+        if len(parts) == 2 and parts[1]:
+            lhs = parts[0]
+            if not lhs or _VAR_LHS_RE.fullmatch(lhs):
+                out = parts[1]
+        elif len(parts) >= 3 and parts[-1] and all("," not in p and ";" not in p for p in parts[:-1]):
+            # Allow chained approximations ONLY when "=" is NOT chaining inconsistent values and every intermediate
+            # numeric value agrees with the final value within 2% (e.g. "x\approx 1.30 m\approx 1.3", NOT "x=0=42"!).
+            if "=" not in out:
+                lhs_ok = (not parts[0]) or bool(_VAR_LHS_RE.fullmatch(parts[0]))
+                f_last = _parse_numeric_value(parts[-1], allow_trailing_units=True, has_explicit_unit_sep=True)
+                if lhs_ok and f_last is not None:
+                    consistent = True
+                    for mid in parts[1:-1]:
+                        f_mid = _parse_numeric_value(mid, allow_trailing_units=True, has_explicit_unit_sep=True)
+                        if f_mid is None or (
+                            abs(f_mid - f_last) > 0.02 * max(abs(f_last), 1e-12)
+                            and not (f_last == 0.0 and f_mid == 0.0)
+                        ):
+                            consistent = False
+                            break
+                    if consistent:
+                        out = parts[-1]
+    return out
+
+
+def _has_unit_sep(raw: str | None) -> bool:
+    return bool(
+        raw
+        and (
+            _RAW_UNIT_SEP_RE.search(raw) or re.search(r"\d(?:\^\{?[+-]?\d+\}?)?(?:\s|\\,|\\;)*\{\\rm\s+[a-zA-Z]", raw)
+        )
+    )
+
+
+def math_equal(
+    pred: str | None,
+    gold: str | None,
+    *,
+    rel_tol: float = 1e-6,
+    allow_decimal_rounding: bool = False,
+) -> bool:
+    """Deterministic exact, numeric, and symbolic (SymPy) equivalence check for math and physics answers.
+
+    Enforces exact integer equality (``1000000 != 1000001``), exact zero matching (``0 != 1e-9``), strictly relative
+    tolerance for non-zero floats (no ``max(1.0, |g|)`` loophole on small physical constants), and symmetric LaTeX
+    normalization across both ``pred`` and ``gold``.
+    """
+    cp_raw, cg_raw = _clean_math(pred), _clean_math(gold)
+    if not cp_raw or not cg_raw:
+        return False
+    cp = _strip_validated_prefix(cp_raw, cg_raw)
+    cg = _strip_validated_prefix(cg_raw, cp)
     if cp == cg:
         return True
-    fg = _parse_numeric_value(cg, allow_trailing_units=False)
+    # Symmetric degree stripping when one side carries ° and the other is bare numeric/symbolic (90 vs 90^\circ).
+    if cp.endswith("°") != cg.endswith("°") and cp.rstrip("°") == cg.rstrip("°"):
+        return True
+    # Pure integer exactness: two integer literals MUST match identically (never accept 1000000 == 1000001!).
+    cp_no_commas = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", cp)
+    cg_no_commas = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", cg)
+    if _INT_LITERAL_RE.fullmatch(cp_no_commas) and _INT_LITERAL_RE.fullmatch(cg_no_commas):
+        return int(cp_no_commas) == int(cg_no_commas)
+
+    fg = _parse_numeric_value(cg, allow_trailing_units=True, has_explicit_unit_sep=_has_unit_sep(gold))
     if fg is not None:
-        has_sep = bool(
-            pred
-            and (
-                _RAW_UNIT_SEP_RE.search(pred)
-                or re.search(r"\d(?:\^\{?[+-]?\d+\}?)?(?:\s|\\,|\\;)*\{\\rm\s+[a-zA-Z]", pred)
-            )
-        )
-        fp = _parse_numeric_value(cp, allow_trailing_units=True, has_explicit_unit_sep=has_sep)
-        if fp is not None and abs(fp - fg) <= rel_tol * max(1.0, abs(fg)):
-            return True
+        fp = _parse_numeric_value(cp, allow_trailing_units=True, has_explicit_unit_sep=_has_unit_sep(pred))
+        if fp is not None:
+            if fg == 0.0:
+                return fp == 0.0
+            tol = rel_tol * abs(fg)
+            if allow_decimal_rounding:
+                m_dec = _DECIMAL_PLACES_RE.fullmatch(cg_no_commas)
+                if m_dec:
+                    tol = max(tol, 0.55 * (10.0 ** (-len(m_dec.group(1)))))
+            if abs(fp - fg) <= tol:
+                return True
     if sp is not None:
         try:
 
             def _to_expr(expr: str):
-                e2 = expr.replace(",", "")
+                e2 = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", expr.rstrip("°"))
                 # Expand nested LaTeX constructs bottom-up (sqrt, braced powers, nested frac) before SymPy parsing.
                 for _ in range(6):
                     prev = e2
@@ -228,21 +316,44 @@ def math_equal(pred: str | None, gold: str | None, *, rel_tol: float = 1e-6) -> 
                 e2 = re.sub(r"(\))(\d|[a-zA-Z(])", r"\1*\2", e2)
                 return sp.sympify(e2)
 
-            diff_expr = sp.simplify(_to_expr(cp) - _to_expr(cg))
+            ep, eg = _to_expr(cp), _to_expr(cg)
+            diff_expr = sp.simplify(ep - eg)
             if diff_expr == 0:
                 return True
-            if rel_tol > 1e-6:
-                val_p = complex(sp.N(_to_expr(cp)))
-                val_g = complex(sp.N(_to_expr(cg)))
-                if (
-                    abs(val_p.imag) < 1e-9
-                    and abs(val_g.imag) < 1e-9
-                    and abs(val_p.real - val_g.real) <= rel_tol * max(1.0, abs(val_g.real))
-                ):
-                    return True
+            if rel_tol > 1e-6 or allow_decimal_rounding:
+                val_p = complex(sp.N(ep))
+                val_g = complex(sp.N(eg))
+                if abs(val_p.imag) < 1e-9 and abs(val_g.imag) < 1e-9:
+                    if val_g.real == 0.0:
+                        return val_p.real == 0.0
+                    tol = rel_tol * abs(val_g.real)
+                    if allow_decimal_rounding:
+                        m_dec = _DECIMAL_PLACES_RE.fullmatch(cg_no_commas)
+                        if m_dec:
+                            tol = max(tol, 0.55 * (10.0 ** (-len(m_dec.group(1)))))
+                    if abs(val_p.real - val_g.real) <= tol:
+                        return True
         except Exception:
             pass
     return False
+
+
+def is_closed(content: str, finish_reason: str | None) -> bool:
+    """Single canonical completion-closure predicate shared across ALL evaluators.
+
+    Requires BOTH non-empty user-facing output AND natural stop termination (``finish_reason == 'stop'``), preventing
+    mid-``to=user`` token-cap truncations from being miscounted as closed completions.
+    """
+    return bool((content or "").strip()) and finish_reason == "stop"
+
+
+def sort_indices_by_length(prompts: Sequence[str]) -> tuple[list[int], list[int]]:
+    """Deterministic prompt-length permutation ``(order, inv_order)`` for stable batch-layout vLLM generation."""
+    order = sorted(range(len(prompts)), key=lambda i: (len(prompts[i]), i))
+    inv = [0] * len(order)
+    for pos, orig in enumerate(order):
+        inv[orig] = pos
+    return order, inv
 
 
 def parse_muse_generation(raw_with_special: str) -> tuple[str, str]:
@@ -274,19 +385,33 @@ def extract_python_code(text: str) -> str:
 
 
 def run_python_script(script: str, timeout_sec: float = 3.0) -> bool:
+    """Tamper-resistant Python execution runner using an isolated temp-file harness + cryptographic pass sentinel.
+
+    Calling ``sys.exit(0)``, ``os._exit(0)``, or ``quit()`` exits before the harness prints the unique random sentinel
+    and therefore strictly FAILS verification.
+    """
+    sentinel = f"__HALO_PASS_{secrets.token_hex(16)}__"
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=True) as f:
-            f.write(script)
-            f.flush()
+        with tempfile.TemporaryDirectory() as td:
+            user_file = Path(td) / "solution_and_tests.py"
+            harness_file = Path(td) / "harness.py"
+            user_file.write_text(script, encoding="utf-8")
+            harness_file.write_text(
+                "import runpy, sys\n"
+                f"runpy.run_path({str(user_file)!r}, run_name='__main__')\n"
+                f"sys.stdout.write('\\n' + {sentinel!r} + '\\n')\n"
+                "sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
             res = subprocess.run(
-                [sys.executable, "-I", f.name],
+                [sys.executable, "-I", str(harness_file)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
                 check=False,
             )
-            return res.returncode == 0
+            return res.returncode == 0 and sentinel in res.stdout.splitlines()
     except Exception:
         return False
 
@@ -320,12 +445,11 @@ def extract_mcq_letter(content: str, reasoning: str) -> str | None:
         m_upper = re.search(r"\b([A-J])\b", cleaned)
         if m_upper:
             return m_upper.group(1)
-        m = re.search(r"\b([A-J])\b", cleaned.upper())
-        if m:
-            return m.group(1)
-        m2 = re.search(r"([A-J])", cleaned.upper())
-        if m2:
-            return m2.group(1)
+        # Allow compact option tags like "B2" or "(C)" while NEVER grabbing letters inside prose ("None of the above")!
+        m_tag = re.fullmatch(r"[\s\(\)\[\].:$]*([A-J])\d+[\s\(\)\[\].:$]*", cleaned)
+        if m_tag:
+            return m_tag.group(1)
+        return None
     m3 = re.findall(r"(?:answer is|option|choice)\s*\(?([A-J])\)?", content, flags=re.IGNORECASE)
     return m3[-1].upper() if m3 else None
 
@@ -563,6 +687,8 @@ def _count_sentences(text: str) -> int:
 def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, Any]) -> bool:
     """Exact pure-Python verifier for ALL 25 official Google IFEval programmatic constraints."""
     text = response.strip()
+    if not text:
+        return False
     if instruction_id == "punctuation:no_comma":
         return "," not in text
     if instruction_id == "length_constraints:number_words":
@@ -656,7 +782,7 @@ def verify_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, 
             return False
         return text.lower().startswith(pr)
     if instruction_id == "combination:two_responses":
-        parts = [p.strip() for p in re.split(r"(?<!\*)\*{6}(?!\*)", text)]
+        parts = [p.strip() for p in re.split(r"\*{6,}", text)]
         return len(parts) == 2 and bool(parts[0]) and bool(parts[1]) and parts[0].lower() != parts[1].lower()
     if instruction_id == "language:response_language":
         return _detect_response_language(text, str(kw.get("language") or ""))
@@ -684,7 +810,19 @@ def select_ifeval_items(rows: list[dict[str, Any]], limit: int = 128) -> list[di
     return out
 
 
-def _vllm_complete_batch(
+def grader_harness_sha256() -> str:
+    """Deterministic SHA-256 digest of the canonical grading scripts, logged in every evaluation report."""
+    h = hashlib.sha256()
+    here = Path(__file__).resolve().parent
+    for fname in ("eval_glimmer_suite.py", "eval_frontier_2026_vllm.py"):
+        fp = here / fname
+        if fp.exists():
+            h.update(fname.encode("utf-8"))
+            h.update(fp.read_bytes())
+    return h.hexdigest()
+
+
+def _vllm_complete_batch_with_reasons(
     vllm_url: str,
     model_name: str,
     prompts: list[str],
@@ -695,12 +833,14 @@ def _vllm_complete_batch(
     top_p: float = 0.95,
     seed: int = 42,
     stop_ids: list[int] | None = None,
-) -> list[str]:
-    """Query an OpenAI-compatible vLLM ``/v1/completions`` endpoint using pure stdlib HTTP."""
+) -> tuple[list[str], list[str]]:
+    """Query an OpenAI-compatible vLLM ``/v1/completions`` endpoint using pure stdlib HTTP, returning finish_reasons."""
+    order, inv = sort_indices_by_length(prompts)
+    ordered_prompts = [prompts[i] for i in order]
     endpoint = vllm_url.rstrip("/") + "/v1/completions"
     payload: dict[str, Any] = {
         "model": model_name,
-        "prompt": prompts,
+        "prompt": ordered_prompts,
         "max_tokens": max_new,
         "temperature": temperature if do_sample else 0.0,
         "top_p": top_p if do_sample else 1.0,
@@ -718,7 +858,36 @@ def _vllm_complete_batch(
     with urllib.request.urlopen(req, timeout=600) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     choices = sorted(data["choices"], key=lambda c: int(c.get("index", 0)))
-    return [str(c.get("text", "")) for c in choices]
+    texts = [str(choices[inv[i]].get("text", "")) for i in range(len(prompts))]
+    reasons = [str(choices[inv[i]].get("finish_reason") or "unknown") for i in range(len(prompts))]
+    return texts, reasons
+
+
+def _vllm_complete_batch(
+    vllm_url: str,
+    model_name: str,
+    prompts: list[str],
+    *,
+    max_new: int,
+    do_sample: bool,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    seed: int = 42,
+    stop_ids: list[int] | None = None,
+) -> list[str]:
+    """Query an OpenAI-compatible vLLM ``/v1/completions`` endpoint using pure stdlib HTTP."""
+    texts, _reasons = _vllm_complete_batch_with_reasons(
+        vllm_url,
+        model_name,
+        prompts,
+        max_new=max_new,
+        do_sample=do_sample,
+        temperature=temperature,
+        top_p=top_p,
+        seed=seed,
+        stop_ids=stop_ids,
+    )
+    return texts
 
 
 def certify_paired(
@@ -1038,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
         "adapter_path": args.adapter_path,
         "vllm_url": vllm_url,
         "seeds": list(seeds),
+        "grader_sha256": grader_harness_sha256(),
     }
 
     def _generate_batch(
@@ -1047,9 +1217,9 @@ def main(argv: list[str] | None = None) -> int:
         max_new: int,
         do_sample: bool,
         seed: int = 42,
-    ) -> tuple[list[str], list[list[int]]]:
+    ) -> tuple[list[str], list[list[int]], list[str]]:
         if vllm_url:
-            texts = _vllm_complete_batch(
+            texts, reasons = _vllm_complete_batch_with_reasons(
                 vllm_url,
                 vllm_model,
                 batch_txt,
@@ -1059,9 +1229,11 @@ def main(argv: list[str] | None = None) -> int:
                 stop_ids=stop_ids,
             )
             tok_lists = [tokenizer.encode(t, add_special_tokens=False) for t in texts]
-            return texts, tok_lists
+            return texts, tok_lists, reasons
         assert model is not None
-        enc = tokenizer(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=max_length).to(
+        order, inv = sort_indices_by_length(batch_txt)
+        ordered_txt = [batch_txt[i] for i in order]
+        enc = tokenizer(ordered_txt, return_tensors="pt", padding=True, truncation=True, max_length=max_length).to(
             "cuda:0"
         )
         in_len = enc["input_ids"].shape[1]
@@ -1076,13 +1248,21 @@ def main(argv: list[str] | None = None) -> int:
             gen_kwargs["top_p"] = 0.95
         with torch.inference_mode():
             gen = model.generate(**enc, **gen_kwargs)
-        texts = []
-        tok_lists = []
-        for j in range(len(batch_txt)):
+        texts_ord: list[str] = []
+        toks_ord: list[list[int]] = []
+        reasons_ord: list[str] = []
+        for j in range(len(ordered_txt)):
             out_ids = _trim(gen[j, in_len:])
-            tok_lists.append(out_ids.tolist())
-            texts.append(tokenizer.decode(out_ids, skip_special_tokens=False))
-        return texts, tok_lists
+            tlist = out_ids.tolist()
+            toks_ord.append(tlist)
+            texts_ord.append(tokenizer.decode(out_ids, skip_special_tokens=False))
+            hit_stop = bool(tlist and tlist[-1] in stop_set) or len(tlist) < max_new
+            reasons_ord.append("stop" if hit_stop else "length")
+        return (
+            [texts_ord[inv[i]] for i in range(len(batch_txt))],
+            [toks_ord[inv[i]] for i in range(len(batch_txt))],
+            [reasons_ord[inv[i]] for i in range(len(batch_txt))],
+        )
 
     def _eval_math_greedy(items: list[dict[str, Any]], *, effort: str, max_new: int) -> dict[str, Any]:
         prompts = [
@@ -1096,26 +1276,29 @@ def main(argv: list[str] | None = None) -> int:
         outcomes: list[int] = []
         strict_outcomes: list[int] = []
         tok_lens: list[int] = []
-        content_closed = 0
+        closed_flags: list[bool] = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            raws, tids = _generate_batch(batch_txt, max_length=1024, max_new=max_new, do_sample=False)
-            for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
+            raws, tids, freasons = _generate_batch(batch_txt, max_length=1024, max_new=max_new, do_sample=False)
+            for j, (raw_sp, out_toks, fr) in enumerate(zip(raws, tids, freasons, strict=True)):
                 tok_lens.append(len(out_toks))
                 reasoning, content = parse_muse_generation(raw_sp)
-                if content.strip():
-                    content_closed += 1
-                pred_strict = extract_boxed(content)
-                pred = pred_strict or extract_boxed(reasoning)
+                closed = is_closed(content, fr)
+                closed_flags.append(closed)
+                pred_strict = extract_boxed(content) if closed else None
+                pred = extract_boxed(content) or extract_boxed(reasoning)
                 gold = items[start + j]["answer"]
                 outcomes.append(1 if math_equal(pred, gold) else 0)
-                strict_outcomes.append(1 if (pred_strict is not None and math_equal(pred_strict, gold)) else 0)
+                strict_outcomes.append(
+                    1 if (closed and pred_strict is not None and math_equal(pred_strict, gold)) else 0
+                )
         n_tot = max(1, len(items))
         return {
             "n": len(items),
             "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,
             "strict_content_boxed_pass1": round(float(np.mean(strict_outcomes)), 4) if strict_outcomes else 0.0,
-            "content_closed_rate": round(content_closed / n_tot, 4),
+            "content_closed_rate": round(sum(closed_flags) / n_tot, 4),
+            "closed_flags": closed_flags,
             "correct": int(sum(outcomes)),
             "mean_tokens": round(float(np.mean(tok_lens)), 1) if tok_lens else 0.0,
             "outcomes": outcomes,
@@ -1143,7 +1326,9 @@ def main(argv: list[str] | None = None) -> int:
             hits = [[0] * args.pass_k for _ in range(len(items))]
             for start in range(0, len(flat_txt), args.batch_size):
                 batch_txt = flat_txt[start : start + args.batch_size]
-                raws, tids = _generate_batch(batch_txt, max_length=1024, max_new=max_new, do_sample=True, seed=seed)
+                raws, tids, _freasons = _generate_batch(
+                    batch_txt, max_length=1024, max_new=max_new, do_sample=True, seed=seed
+                )
                 for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
                     if s_idx == 0:
                         all_tok_lists.append(out_toks)
@@ -1224,25 +1409,26 @@ def main(argv: list[str] | None = None) -> int:
             outcomes_g: list[int] = []
             strict_g: list[int] = []
             tok_lens_g: list[int] = []
-            closed_g = 0
+            closed_flags_g: list[bool] = []
             for start in range(0, len(prompts), args.batch_size):
                 batch_txt = prompts[start : start + args.batch_size]
-                raws, tids = _generate_batch(batch_txt, max_length=2048, max_new=max_new, do_sample=False)
-                for j, (raw_sp, out_toks) in enumerate(zip(raws, tids, strict=True)):
+                raws, tids, freasons = _generate_batch(batch_txt, max_length=2048, max_new=max_new, do_sample=False)
+                for j, (raw_sp, out_toks, fr) in enumerate(zip(raws, tids, freasons, strict=True)):
                     tok_lens_g.append(len(out_toks))
                     reasoning, content = parse_muse_generation(raw_sp)
-                    if content.strip():
-                        closed_g += 1
+                    closed = is_closed(content, fr)
+                    closed_flags_g.append(closed)
                     gold = str(items[start + j]["answer"]).strip().upper()
                     pred = extract_mcq_letter(content, reasoning)
-                    pred_strict = extract_mcq_letter(content, "")
+                    pred_strict = extract_mcq_letter(content, "") if closed else None
                     outcomes_g.append(1 if pred == gold else 0)
-                    strict_g.append(1 if pred_strict == gold else 0)
+                    strict_g.append(1 if (closed and pred_strict == gold) else 0)
             return {
                 "n": len(items),
                 "pass_at_1": round(float(np.mean(outcomes_g)), 4) if outcomes_g else 0.0,
                 "strict_content_boxed_pass1": round(float(np.mean(strict_g)), 4) if strict_g else 0.0,
-                "content_closed_rate": round(closed_g / max(1, len(items)), 4),
+                "content_closed_rate": round(sum(closed_flags_g) / max(1, len(items)), 4),
+                "closed_flags": closed_flags_g,
                 "mean_tokens": round(float(np.mean(tok_lens_g)), 1) if tok_lens_g else 0.0,
                 "correct": int(sum(outcomes_g)),
                 "outcomes": outcomes_g,
@@ -1268,9 +1454,12 @@ def main(argv: list[str] | None = None) -> int:
         outcomes: list[int] = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            raws, _tids = _generate_batch(batch_txt, max_length=640, max_new=512, do_sample=False)
-            for j, raw_sp in enumerate(raws):
+            raws, _tids, freasons = _generate_batch(batch_txt, max_length=640, max_new=512, do_sample=False)
+            for j, (raw_sp, fr) in enumerate(zip(raws, freasons, strict=True)):
                 _r, content = parse_muse_generation(raw_sp)
+                if not is_closed(content, fr):
+                    outcomes.append(0)
+                    continue
                 code = extract_python_code(content)
                 row = items[start + j]
                 entry = row["entry_point"]
@@ -1301,10 +1490,10 @@ def main(argv: list[str] | None = None) -> int:
         outcomes = []
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            raws, _tids = _generate_batch(batch_txt, max_length=1024, max_new=512, do_sample=False)
-            for j, raw_sp in enumerate(raws):
+            raws, _tids, freasons = _generate_batch(batch_txt, max_length=1024, max_new=512, do_sample=False)
+            for j, (raw_sp, fr) in enumerate(zip(raws, freasons, strict=True)):
                 reasoning, content = parse_muse_generation(raw_sp)
-                pred = extract_mcq_letter(content, reasoning)
+                pred = extract_mcq_letter(content, reasoning) if is_closed(content, fr) else None
                 outcomes.append(1 if pred == str(items[start + j]["answer"]).strip().upper() else 0)
         report["mmlu_pro_greedy"] = {
             "n": len(items),
@@ -1322,14 +1511,14 @@ def main(argv: list[str] | None = None) -> int:
         atem_leak = 0
         for start in range(0, len(prompts), args.batch_size):
             batch_txt = prompts[start : start + args.batch_size]
-            raws, _tids = _generate_batch(batch_txt, max_length=1024, max_new=768, do_sample=False)
-            for j, raw_sp in enumerate(raws):
+            raws, _tids, freasons = _generate_batch(batch_txt, max_length=1024, max_new=768, do_sample=False)
+            for j, (raw_sp, fr) in enumerate(zip(raws, freasons, strict=True)):
                 _r, content = parse_muse_generation(raw_sp)
                 if "\\boxed{" in content:
                     boxed_leak += 1
                 if "<atem:" in content:
                     atem_leak += 1
-                outcomes.append(1 if verify_ifeval_row(content, items[start + j]) else 0)
+                outcomes.append(1 if (is_closed(content, fr) and verify_ifeval_row(content, items[start + j])) else 0)
         report["ifeval_greedy"] = {
             "n": len(items),
             "pass_at_1": round(float(np.mean(outcomes)), 4) if outcomes else 0.0,

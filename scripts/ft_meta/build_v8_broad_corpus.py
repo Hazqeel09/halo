@@ -497,12 +497,29 @@ def generate_formal_logic_sat_tasks(n_items: int, *, seed: int = 2026) -> list[d
 # --------------------------------------------------------------------------- Stream 4: Post-Cutoff DeepSearch Grounding
 
 
-def verify_deepsearch_with_diagnostic(content: str, spec_json: str) -> tuple[float, str]:
+_PROMPT_ECHO_MARKERS = (
+    "answer strictly from the 2026 documents below",
+    "published 2026-",
+    "if unsupported, state 'insufficient evidence'",
+)
+
+
+def verify_deepsearch_with_diagnostic(
+    content: str, spec_json: str, *, prompt_text: str | None = None
+) -> tuple[float, str]:
     """Deterministic verifier for multi-doc DeepSearch citation grounding & calibrated unanswerable abstention."""
     if not content or not content.strip():
         return 0.0, "DeepSearchError: empty response."
     if _BOXED_OR_ATEM_LEAK_RE.search(content):
         return 0.0, "LeakError: forbidden \\boxed{} or <atem: tag in DeepSearch synthesis."
+    low = content.lower()
+    if any(marker in low for marker in _PROMPT_ECHO_MARKERS):
+        return 0.0, "EchoError: response echoed raw prompt/document headers instead of synthesizing an answer."
+    if prompt_text:
+        p_norm = re.sub(r"\s+", " ", prompt_text.strip().lower())
+        c_norm = re.sub(r"\s+", " ", low)
+        if len(c_norm) >= 120 and c_norm in p_norm:
+            return 0.0, "EchoError: response copied raw prompt text verbatim."
     spec = json.loads(spec_json)
     cited = {f"doc_{m}" for m in _CITATION_RE.findall(content)}
     valid_docs = set(spec.get("valid_docs", spec.get("required_docs", [])))
@@ -513,11 +530,13 @@ def verify_deepsearch_with_diagnostic(content: str, spec_json: str) -> tuple[flo
         if _ABSTAIN_RE.search(content):
             return 1.0, "OK"
         return 0.0, "CalibrationError: documents lack the requested fact; state 'Insufficient evidence'."
-    low = content.lower()
+    req_docs = set(spec.get("required_docs", []))
+    # Reject shotgun citation stuffing (citing all 4-6 documents to game required_docs).
+    if len(valid_docs) >= 4 and len(req_docs) <= 2 and len(cited) >= len(valid_docs):
+        return 0.0, "ShotgunCitationError: cited every document indiscriminately instead of supporting sources."
     missing_facts = [f for f in spec.get("required_facts", []) if str(f).lower() not in low]
     if missing_facts:
         return 0.0, f"FactError: missing grounded fact(s) {missing_facts[:2]}."
-    req_docs = set(spec.get("required_docs", []))
     missing_docs = sorted(req_docs - cited)
     if missing_docs:
         return 0.0, f"CitationError: missing required citation(s) {missing_docs[:2]}."
@@ -1326,12 +1345,16 @@ def generate_ifeval_diverse_longform_train_tasks(
 
 
 def verify_ifeval_with_diagnostic(content: str, spec_json: str) -> tuple[float, str]:
-    """Verify official Google IFEval constraints + zero boxed/ATEM leak, returning violated IDs for Fork-SDPO."""
+    """Verify official Google IFEval constraints + anti-filler/anti-leak guards, returning violated IDs for Fork-SDPO."""
     if not content or not content.strip():
         return 0.0, "IFError: empty response."
     if _BOXED_OR_ATEM_LEAK_RE.search(content):
         return 0.0, "LeakError: forbidden \\boxed{} or <atem: tag inside instruction-following response."
     spec = json.loads(spec_json)
+    # Reject degenerate repetitive filler hacking word/sentence-count constraints in RLVR training!
+    words = re.findall(r"[a-zA-Z]+", content.lower())
+    if len(words) >= 30 and (len(set(words)) / float(len(words))) < 0.18:
+        return 0.0, "FillerError: degenerate low-diversity repetitive filler detected."
     failed = [
         iid
         for iid, kw in zip(spec["instruction_id_list"], spec["kwargs"], strict=True)
@@ -1386,7 +1409,9 @@ def verify_v8_completion(item: dict[str, Any], reasoning: str, content: str) -> 
     if vtype == "atem_tool_dag":
         return verify_atem_tool_call_with_diagnostic(content, str(item["answer"]))
     if vtype == "deepsearch_grounded":
-        return verify_deepsearch_with_diagnostic(content, str(item["answer"]))
+        return verify_deepsearch_with_diagnostic(
+            content, str(item["answer"]), prompt_text=str(item.get("problem") or "")
+        )
     if vtype == "ifeval_official":
         return verify_ifeval_with_diagnostic(content, str(item["answer"]))
     if vtype == "math_symbolic":

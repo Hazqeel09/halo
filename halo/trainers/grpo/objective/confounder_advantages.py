@@ -783,8 +783,9 @@ def apply_effort_quantile_efficiency_penalty(
     )
     c_cap = float(c_max)
     if tier_gap is not None:
-        # Strict margin (< 0.5 * tier_gap) guarantees min_{R=high} R~ > max_{R=low} R~ even stacked with debiasing.
-        c_cap = min(c_cap, 0.25 * float(tier_gap))
+        # Scale proportionally to tier_gap (identical to binary gap=1, strict for any gap in (0, 1]) so stacked
+        # debias (<0.50*gap) + teacher (<2*w_t*gap) + concise (<w_c*gap) + effort (<=c_max*gap) < 0.95*gap < gap.
+        c_cap = min(float(c_max), 0.25) * float(tier_gap)
 
     out: list[list[float]] = []
     for g_idx, (rews, comps, eff) in enumerate(

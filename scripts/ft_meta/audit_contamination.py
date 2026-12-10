@@ -27,6 +27,39 @@ except ImportError:
 
 MUSE_GLIMMER_KNOWLEDGE_CUTOFF = "2026-01-04"
 
+# Hard source-domain & URL-path blocklist preventing contest archives, benchmark hubs, and eval mirrors from EVER
+# entering training corpora (catches compiler-paraphrased HMMT/AIME/BRUMO/Olympiad leaks at provenance level!).
+BLOCKED_BENCHMARK_SOURCE_PATTERNS: tuple[str, ...] = (
+    "hmmt-archive",
+    "hmmt.co",
+    "math.mit.edu/hmmt",
+    "matharena",
+    "artofproblemsolving.com",
+    "aops.com",
+    "evalscope",
+    "imo-official.org",
+    "brumo.org",
+    "huggingface.co/datasets",
+    "hf.co/datasets",
+    "livecodebench",
+    "bigcodebench",
+    "github.com/hendrycks",
+    "github.com/openai/human-eval",
+    "github.com/evalplus",
+    "github.com/gorilla-llm",
+    "github.com/tiger-ai-lab",
+    "github.com/google-research/google-research/tree/master/instruction_following_eval",
+)
+
+
+def is_blocked_benchmark_source_url(url: str | None) -> bool:
+    """Return True iff ``url`` points to a known benchmark mirror, contest archive, or dataset repository."""
+    if not url or not isinstance(url, str):
+        return False
+    low = url.strip().lower()
+    return any(pat in low for pat in BLOCKED_BENCHMARK_SOURCE_PATTERNS)
+
+
 # Core 9 sealed splits (always required when loading from HF) + 7 extended zero-drawback evaluation splits.
 CORE_SEALED_SPLITS: tuple[tuple[str, str | None, str, str], ...] = (
     ("HuggingFaceH4/MATH-500", None, "test", "problem"),
@@ -197,35 +230,67 @@ def _load_hf_jsonl_repo_texts(ds_id: str, col: str, *, pattern: str) -> list[str
     return texts
 
 
+def _canonical_answer_key(ans: str | None) -> str | None:
+    """Canonicalize non-trivial math/science answers for Layer-4B answer-plus-number fingerprint matching."""
+    if ans is None:
+        return None
+    s = unicodedata.normalize("NFKC", str(ans)).replace("\u2212", "-").strip().lower()
+    s = re.sub(r"\\(?:text|mathrm|mathbf|textbf|left|right|dfrac|tfrac)\b", "", s)
+    s = re.sub(r"[\s${}]", "", s).rstrip(".")
+    # Ignore trivial single-digit integers, single MCQ letters, booleans, and JSON specs to avoid false positives.
+    if not s or len(s) > 48 or s in _TRIVIAL_NUMS or s in ("true", "false", "yes", "no") or len(s) == 1:
+        return None
+    if s.startswith(("{", "[")):
+        return None
+    return s
+
+
+def _rare_numbers_of(text: str) -> frozenset[str]:
+    norm = re.sub(r"(?<=\d),(?=\d{3}\b)", "", normalize_for_audit(text))
+    return frozenset(n for n in _NUM_LITERAL_RE.findall(norm) if n not in _TRIVIAL_NUMS)
+
+
 class ContaminationAuditor:
-    """Four-layer index: exact SHA-256, 13-word span, 5-gram containment, and anti-paraphrase structural skeleton."""
+    """Five-layer firewall: source-URL blocklist, exact SHA-256, 13-word span, 5-gram/short-3-gram containment,
+    anti-paraphrase structural skeleton, and answer-plus-number fingerprinting."""
 
     def __init__(
         self,
-        sealed_texts: list[tuple[str, str]],
+        sealed_texts: list[tuple[str, str] | tuple[str, str, str | None]],
         *,
         splits_loaded: list[str] | None = None,
         splits_skipped: list[dict[str, str]] | None = None,
     ) -> None:
         self.sealed_meta: list[tuple[str, str]] = []
         self.sealed_norm_texts: list[str] = []
+        self.sealed_answers: list[str | None] = []
         self.exact_hashes: dict[str, int] = {}
         self.span13_index: dict[str, int] = {}
         self.gram5_index: dict[str, set[int]] = {}
         self.gram5_sizes: list[int] = []
+        self.gram3_index: dict[str, set[int]] = {}
+        self.gram3_sizes: list[int] = []
         self.num_skeleton_index: dict[str, int] = {}
         self.code_sig_index: dict[str, int] = {}
+        # Layer-4B: canonical_answer -> list[(idx, rare_numbers_set, content_words_set)]
+        self.answer_fp_index: dict[str, list[tuple[int, frozenset[str], frozenset[str]]]] = {}
         self.splits_loaded: list[str] = list(splits_loaded or [])
         self.splits_skipped: list[dict[str, str]] = list(splits_skipped or [])
         self._sealed_embed_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
-        for split_name, raw_text in sealed_texts:
+        for entry in sealed_texts:
+            if len(entry) == 3:
+                split_name, raw_text, raw_ans = entry
+            else:
+                split_name, raw_text = entry
+                raw_ans = None
             norm = normalize_for_audit(raw_text)
             if not norm:
                 continue
             idx = len(self.sealed_meta)
             self.sealed_meta.append((split_name, norm[:180]))
             self.sealed_norm_texts.append(norm)
+            self.sealed_answers.append(str(raw_ans) if raw_ans is not None else None)
             self.exact_hashes[hashlib.sha256(norm.encode("utf-8")).hexdigest()] = idx
             toks = re.findall(r"[a-z0-9]+", norm)
             for sp13 in ngrams(toks, 13):
@@ -234,17 +299,26 @@ class ContaminationAuditor:
             self.gram5_sizes.append(len(g5))
             for g in g5:
                 self.gram5_index.setdefault(g, set()).add(idx)
+            g3 = ngrams(toks, 3) if len(toks) < 18 else frozenset()
+            self.gram3_sizes.append(len(g3))
+            for g in g3:
+                self.gram3_index.setdefault(g, set()).add(idx)
             num_sk, code_sigs = extract_structural_skeletons(raw_text)
             if num_sk is not None:
                 self.num_skeleton_index.setdefault(num_sk, idx)
             for sig in code_sigs:
                 self.code_sig_index.setdefault(sig, idx)
+            ans_key = _canonical_answer_key(raw_ans)
+            if ans_key is not None:
+                rare_nums = _rare_numbers_of(raw_text)
+                content_w = frozenset(w for w in toks if len(w) >= 4)
+                self.answer_fp_index.setdefault(ans_key, []).append((idx, rare_nums, content_w))
 
     @classmethod
     def from_sealed_benchmarks(cls, *, include_extended: bool = True) -> ContaminationAuditor:
         if load_dataset is None:
             raise RuntimeError("datasets package is required to load sealed HF benchmarks.")
-        items: list[tuple[str, str]] = []
+        items: list[tuple[str, str] | tuple[str, str, str | None]] = []
         loaded: list[str] = []
         skipped: list[dict[str, str]] = []
         targets = SEALED_SPLITS if include_extended else CORE_SEALED_SPLITS
@@ -260,17 +334,17 @@ class ContaminationAuditor:
                     loaded.append(f"{label} ({len(raw_texts)})")
                     continue
                 ds = load_dataset(ds_id, cfg, split=split)
-                # Project strictly to the text column so VLM datasets (MMMU, MathVista) never decode PIL images!
-                col_values = (
-                    ds.select_columns([col])[col]
-                    if col in getattr(ds, "column_names", ())
-                    else [row.get(col) for row in ds]
-                )
+                # Project strictly to text (+ optional answer) columns so VLM datasets never decode PIL images!
+                ds_cols = set(getattr(ds, "column_names", ()))
+                ans_col = next((c for c in ("answer", "Answer", "final_answer") if c in ds_cols), None)
+                keep_cols = [c for c in (col, ans_col) if c and c in ds_cols]
+                sub_ds = ds.select_columns(keep_cols) if keep_cols else ds
                 cnt = 0
-                for raw in col_values:
-                    txt = _flatten_nested_text(raw)
+                for row in sub_ds:
+                    txt = _flatten_nested_text(row.get(col))
+                    ans_val = _flatten_nested_text(row.get(ans_col)) if ans_col else None
                     if txt:
-                        items.append((label, txt))
+                        items.append((label, txt, ans_val))
                         cnt += 1
                 loaded.append(f"{label} ({cnt})")
             except Exception as exc:
@@ -280,16 +354,21 @@ class ContaminationAuditor:
         return cls(items, splits_loaded=loaded, splits_skipped=skipped)
 
     def save_sealed_cache(self, cache_path: Path) -> None:
-        """Persist indexed sealed texts to a local JSONL cache for <1s offline audits without re-fetching HF."""
+        """Persist indexed sealed texts & answers to a local JSONL cache for <1s offline audits."""
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         with cache_path.open("w", encoding="utf-8") as f:
-            for (split_name, _preview), norm in zip(self.sealed_meta, self.sealed_norm_texts, strict=True):
-                f.write(json.dumps({"split": split_name, "text": norm}, ensure_ascii=False) + "\n")
+            for (split_name, _preview), norm, ans in zip(
+                self.sealed_meta, self.sealed_norm_texts, self.sealed_answers, strict=True
+            ):
+                rec: dict[str, Any] = {"split": split_name, "text": norm}
+                if ans is not None:
+                    rec["answer"] = ans
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     @classmethod
     def from_sealed_cache(cls, cache_path: Path) -> ContaminationAuditor:
         """Load a previously persisted sealed-split JSONL cache completely offline."""
-        items: list[tuple[str, str]] = []
+        items: list[tuple[str, str] | tuple[str, str, str | None]] = []
         counts: dict[str, int] = {}
         with cache_path.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -298,8 +377,9 @@ class ContaminationAuditor:
                 rec = json.loads(line)
                 sp = str(rec.get("split") or "cached")
                 txt = str(rec.get("text") or "")
+                ans = rec.get("answer")
                 if txt:
-                    items.append((sp, txt))
+                    items.append((sp, txt, str(ans) if ans is not None else None))
                     counts[sp] = counts.get(sp, 0) + 1
         loaded = [f"{k} ({v})" for k, v in sorted(counts.items())]
         return cls(items, splits_loaded=loaded, splits_skipped=[])
@@ -383,7 +463,15 @@ class ContaminationAuditor:
         hits.sort(key=lambda r: r["semantic_cosine"], reverse=True)
         return hits[: max(0, int(top_k))]
 
-    def check_text(self, text: str, *, gram5_threshold: float = 0.35) -> dict[str, Any]:
+    def check_text(
+        self,
+        text: str,
+        *,
+        gram5_threshold: float = 0.35,
+        source_url: str | None = None,
+        answer: str | None = None,
+    ) -> dict[str, Any]:
+        url_blocked = is_blocked_benchmark_source_url(source_url)
         norm = normalize_for_audit(text)
         h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         exact_hit = self.exact_hashes.get(h)
@@ -416,6 +504,21 @@ class ContaminationAuditor:
                     best_g5 = score
                     best_g5_idx = idx
 
+        # Short-prompt (<18 words) 3-gram containment catches ultra-short contest statements below the 5-gram floor.
+        short3_hit = None
+        if len(toks) < 18:
+            g3 = ngrams(toks, 3)
+            if len(g3) >= 3:
+                c3: dict[int, int] = {}
+                for g in g3:
+                    for idx in self.gram3_index.get(g, ()):
+                        c3[idx] = c3.get(idx, 0) + 1
+                for idx, shared in c3.items():
+                    denom3 = min(len(g3), self.gram3_sizes[idx])
+                    if denom3 >= 3 and shared >= 3 and (shared / float(denom3)) >= 0.50:
+                        short3_hit = idx
+                        break
+
         skeleton_hit = None
         num_sk, code_sigs = extract_structural_skeletons(text)
         if num_sk is not None and num_sk in self.num_skeleton_index:
@@ -426,23 +529,51 @@ class ContaminationAuditor:
                     skeleton_hit = self.code_sig_index[sig]
                     break
 
+        # Layer-4B: answer-plus-number-fingerprint match catches heavily rewritten HMMT/AIME paraphrases!
+        answer_fp_hit = None
+        ans_key = _canonical_answer_key(answer)
+        if ans_key is not None and ans_key in self.answer_fp_index:
+            q_nums = _rare_numbers_of(text)
+            q_words = frozenset(w for w in toks if len(w) >= 4)
+            for idx, s_nums, s_words in self.answer_fp_index[ans_key]:
+                shared_nums = q_nums & s_nums
+                shared_words = q_words & s_words
+                has_long_num = any(len(n) >= 3 for n in shared_nums)
+                if len(shared_nums) >= 2 or (has_long_num and len(shared_words) >= 3) or len(shared_words) >= 6:
+                    answer_fp_hit = idx
+                    break
+
         contaminated = (
-            (exact_hit is not None)
+            url_blocked
+            or (exact_hit is not None)
             or (span13_hit is not None)
             or (best_g5 >= gram5_threshold)
+            or (short3_hit is not None)
             or (skeleton_hit is not None)
+            or (answer_fp_hit is not None)
         )
         matched_idx = next(
-            (x for x in (exact_hit, span13_hit, skeleton_hit, best_g5_idx) if x is not None),
+            (
+                x
+                for x in (exact_hit, span13_hit, skeleton_hit, answer_fp_hit, short3_hit, best_g5_idx)
+                if x is not None
+            ),
             None,
         )
         return {
             "contaminated": contaminated,
+            "source_url_blocked": url_blocked,
             "exact_match": exact_hit is not None,
             "span13_match": span13_hit is not None,
+            "short3_match": short3_hit is not None,
             "skeleton_match": skeleton_hit is not None,
+            "answer_fp_match": answer_fp_hit is not None,
             "max_gram5_containment": round(best_g5, 4),
-            "matched_split": self.sealed_meta[matched_idx][0] if matched_idx is not None else None,
+            "matched_split": (
+                f"blocked_url:{str(source_url)[:80]}"
+                if (url_blocked and matched_idx is None)
+                else (self.sealed_meta[matched_idx][0] if matched_idx is not None else None)
+            ),
             "matched_preview": self.sealed_meta[matched_idx][1] if matched_idx is not None else None,
         }
 
@@ -459,6 +590,8 @@ class ContaminationAuditor:
         span13_cnt = 0
         gram5_cnt = 0
         skeleton_cnt = 0
+        url_blocked_cnt = 0
+        answer_fp_cnt = 0
         post_cutoff_cnt = 0
         flagged: list[dict[str, Any]] = []
         closest: list[tuple[float, int, str, str | None]] = []
@@ -466,7 +599,12 @@ class ContaminationAuditor:
 
         for idx, row in enumerate(rows):
             txt = extract_row_text(row)
-            res = self.check_text(txt, gram5_threshold=gram5_threshold)
+            src_url = str(row.get("source_url") or row.get("url") or row.get("source") or "")
+            raw_ans = row.get("answer")
+            ans_str = str(raw_ans) if isinstance(raw_ans, (str, int, float)) else None
+            res = self.check_text(txt, gram5_threshold=gram5_threshold, source_url=src_url, answer=ans_str)
+            if res["source_url_blocked"]:
+                url_blocked_cnt += 1
             if res["exact_match"]:
                 exact_cnt += 1
             if res["span13_match"]:
@@ -475,6 +613,8 @@ class ContaminationAuditor:
                 gram5_cnt += 1
             if res["skeleton_match"]:
                 skeleton_cnt += 1
+            if res["answer_fp_match"]:
+                answer_fp_cnt += 1
             if is_post_cutoff_date(row.get("published_date")):
                 post_cutoff_cnt += 1
             closest.append((res["max_gram5_containment"], idx, normalize_for_audit(txt)[:140], res["matched_split"]))
@@ -501,10 +641,12 @@ class ContaminationAuditor:
             "train_rows_audited": len(rows),
             "clean_rows": len(clean_rows),
             "contaminated_rows": len(flagged),
+            "source_url_blocked_rows": url_blocked_cnt,
             "exact_matches": exact_cnt,
             "span13_matches": span13_cnt,
             "gram5_near_duplicates": gram5_cnt,
             "skeleton_paraphrase_matches": skeleton_cnt,
+            "answer_fp_matches": answer_fp_cnt,
             "post_cutoff_verified_rows": post_cutoff_cnt,
             "clean_manifest_sha256": clean_digest,
             "gram5_threshold": gram5_threshold,

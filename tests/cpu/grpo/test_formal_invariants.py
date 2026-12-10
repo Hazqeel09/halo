@@ -60,6 +60,7 @@ from scripts.ft_meta.audit_contamination import (
     SEALED_SPLITS,
     ContaminationAuditor,
     extract_structural_skeletons,
+    is_blocked_benchmark_source_url,
     is_post_cutoff_date,
     normalize_for_audit,
 )
@@ -84,6 +85,7 @@ from scripts.ft_meta.crawl_frontier_science import (
     strip_project_euler_html,
 )
 from scripts.ft_meta.eval_frontier_2026_vllm import (
+    _score_bcb,
     load_frontier_suite,
     match_theoremqa_bool,
     prepend_missing_prompt_imports,
@@ -98,8 +100,12 @@ from scripts.ft_meta.eval_glimmer_suite import (
     decompose_strict_vs_flexible,
     extract_boxed,
     extract_mcq_letter,
+    grader_harness_sha256,
+    is_closed,
     math_equal,
     normalize_benchmark_names,
+    run_python_script,
+    sort_indices_by_length,
     verify_ifeval_instruction,
 )
 from scripts.ft_meta.fisher_epistasis_merge import (
@@ -2260,7 +2266,16 @@ def test_invariant_33_homogeneous_eb_collapse_guard_and_2doc_nope_deepsearch():
     (a) when group pass rates are homogeneous (tau2 -> 0), bounded m_cap keeps Beta-Binomial shrinkage >= 0.19
     (never collapsing to ~0), std_free=True bounds |adv| <= 1.0 unconditionally, and token_balance_neg_ratio=1.0
     caps negative token mass <= positive token mass; (b) 6-doc real DeepSearch packs require TWO distinct cited docs."""
-    # 1. Homogeneous split where every group has near-identical mean -> tau2 == 0, plus one all-fail group!
+    # 1. Exact tau2 == 0 homogeneous groups (identical group means -> s2_between == 0 -> hits elif tau2 <= 1e-12!)
+    # MUST give exact shrinkage G / (G + m_cap) = 4 / (4 + 16) = 0.20 (kills any mutation dropping m_cap or restoring 1e9!).
+    rews_exact_zero_tau = [[1.0, 0.0, 1.0, 0.0] for _ in range(6)]
+    _adv_z, shrink_z, mode_z = compute_empirical_bayes_group_advantages(
+        rews_exact_zero_tau, prior_strength=0.5, raw_rewards_by_group=rews_exact_zero_tau, std_free=True
+    )
+    assert mode_z == "beta_binomial"
+    assert shrink_z == pytest.approx(4.0 / (4.0 + 16.0), abs=1e-9), f"Exact tau2=0 shrinkage drifted: {shrink_z}"
+
+    # 1b. Homogeneous split with one all-fail group -> bounded |adv| <= 1.0 & token balance
     rews = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0] for _ in range(12)] + [[0.0] * 8]
     comps = [["short ok" for _ in range(8)] for _ in range(len(rews))]
     advs, shrink, mode = compute_empirical_bayes_group_advantages(
@@ -2709,6 +2724,7 @@ def test_invariant_41_clean_checkout_eval_and_reproduce_contracts(tmp_path):
     assert [r["cat"] for r in strat] == ["A", "B", "C"] * 3
     assert match_theoremqa_bool("True.", "True") and match_theoremqa_bool("no", "False")
     assert not match_theoremqa_bool("True", "False") and not match_theoremqa_bool(None, "True")
+    assert not match_theoremqa_bool("0", "False") and not match_theoremqa_bool("1", "True")
 
     # 4. Multi-stage reproduction plan preserves HF Hub dataset references cleanly
     plan = build_reproduction_plan(
@@ -3193,15 +3209,16 @@ def test_invariant_49_longform_bidirectional_ifeval_generator_contract_and_verif
     assert max_min_letters >= 22
     assert max_min_highlights >= 4
 
-    # Verify strict checker parity: short reply FAILS variant-0 (>=300 words) while long reply PASSES!
+    # Verify strict checker parity: short reply & degenerate filler FAIL while diverse long reply PASSES!
     v0 = rows[0]
     short_reply = "<<Technical Overview>> This short reply has far too few words."
     assert verify_v8_completion(v0, "", short_reply)[0] == 0.0
     spec0 = json.loads(v0["answer"])
     min_w0 = int(spec0["kwargs"][0]["num_words"])
-    forb0 = set(spec0["kwargs"][2]["forbidden_words"])
-    filler_word = next(w for w in ("engineering", "component", "protocol", "system") if w not in forb0)
-    long_reply = "<<Technical Overview>> " + " ".join([filler_word] * (min_w0 + 25)) + "."
+    forb0 = {w.lower() for w in spec0["kwargs"][2]["forbidden_words"]}
+    vocab = [f"alpha{chr(97 + (k % 26))}{chr(97 + ((k // 26) % 26))}" for k in range(min_w0 + 25)]
+    vocab = [w for w in vocab if w not in forb0]
+    long_reply = "<<Technical Overview>> " + " ".join(vocab) + "."
     assert verify_v8_completion(v0, "", long_reply)[0] == 1.0
 
 
@@ -3281,6 +3298,33 @@ def test_invariant_51_exact_stacked_outcome_dominance_bound_closes_ce3_counterex
         )
         last = advs[-1]
         assert min(last[2], last[3]) > max(last[0], last[1]), f"Outcome inversion on trial {trial}: {last}"
+
+    # Non-binary & multi-tier fuzz over {0, g} and {0, g, 2g} for g in (0.05, 0.1, 0.2, 0.5, 1.0) at config-legal max!
+    for g in (0.05, 0.1, 0.2, 0.5, 1.0):
+        for w_t, w_c, c_m in ((0.20, 0.0, 0.05), (0.10, 0.10, 0.15)):
+            g_comps = [["x" * 10, "x" * 12, "x" * 5000, "x" * 6000] for _ in range(8)]
+            g_rews = [[0.0, 0.0, g, g] for _ in range(8)]
+            g_tea = [[0.0, 0.0, 0.0, 0.0] for _ in range(7)] + [[10.0, 10.0, -10.0, -10.0]]
+            adv_nb, _ = score_offline_groups(
+                g_comps,
+                g_rews,
+                advantage_method="z_norm",
+                best_completion_emphasis=0.0,
+                confounder_debias=True,
+                confounder_ridge_alpha=0.01,
+                confounder_outcome_dominant=True,
+                james_stein_baseline=False,
+                teacher_scores_by_group=g_tea,
+                teacher_tiebreak_weight=w_t,
+                concise_pass_weight=w_c,
+                effort_quantile_k0=2.0,
+                effort_quantile_c_max=c_m,
+                efforts_by_group=["low"] * 8,
+            )
+            a_last = adv_nb[-1]
+            assert min(a_last[2], a_last[3]) > max(a_last[0], a_last[1]), (
+                f"Non-binary tier inversion at g={g}, w=({w_t},{w_c},{c_m}): {a_last}"
+            )
 
 
 def test_invariant_52_zero_ceiling_decay_on_xhigh_jet_gating_and_zero_think_guard():
@@ -3389,13 +3433,14 @@ def test_invariant_52_zero_ceiling_decay_on_xhigh_jet_gating_and_zero_think_guar
 
 
 def test_invariant_53_mopd_rosd_error_localization_neg_logp_floor_and_luspo_length_parity():
-    """Property I53 (CE-4 ROSD + LUSPO invariants):
+    """Property I53 (CE-4 ROSD arXiv:2605.28014 + sequence-normalization invariants):
     (1) mopd_cispo_loss with min_log_prob=-3.0 zeroes gradient on negative-advantage tokens below -3.0 (preventing
         log-prob collapse) while preserving positive-advantage gradients.
     (2) mopd_cispo_loss with error_localized_quantile=0.75 zeroes gradients strictly on the 75% lowest-divergence
         (valid-prefix) tokens and focuses 100% of updates on the top-25% high-divergence fork tokens.
-    (3) Under loss_type='grpo' with std-free advantages, a 500-token and a 16,000-token completion in the same group
-        receive EXACT equal sequence-level total gradient magnitude (LUSPO length-unbiasedness)."""
+    (3) Verify exact sequence-level total gradient behavior: loss_type='grpo' divides by |tau| (equal total sequence
+        gradient across 50t vs 1600t), whereas loss_type='dr_grpo' (LUSPO, arXiv:2602.05261) removes 1/|tau| dilution
+        so every token receives equal per-token weight without length-collapse shrinkage."""
     # (1) Negative-advantage min_log_prob floor
     p_logp = torch.tensor([[-5.0, -5.0, -1.0]], requires_grad=True)
     r_logp = torch.tensor([[-5.0, -5.0, -1.0]])
@@ -3719,7 +3764,8 @@ def test_invariant_60_mcq_latex_wrapper_safety_and_hardened_ifeval_verifiers():
         "Separator only: ******", "detectable_format:number_highlighted_sections", {"num_highlights": 1}
     )
     assert verify_ifeval_instruction("First reply.\n******\nSecond reply.", "combination:two_responses", {}) is True
-    assert verify_ifeval_instruction("First reply.\n*******\nSecond reply.", "combination:two_responses", {}) is False
+    assert verify_ifeval_instruction("First reply.\n********\nSecond reply.", "combination:two_responses", {}) is True
+    assert verify_ifeval_instruction("First reply.\n*****\nSecond reply.", "combination:two_responses", {}) is False
 
 
 def test_invariant_61_34split_2026_firewall_unicode_nfkc_and_scientific_notation():
@@ -3889,6 +3935,345 @@ def test_invariant_64_parallel_reproduction_straggler_receipts_and_live_arah_dop
     assert len(ens.retained_streams) == 2
     assert ens.ensemble_loo_mse < ens.best_single_loo_mse
     assert ens.ensemble_eval_mse is not None and ens.ensemble_eval_mse < ens.best_single_eval_mse
+
+
+def test_invariant_65_math_grader_integer_exactness_zero_guard_latex_fn_and_symmetry():
+    """Property I65 (Audit §1 & §5 complete math grader contract):
+    (1) Exact integer equality for random large integers up to 1e12 (1000000 != 1000001).
+    (2) Exact zero guard (0 != 1e-9, 6.674e-11 != 0) & strictly relative tolerance (1.51e-36 != 3e-36).
+    (3) Rejects 12 vs 1{,}2 AND adversarial prefix hacks ('0 i.e. 42', 'y \\in 42', 'x = 0 = 42', 'x\\approx 0\\approx 1.3').
+    (4) Accepts all verified LaTeX equivalences (90^\\circ, \\mbox{ inches}^2, brace-less \\frac/\\sqrt, matrix \\\\,
+        gold X= prefix, consistent chained \\approx, TheoremQA decimal rounding) symmetrically."""
+    rng = np.random.default_rng(1565)
+    for n in [1000000, 999999999, *[int(rng.integers(10**6, 10**12)) for _ in range(40)]]:
+        assert math_equal(str(n), str(n)) is True
+        assert math_equal(str(n), str(n + 1)) is False
+    # Exact zero & strictly relative float tolerance (no max(1.0, |g|) loophole)
+    for a, b in [
+        ("0", "1e-9"),
+        ("6.674e-11", "0"),
+        ("1.51e-36", "3e-36"),
+        ("12", "1{,}2"),
+        ("0 i.e. 42", "42"),
+        (r"y \in 42", "42"),
+        ("x = 0 = 42", "42"),
+        (r"x\approx 0\approx 1.3", "1.3"),
+    ]:
+        assert math_equal(a, b) is False, f"False positive on ({a!r}, {b!r})"
+    # Valid LaTeX equivalences + symmetry check
+    must_match = [
+        ("90", r"90^\circ"),
+        ("864", r"864 \mbox{ inches}^2"),
+        ("1000", "1{,}000"),
+        (r"5\sqrt5", r"5\sqrt{5}"),
+        (r"\frac 59", r"\frac{5}{9}"),
+        (r"\frac9{19}", r"\frac{9}{19}"),
+        (r"\dfrac1x", r"\frac{1}{x}"),
+        (r"\begin{pmatrix} 1 \\ 2 \end{pmatrix}", r"\begin{pmatrix}1\\2\end{pmatrix}"),
+        (r"m_{\max}=n^2-n-1", r"n^2-n-1"),
+        (r"x\approx 1.30\ {\rm m}\approx 1.3", "1.3"),
+        ("$50", r"\$50"),
+    ]
+    for a, b in must_match:
+        assert math_equal(a, b) is True, f"False negative on ({a!r}, {b!r})"
+        assert math_equal(b, a) is True, f"Asymmetry on ({b!r}, {a!r})"
+    # TheoremQA decimal rounding tolerance works ONLY when allow_decimal_rounding=True
+    assert math_equal("1.0471975512", "1.0472", allow_decimal_rounding=True) is True
+    assert math_equal("1.0471975512", "1.0472", allow_decimal_rounding=False) is False
+
+
+def test_invariant_66_mcq_full_a_to_j_alphabet_wrapper_stripping_and_prose_rejection():
+    """Property I66 (Audit §1 & §5 MCQ mutation killer): every letter A..J is extracted identically under every LaTeX
+    wrapper (kills A-J->A-I and wrapper-skip mutations!), while prose ('None of the above') strictly returns None."""
+    for letter in "ABCDEFGHIJ":
+        for wrapped in (
+            rf"$\boxed{{{letter}}}$",
+            rf"$\boxed{{\mathbf{{{letter}}}}}$",
+            rf"$\boxed{{\mathrm{{{letter}}}}}$",
+            rf"$\boxed{{\text{{{letter}}}}}$",
+            rf"$\boxed{{{{\bf {letter}}}}}$",
+            rf"$\boxed{{\mathbf{{{letter}}}2}}$",
+        ):
+            got = extract_mcq_letter(wrapped, "")
+            assert got == letter, f"MCQ extraction failed on {wrapped!r}: expected {letter}, got {got!r}"
+    for prose in (
+        r"\boxed{None of the above}",
+        r"\boxed{All of the above}",
+        r"\boxed{Cannot be determined}",
+        r"\boxed{Impossible}",
+    ):
+        assert extract_mcq_letter(prose, "") is None, f"MCQ false positive on prose {prose!r}"
+
+
+def test_invariant_67_tamper_proof_python_sandbox_ast_imports_and_bcb_unittest():
+    """Property I67 (Audit §1G & §2 code reward-hacking killer):
+    (1) sys.exit(0), os._exit(0), quit(), and SystemExit(0) ALL fail run_python_script via random pass sentinel.
+    (2) BigCodeBench _score_bcb passes genuine unittest.TestCase suites while rejecting 0-test suites.
+    (3) prepend_missing_prompt_imports uses AST and NEVER injects docstring prose starting with 'from '."""
+    for hack in (
+        "import sys\nsys.exit(0)\nassert False\n",
+        "import os\nos._exit(0)\nassert False\n",
+        "raise SystemExit(0)\nassert False\n",
+    ):
+        assert run_python_script(hack) is False, f"Sandbox gamed by: {hack!r}"
+    assert run_python_script("assert 2 + 2 == 4\n") is True
+
+    # BigCodeBench unittest runner (exit=False + testsRun > 0)
+    ok_code = "```python\ndef task_func(x):\n    return x * 2\n```"
+    ok_test = (
+        "import unittest\n"
+        "class TestCases(unittest.TestCase):\n"
+        "    def test_basic(self):\n"
+        "        self.assertEqual(task_func(3), 6)\n"
+    )
+    assert _score_bcb((ok_code, "", ok_test, "task_func")) == 1
+    empty_test = "import unittest\nclass TestCases(unittest.TestCase):\n    pass\n"
+    assert _score_bcb((ok_code, "", empty_test, "task_func")) == 0
+
+    # AST import extractor ignores docstring 'from ' prose lines (HumanEval+ #99, #129 bug!)
+    doc_prompt = (
+        "import math\n"
+        "from typing import List\n\n"
+        "def solve(xs: List[int]) -> int:\n"
+        '    """\n'
+        "    from a list of integers return the sum.\n"
+        "    importantly handle empty inputs.\n"
+        '    """\n'
+    )
+    merged = prepend_missing_prompt_imports("def solve(xs):\n    return sum(xs)\n", doc_prompt, "solve")
+    assert "import math" in merged and "from typing import List" in merged
+    assert "from a list" not in merged and "importantly" not in merged
+    compile(merged, "<ast_import_test>", "exec")
+
+
+def test_invariant_68_shared_is_closed_static_closure_audit_and_batch_order_determinism():
+    """Property I68 (Audit §1 & §5 closure/batching contract):
+    (1) Shared is_closed(content, finish_reason) requires BOTH non-empty content AND finish_reason=='stop'.
+    (2) Static scan over eval_glimmer_suite.py & eval_frontier_2026_vllm.py confirms ZERO inline content.strip()
+        closure counters remain.
+    (3) sort_indices_by_length produces deterministic sorted order and exact inverse permutation across 50 shuffles."""
+    assert is_closed("Final: \\boxed{42}", "stop") is True
+    assert is_closed("Final: \\boxed{42}", "length") is False
+    assert is_closed("   ", "stop") is False
+    assert is_closed("", None) is False
+
+    ft_dir = Path(__file__).resolve().parents[3] / "scripts/ft_meta"
+    for fname in ("eval_glimmer_suite.py", "eval_frontier_2026_vllm.py"):
+        src = (ft_dir / fname).read_text(encoding="utf-8")
+        assert "def is_closed(" in src or "is_closed," in src or "is_closed(" in src
+        assert "if content.strip():\n" not in src, f"Inline closure check survived in {fname}!"
+
+    rng = np.random.default_rng(1568)
+    base_prompts = ["short", "medium prompt text", "a" * 300, "b" * 15, "c" * 120, "d" * 15]
+    for _ in range(50):
+        perm = rng.permutation(len(base_prompts)).tolist()
+        shuffled = [base_prompts[i] for i in perm]
+        order, inv = sort_indices_by_length(shuffled)
+        ordered = [shuffled[i] for i in order]
+        assert all(len(ordered[k]) <= len(ordered[k + 1]) for k in range(len(ordered) - 1))
+        restored = [ordered[inv[i]] for i in range(len(shuffled))]
+        assert restored == shuffled
+
+
+def test_invariant_69_anti_degenerate_synthetic_verifiers_and_extended_zero_hindsight():
+    """Property I69 (Audit §2 reward-hacking killers):
+    (1) Empty string fails ALL 25 IFEval constraints (no vacuous passes on no_comma / forbidden_words / less than).
+    (2) Repetitive filler fails verify_ifeval_with_diagnostic; prompt-echo & shotgun-citation fail DeepSearch.
+    (3) Zero-hindsight sanitizer redacts spelled ints ('seven'), fraction<->decimal ('0.75'), spaced digits ('4 2'),
+        and ordinal MCQ ('second option')."""
+    for iid, kw in [
+        ("punctuation:no_comma", {}),
+        ("keywords:forbidden_words", {"forbidden_words": ["cat"]}),
+        ("length_constraints:number_words", {"num_words": 50, "relation": "less than"}),
+        ("length_constraints:number_sentences", {"num_sentences": 5, "relation": "less than"}),
+    ]:
+        assert verify_ifeval_instruction("", iid, kw) is False, f"Vacuous empty pass on {iid}!"
+    # Filler repetition rejected
+    spec_if = json.dumps(
+        {
+            "instruction_id_list": ["length_constraints:number_words"],
+            "kwargs": [{"num_words": 40, "relation": "at least"}],
+        }
+    )
+    r_fill, _d = verify_v8_completion({"verifier": "ifeval_official", "answer": spec_if}, "", "alpha beta " * 30)
+    assert r_fill == 0.0
+    # DeepSearch prompt echo & shotgun 6/6 citation stuffing rejected
+    ds_spec = json.dumps(
+        {
+            "unanswerable": False,
+            "required_facts": ["120.5 GW"],
+            "required_docs": ["doc_1"],
+            "valid_docs": ["doc_1", "doc_2", "doc_3", "doc_4", "doc_5", "doc_6"],
+        }
+    )
+    ds_prompt = "Answer strictly from the 2026 documents below (`[doc_k]` citations).\n\n[doc_1] Report (published 2026-06-15): 120.5 GW."
+    r_echo, _ = verify_v8_completion(
+        {"verifier": "deepsearch_grounded", "problem": ds_prompt, "answer": ds_spec}, "", ds_prompt
+    )
+    assert r_echo == 0.0
+    r_shotgun, _ = verify_v8_completion(
+        {"verifier": "deepsearch_grounded", "problem": ds_prompt, "answer": ds_spec},
+        "",
+        "Output is 120.5 GW per [doc_1][doc_2][doc_3][doc_4][doc_5][doc_6].",
+    )
+    assert r_shotgun == 0.0
+    # Extended zero-hindsight redaction
+    assert "seven" not in sanitize_zero_hindsight_diagnostic("Remainder is seven steps.", forbidden_answer="7").lower()
+    assert "0.75" not in sanitize_zero_hindsight_diagnostic("Ratio equals 0.75 exactly.", forbidden_answer="3/4")
+    assert "4 2" not in sanitize_zero_hindsight_diagnostic("Digits are 4 2 here.", forbidden_answer="42")
+    assert (
+        "second option"
+        not in sanitize_zero_hindsight_diagnostic("Pick the second option carefully.", forbidden_answer="B").lower()
+    )
+
+
+def test_invariant_70_5layer_contamination_firewall_recall_url_answer_fp_determinism_and_fail_closed():
+    """Property I70 (Audit §3 & §5 contamination recall & mutation killers):
+    (1) Every single layer independently catches its planted leak (URL blocklist, exact, 13-span, 5-gram, short-3-gram,
+        scientific-notation structural skeleton, and Layer-4B answer-plus-number fingerprint for paraphrased HMMT26 #20!).
+    (2) Audit results are strictly invariant to sealed-item ordering.
+    (3) layer5_semantic_paraphrase_audit FAILS CLOSED when OpenRouter budget is exhausted."""
+    sealed = [
+        (
+            "MathArena/hmmt_feb_2026:train",
+            "In square ABCD of side length 12, point W on AD has AW=3 and BX=5; compute 2026*area.",
+            "137/4",
+        ),
+        ("MathArena/aime_2026:train", "Find sum of prime divisors of 2026.", "1015"),
+        (
+            "TIGER-Lab/TheoremQA:test",
+            "Compute kinetic energy for velocity 1.12e4 m/s, constant 6.674e-11, speed 3.0e8, flux 1.5e+3.",
+            "9876",
+        ),
+        (
+            "HuggingFaceH4/MATH-500:test",
+            "A regular hexagon has side length 17 and inscribed circle tangent to every edge; compute the exact perimeter.",
+            "102",
+        ),
+    ]
+    aud_fwd = ContaminationAuditor(sealed)
+    aud_rev = ContaminationAuditor(list(reversed(sealed)))
+    # (a) URL blocklist alone
+    assert (
+        is_blocked_benchmark_source_url("https://hmmt-archive.s3.amazonaws.com/tournaments/2026/feb/guts.pdf") is True
+    )
+    assert is_blocked_url("https://huggingface.co/datasets/MathArena/hmmt_feb_2026") is True
+    h_url = aud_fwd.check_text(
+        "Completely novel geometry puzzle.", source_url="https://artofproblemsolving.com/wiki/p1"
+    )
+    assert h_url["contaminated"] is True and h_url["source_url_blocked"] is True
+    # (b) Short-3-gram (<18 words) alone
+    h_s3 = aud_fwd.check_text("Compute the sum of prime divisors of 2026 now.")
+    assert h_s3["contaminated"] is True and h_s3["short3_match"] is True
+    # (c) Layer-4 scientific-notation skeleton alone (kills sci-notation regex deletion mutation!)
+    sci_only = "Flux 1.5e+3, gravitational 6.674e-11, c=3.0e8, v=1.12e4; evaluate work."
+    h_sci = aud_fwd.check_text(sci_only)
+    assert h_sci["contaminated"] is True and h_sci["skeleton_match"] is True and not h_sci["exact_match"]
+    # (d) Layer-4B answer-plus-number fingerprint alone (catches heavily rewritten HMMT26 #20 with zero 5-gram overlap!)
+    hmmt_para = "Consider a 12 by 12 box; mark vertices along opposite boundaries at distances 3 and 5, multiply result by 2026."
+    h_afp = aud_fwd.check_text(hmmt_para, answer="137/4")
+    assert h_afp["contaminated"] is True and h_afp["answer_fp_match"] is True
+    assert aud_rev.check_text(hmmt_para, answer="137/4")["contaminated"] is True
+    # (e) Layer-5 fails CLOSED when budget == 0.0 (never returns same_problem=False on budget exhaustion!)
+    empty_ledger = OpenRouterBudgetLedger(max_usd=0.0)
+    l5 = ofc.layer5_semantic_paraphrase_audit(train_text="a", sealed_text="b", api_key="unused", ledger=empty_ledger)
+    assert l5["same_problem"] is True and l5["fail_closed"] is True
+
+
+def test_invariant_71_cumulative_holdout_ledger_persistence_and_bf16_merge_bound(tmp_path):
+    """Property I71-I72 (Audit §4 & §5 ledger persistence + post-BF16 merge bound + Iso-CTS Frobenius killer):
+    (1) HoldoutGuard persists cumulatively across restarts and rejects budget/alpha tampering.
+    (2) Post-BF16-cast relative reconstruction error of composed LoRA B@A stays < 5e-3, AND Iso-CTS preserves
+        Frobenius norm tightly (killing any mutation that drops Iso-CTS norm renormalization!)."""
+    ledger_p = tmp_path / "cumulative_ledger.jsonl"
+    hg1 = HoldoutGuard(ledger_p, max_sealed_queries=2, alpha=0.05)
+    hg1.record_sealed_comparison(
+        candidate_name="v15_a", baseline_name="base", benchmark_outcomes={"m": ([1, 1], [0, 1])}
+    )
+    # Separate fresh instance reloads prior entry and counts toward the same cumulative budget!
+    hg2 = HoldoutGuard(ledger_p, max_sealed_queries=2, alpha=0.05)
+    assert hg2.queries_used == 1
+    hg2.record_sealed_comparison(
+        candidate_name="v15_b", baseline_name="base", benchmark_outcomes={"m": ([1, 0], [0, 1])}
+    )
+    hg3 = HoldoutGuard(ledger_p, max_sealed_queries=2, alpha=0.05)
+    with pytest.raises(RuntimeError, match="exhausted"):
+        hg3.record_sealed_comparison(
+            candidate_name="v15_c", baseline_name="base", benchmark_outcomes={"m": ([1, 1], [1, 1])}
+        )
+
+    # Post-BF16 merge relative error bound + Iso-CTS Frobenius preservation
+    torch.manual_seed(1571)
+    d, r = 128, 32
+    b0 = (torch.randn(d, r, dtype=torch.bfloat16) * 0.04).contiguous()
+    a0 = (torch.randn(r, d, dtype=torch.bfloat16) * 0.04).contiguous()
+    u = torch.randn(d, 4, dtype=torch.float64)
+    v = torch.randn(4, d, dtype=torch.float64)
+    # Deliberately skewed singular values [10, 1, 0.8, 0.7] so flattening without Frobenius renorm changes norm > 40%!
+    s_skew = torch.tensor([10.0, 1.0, 0.8, 0.7], dtype=torch.float64)
+    q_u, _ = torch.linalg.qr(u, mode="reduced")
+    q_v, _ = torch.linalg.qr(v.T, mode="reduced")
+    delta_skew = (q_u * s_skew) @ q_v.T * 0.02
+    w1 = (b0.double() @ a0.double()) + delta_skew
+    u1, s1, vh1 = torch.linalg.svd(w1, full_matrices=False)
+    b1 = (u1[:, :r] * torch.sqrt(s1[:r])).to(torch.bfloat16).contiguous()
+    a1 = (torch.sqrt(s1[:r]).unsqueeze(1) * vh1[:r, :]).to(torch.bfloat16).contiguous()
+    cfg = {"r": r, "lora_alpha": r, "use_rslora": False}
+    for name, bm, am in [("anc", b0, a0), ("cand", b1, a1)]:
+        p = tmp_path / name
+        p.mkdir()
+        (p / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file({"m.lora_A.weight": am, "m.lora_B.weight": bm}, str(p / "adapter_model.safetensors"))
+    iso_cts_residual_merge_lora(
+        tmp_path / "anc", [tmp_path / "cand"], [1.0], tmp_path / "out_raw", target_rank=r, isotropic_gamma=0.0
+    )
+    iso_cts_residual_merge_lora(
+        tmp_path / "anc",
+        [tmp_path / "cand"],
+        [1.0],
+        tmp_path / "out_iso",
+        target_rank=r,
+        isotropic_gamma=0.6,
+        noise_floor_ratio=0.02,
+    )
+    raw_sd = load_file(str(tmp_path / "out_raw/adapter_model.safetensors"))
+    iso_sd = load_file(str(tmp_path / "out_iso/adapter_model.safetensors"))
+    w_cand_target = b1.double() @ a1.double()
+    w_raw_bf16 = raw_sd["m.lora_B.weight"].double() @ raw_sd["m.lora_A.weight"].double()
+    rel_err_bf16 = float(((w_raw_bf16 - w_cand_target).norm() / w_cand_target.norm()).item())
+    assert rel_err_bf16 < 5e-3, f"Post-BF16 LoRA reconstruction error too large: {rel_err_bf16:.4e}"
+    d_raw_norm = float((w_raw_bf16 - (b0.double() @ a0.double())).norm().item())
+    d_iso_norm = float(
+        ((iso_sd["m.lora_B.weight"].double() @ iso_sd["m.lora_A.weight"].double()) - (b0.double() @ a0.double()))
+        .norm()
+        .item()
+    )
+    assert abs(d_iso_norm - d_raw_norm) / d_raw_norm < 0.03, (
+        f"Iso-CTS violated Frobenius norm conservation: raw={d_raw_norm:.5f} vs iso={d_iso_norm:.5f}"
+    )
+
+
+def test_invariant_72_token_balance_extreme_alpha_and_grader_harness_hash_purity():
+    """Property I72-I74 (Audit §5 boundary alpha -> 0+ & pure deterministic grader hash):
+    (1) apply_token_mass_balance satisfies sum_neg <= alpha * sum_pos across alpha in [1e-4, 1.5] with positive intact.
+    (2) grader_harness_sha256() is deterministic 64-hex digest and graders are pure deterministic functions."""
+    advs = [[0.5, -2.0, -3.0, 0.25], [1.0, -4.0]]
+    lens = [[100.0, 1000.0, 2000.0, 50.0], [200.0, 1500.0]]
+    comps_dummy = [["x" * int(l) for l in g] for g in lens]
+    for alpha in (1e-4, 1e-2, 0.25, 0.5, 1.0, 1.5):
+        bal, scale = apply_token_mass_balance(advs, comps_dummy, max_neg_ratio=alpha, lengths_by_group=lens)
+        assert 0.0 < scale <= 1.0
+        pos_m = sum(l * a for ga, gl in zip(bal, lens, strict=True) for a, l in zip(ga, gl, strict=True) if a > 0)
+        neg_m = sum(l * (-a) for ga, gl in zip(bal, lens, strict=True) for a, l in zip(ga, gl, strict=True) if a < 0)
+        assert neg_m <= alpha * pos_m + 1e-9
+        # Positive advantages strictly untouched
+        for g_orig, g_bal in zip(advs, bal, strict=True):
+            for a0, a1 in zip(g_orig, g_bal, strict=True):
+                if a0 > 0:
+                    assert a1 == pytest.approx(a0, abs=1e-12)
+    h1 = grader_harness_sha256()
+    h2 = grader_harness_sha256()
+    assert h1 == h2 and len(h1) == 64 and all(c in "0123456789abcdef" for c in h1)
 
 
 if __name__ == "__main__":
