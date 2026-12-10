@@ -405,6 +405,7 @@ def run_python_script(script: str, timeout_sec: float = 3.0) -> bool:
             )
             res = subprocess.run(
                 [sys.executable, "-I", str(harness_file)],
+                cwd=td,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
