@@ -33,8 +33,8 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py --topology parallel --work_dir /tmp/repro_luspo --stage_datasets Hazqeel/muse-glimmer-30b-luspo-rlvr --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v15-tracka-luspo.yaml --target_rank 64"
-  config: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v15-tracka-luspo.yaml"
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py --topology parallel --work_dir /tmp/repro_luspo --stage_datasets Hazqeel/muse-glimmer-30b-luspo-rlvr --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-luspo.yaml --target_rank 64"
+  config: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-luspo.yaml"
   gpus: 1
   hardware: "B200"
   minutes: 26
@@ -58,9 +58,14 @@ result:
     - {label: "TheoremQA-400 (high/4096t, N=400, 19W-8L, p=0.052, BothCl +2.35 pp)", baseline: 58.00, value: 60.75}
     - {label: "SuperGPQA-400 (high/8192t, N=400, 21W-12L, BothCl +1.79 pp, Manski low 0.00 pp)", baseline: 52.25, value: 54.50}
     - {label: "EvalPlus HumanEval+ (medium/3072t, N=164, 7W-3L, BothCl +3.12 pp, Manski low +0.61 pp)", baseline: 85.37, value: 87.80}
+    - {label: "EvalPlus MBPP+ (medium/3072t, N=378, 6W-5L, BothCl +0.82 pp)", baseline: 82.01, value: 82.28}
+    - {label: "BigCodeBench v0.1.4 200 (medium/4096t, N=200, 8W-9L, BothCl 0.00 pp)", baseline: 48.00, value: 47.50}
     - {label: "MATH-500 (high/8192t, N=500, 15W-9L, BothCl +0.84 pp)", baseline: 92.60, value: 93.80}
     - {label: "GPQA-Diamond (xhigh/16384t, N=198, 14W-12L, closed 88.9%->90.4%)", baseline: 79.29, value: 80.30}
     - {label: "OlympiadBench-150 (xhigh/16384t, N=150, 8W-5L, BothCl +3.64 pp)", baseline: 12.00, value: 14.00}
+    - {label: "AIME 2026 greedy (xhigh/16384t, N=30, 3W-3L, BothCl 0.00 pp)", baseline: 73.33, value: 73.33}
+    - {label: "AIME 2026 3-Seed T=0.6 avg@3 (N=30x3, pass@3 83.33%->83.33%, 25.5% unclosed 16K loops)", baseline: 80.00, value: 73.33}
+    - {label: "BRUMO 2025 greedy (xhigh/16384t, N=30, 2W-4L, p=0.688)", baseline: 73.33, value: 66.67}
     - {label: "BRUMO 2025 3-Seed T=0.6 avg@3 (N=30x3, pass@3 80.00%->90.00%)", baseline: 71.11, value: 82.22}
     - {label: "MMLU-Pro-800 (medium/2048t, N=800, 22W-18L, BothCl +0.67 pp)", baseline: 77.25, value: 77.75}
     - {label: "Official google/IFEval-541 (low/2048t, N=541, 10W-13L, p=0.678, BothCl -0.37 pp)", baseline: 90.76, value: 90.20}
@@ -82,12 +87,12 @@ optimization:
 # ------------------------------------------------------------------------------------------------------------
 finetune:
   checkpoint: "https://huggingface.co/Hazqeel/muse-glimmer-30b-luspo-lora"
-  recipe: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v15-tracka-luspo.yaml"
-  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py --topology parallel --work_dir /tmp/repro_luspo --stage_datasets Hazqeel/muse-glimmer-30b-luspo-rlvr --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-v15-tracka-luspo.yaml --target_rank 64"
+  recipe: "examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-luspo.yaml"
+  command: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/ft_meta/reproduce_champion.py --topology parallel --work_dir /tmp/repro_luspo --stage_datasets Hazqeel/muse-glimmer-30b-luspo-rlvr --stage_configs examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-luspo.yaml --target_rank 64"
   dataset: "https://huggingface.co/datasets/Hazqeel/muse-glimmer-30b-luspo-rlvr"
-  dataset_code: "scripts/ft_meta/massive_tavily_harvest.py, scripts/ft_meta/crawl_frontier_science.py, scripts/ft_meta/openrouter_frontier_compiler.py, scripts/ft_meta/mill_verifier_gate.py, scripts/ft_meta/build_v8_broad_corpus.py, scripts/ft_meta/vllm_dapo_rollouts.py, scripts/ft_meta/audit_contamination.py, scripts/ft_meta/whitecircle_policy_guard.py"
+  dataset_code: "scripts/ft_meta/massive_tavily_harvest.py, scripts/ft_meta/crawl_frontier_science.py, scripts/ft_meta/openrouter_frontier_compiler.py, scripts/ft_meta/mill_verifier_gate.py, scripts/ft_meta/vllm_dapo_rollouts.py, scripts/ft_meta/audit_contamination.py, scripts/ft_meta/whitecircle_policy_guard.py"
   generated_with: ["modal: meta-models/Muse-Glimmer-30B (strictly on-policy bf16 rollouts via public.ecr.aws/whitecircle/halo:vllm-0.32.0 on 1x B200)", "openrouter: deepseek/deepseek-v4.1-flash-1017 (RLVR + multi-library defensive Python problem compilation, zero-hindsight ROSD hints, Layer-5 semantic leak audit)", "firecrawl: 875 precision STEM/Olympiad/engineering PDF & web extracts", "tavily: 40,617 crawled technical markdown documents across 8 domains", "white-circle: 7 registered Muse-Glimmer epistemic-integrity & agentic-safety policies guarding training groups & sealed outputs"]
-  eval_command: "python scripts/ft_meta/eval_v15_clean12_vllm.py --model_name_or_path meta-models/Muse-Glimmer-30B --model_revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --adapter_path Hazqeel/muse-glimmer-30b-luspo-lora --compare_base --seeds 42,137,2026 --output_json /tmp/muse_clean12_eval.json"
+  eval_command: "python scripts/ft_meta/eval_muse_clean12_vllm.py --model_name_or_path meta-models/Muse-Glimmer-30B --model_revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --adapter_path Hazqeel/muse-glimmer-30b-luspo-lora --compare_base --seeds 42,137,2026 --output_json /tmp/muse_clean12_eval.json"
   eval_data: "fingertap/GPQA-Diamond (198), MathArena/aime_2026 (30), MathArena/brumo_2025 (30), Hothan/OlympiadBench (150), HuggingFaceH4/MATH-500 (500), m-a-p/SuperGPQA (400), TIGER-Lab/TheoremQA (400), evalplus/humanevalplus (164), evalplus/mbppplus (378), bigcode/bigcodebench v0.1.4 (200), google/IFEval (541), TIGER-Lab/MMLU-Pro (800), derek-thomas/ScienceQA (64 IMG), MMMU/MMMU (60 Val)"
   post: ""              # Pending user X post URL before setting final_review: true
 

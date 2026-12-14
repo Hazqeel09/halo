@@ -2629,8 +2629,11 @@ def test_invariant_39_arah_failure_slices_surface_real_slice_metrics():
     """Property I39 (regression for silent getattr(s, 'feature'/'error_rate') masking real arah FailureSlice fields):
     run_post_version_arah_audit MUST populate real non-empty predicate, category, slice_size, positive error_rate,
     and positive error_lift for high-error benchmark groups."""
-    if not Path("/home/hazq/Documents/arah/src").exists():
-        pytest.skip("local arah source not present in this environment")
+    import importlib.util  # noqa: PLC0415
+
+    arah_src = os.environ.get("ARAH_SRC_DIR", "").strip()
+    if importlib.util.find_spec("arah") is None and (not arah_src or not Path(arah_src).exists()):
+        pytest.skip("optional arah package not installed in this environment")
 
     # Construct 3 benchmark groups: 'hard_math' has 70% error, 'easy_code' has 5% error, 'mid_sci' has 20% error
     base = [1] * 40 + [1] * 40 + [1] * 40
@@ -2752,7 +2755,7 @@ def test_invariant_42_prompt_import_preservation_and_portable_scripts():
     ft_dir = Path(__file__).resolve().parents[3] / "scripts/ft_meta"
     for py_f in sorted(ft_dir.glob("*.py")):
         txt = py_f.read_text(encoding="utf-8")
-        assert "/mnt/halo" not in txt and "/home/hazq" not in txt, f"Hardcoded local path in {py_f.name}"
+        assert "/mnt/halo" not in txt and "/home/" not in txt, f"Hardcoded local path in {py_f.name}"
 
 
 def test_invariant_43_zero_pythonpath_cli_and_fork_safe_code_eval(tmp_path):
