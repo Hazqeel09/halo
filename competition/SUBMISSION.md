@@ -1,6 +1,6 @@
 # Halo Competition Submission — `ft-meta` (`meta-models/Muse-Glimmer-30B`, Clean-Slate LUSPO-DAPO)
 
-**Track:** `ft-meta` | **Base Model:** `meta-models/Muse-Glimmer-30B` (`rev 1297fd7dfeac4598948a5d15886968435c81c2b7`) | **Public Fork Branch:** `Hazqeel09/halo@work` | **Model:** [`Hazqeel/muse-glimmer-30b-luspo-lora`](https://huggingface.co/Hazqeel/muse-glimmer-30b-luspo-lora) (`sha256: d0fc6c4eedd4ee3c`) | **Dataset & Receipts:** [`Hazqeel/muse-glimmer-30b-luspo-rlvr`](https://huggingface.co/datasets/Hazqeel/muse-glimmer-30b-luspo-rlvr) | **Writeup Space:** [`Hazqeel/muse-glimmer-30b-luspo-halo`](https://huggingface.co/spaces/Hazqeel/muse-glimmer-30b-luspo-halo)
+**Track:** `ft-meta` | **Base Model:** `meta-models/Muse-Glimmer-30B` (`rev 1297fd7dfeac4598948a5d15886968435c81c2b7`) | **Public Fork Branch:** `Hazqeel09/halo@work` | **Model:** [`Hazqeel/muse-glimmer-30b-luspo-lora`](https://huggingface.co/Hazqeel/muse-glimmer-30b-luspo-lora) (`sha256: d0fc6c4eedd4ee3c`) | **Dataset & Receipts:** [`Hazqeel/muse-glimmer-30b-luspo-rlvr`](https://huggingface.co/datasets/Hazqeel/muse-glimmer-30b-luspo-rlvr) | **Writeup Space:** [`Hazqeel/muse-glimmer-30b-luspo-halo`](https://huggingface.co/spaces/Hazqeel/muse-glimmer-30b-luspo-halo) | **Post:** [X](https://x.com/catqeel/status/2132362742447378863)
 
 ## What Changed and Why
 
@@ -24,7 +24,7 @@ Earlier length-penalized GRPO runs achieved large token savings (`-43.9%`) under
 | **Zero-Shot Multimodal VLM** (`ScienceQA-64` + `MMMU-60`) | 124 | `1K–1.5K` | 80.65% | **82.26%** (`+1.61 pp`, `MMMU 68.3%→75.0%`, zero VLM training) | 81.45% (`+0.81 pp`, `SQA 92.2%` parity) |
 | **`<|eom|>` Probe-SD + WCP** (`alpha=0.10`, GPQA 16K) | 198 | `16,384t` | — | **ECE 0.0709**, Cov **98.0%**, Selective Acc **`92.0→97.62%`** `@84%` | **ECE 0.0460**, Cov **96.0%**, Selective Acc `94.0→94.44%` |
 | **White Circle 7-Policy Paired Clean Rate** (`840` checks/arm) | 60×2 | `2K–16K` | 95.00% | **96.67%** (`2` vs `3` flags, `0` reward-hacking/code/GPQA/IFEval flags) | **96.67%** (`2` vs `3` flags, `0` reward-hacking) |
-| **Matched Merged-BF16 Serving** (`med 2K N=512` \| `xhigh 8K N=128`) | 512\|128 | `B=64` | 101.5s \| 213.8s | 105.0s (`0.976×`, `+0.95%` tok) \| — | **100.3s (`1.013×`, `-1.5%` tok) \| 203.7s (`1.050×`, `p50 -28.7%`)** |
+| **Matched Merged-BF16 Serving** (`med 2K N=512` \| `xhigh 8K N=128`) | 512\|128 | `B=64` | 102.4/101.5s \| 213.8s | 105.0s (`0.976×`, `+0.95%` tok) \| — | **100.3s (`1.013×`, `-1.5%` tok) \| 203.7s (`1.050×`, `p50 -28.7%`)** |
 
 ## Reproduce & Evaluate
 
@@ -35,7 +35,7 @@ python scripts/ft_meta/eval_muse_clean12_vllm.py --model_name_or_path meta-model
 
 ## Builds On & Honest Limitations
 
-Built on White Circle Halo (`d1828363`), `meta-models/Muse-Glimmer-30B`, LUSPO (`arXiv:2602.05261`), DAPO, Dr. GRPO, PBA (`arXiv:2607.20543`), ThinkPrune (`arXiv:2504.01296`), MiniMax-M4, ROSD (`arXiv:2605.28014`), Iso-CTS (`arXiv:2502.04959`), Probe-SD, Tibshirani WCP, Tufa Labs notes, and `arah v1.3.3` (offline CPU audit only). **Limitations disclosed candidly:** (1) LUSPO-DAPO delivers statistically significant Primary (`+1.35 pp`, `p=0.0147`, BothCl `+1.23 pp` `p=0.0124`) and All-12 (`+0.90 pp`, `p=0.0315`) capability lift without general degradation (`+0.07 pp`), but did not reach our aggressive `+2.00 pp` pre-registered target and its General Guard 95% CI low is `-1.04 pp`; (2) `Base` repeatability noise floor under native FA4 is `4.78%` item flips (`GPQA -4.04 pp` rep1 vs rep2); (3) single-stage LUSPO-DAPO retains `Base`'s hard-problem `16K` loops (`AIME 2026` 3-seed `avg@3` `80.0→73.3%`, `98.4%` accurate when closed), which our companion Asymmetric Loop-Breaker ablation resolves (`p50 -28.7%`, `AIME pass@3 86.7%`) at the trade-off of a `-5.05 pp` GPQA dip and synthetic Dev-Val ATEM drift.
+Built on White Circle Halo (`d1828363`), `meta-models/Muse-Glimmer-30B`, LUSPO (`arXiv:2602.05261`), DAPO, Dr. GRPO, PBA (`arXiv:2607.20543`), ThinkPrune (`arXiv:2504.01296`), MiniMax-M4, ROSD (`arXiv:2605.28014`), Iso-CTS (`arXiv:2502.04959`), Probe-SD, Tibshirani WCP, Tufa Labs notes, and `arah v1.3.3` (offline CPU audit only). **Limitations disclosed candidly:** (1) LUSPO-DAPO delivers statistically significant Primary (`+1.35 pp`, `p=0.0147`, BothCl `+1.23 pp` `p=0.0124`) and All-12 (`+0.90 pp`, `p=0.0315`) capability lift without general degradation (`+0.07 pp`), but did not reach our aggressive `+2.00 pp` pre-registered target and its General Guard 95% CI low is `-1.04 pp`; (2) `Base` repeatability noise floor under native FA4 is `4.78%` item flips (`GPQA -4.04 pp` rep1 vs rep2); (3) single-stage LUSPO-DAPO retains `Base`'s hard-problem `16K` loops (`AIME 2026` 3-seed `avg@3` `80.0→73.3%`, passing `66/67` = `98.5%` when closed while `23/90` hit the 16K cap), which our companion Asymmetric Loop-Breaker ablation resolves (`p50 -28.7%`, `AIME pass@3 86.7%`) at the trade-off of a `-5.05 pp` GPQA dip and synthetic Dev-Val ATEM drift.
 
 ## Acknowledgment
 

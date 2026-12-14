@@ -19,8 +19,6 @@ from scripts.ft_meta.eval_v15_clean12_vllm import (  # noqa: E402, F401
     BENCH_BUDGETS,
     GENERAL_GUARD_BENCHMARKS,
     PRIMARY_POOL_BENCHMARKS,
-    V15_CLEAN12_BENCHMARKS as CLEAN12_BENCHMARKS,
-    load_v15_clean12_suite as load_clean12_suite,
     main,
 )
 
