@@ -320,7 +320,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.compare_base or not use_lora:
         arms.append(("base", None))
     if use_lora:
-        arms.append(("candidate", LoRARequest("candidate_lora", 1, args.adapter_path)))
+        adapter_dir = args.adapter_path
+        if not Path(adapter_dir).exists():
+            from huggingface_hub import snapshot_download  # noqa: PLC0415
+
+            adapter_dir = snapshot_download(
+                repo_id=adapter_dir,
+                allow_patterns=["adapter_config.json", "adapter_model.*", "*.json", "*.jinja"],
+            )
+        arms.append(("candidate", LoRARequest("candidate_lora", 1, adapter_dir)))
 
     def _render(text: str, effort: str) -> str:
         return tok.apply_chat_template(
